@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
+# Database backups (may contain sensitive data)
+database/backups/*.sql
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

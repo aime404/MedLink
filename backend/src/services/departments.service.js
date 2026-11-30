@@ -1,0 +1,334 @@
+const { pool, withTransaction } = require('../config/db');
+const { AppError } = require('../middleware/error.middleware');
+const { logAuditEvent } = require('./audit.service');
+
+const DEPARTMENT_TYPES = ['clinical', 'lab', 'imaging', 'pharmacy', 'admin'];
+
+async function listDepartments({ search = null, type = null, isActive = null, includeStats = false } = {}) {
+  const conditions = [];
+  const params = [];
+
+  if (search) {
+    conditions.push('d.name LIKE ?');
+    params.push(`%${search}%`);
+  }
+  if (type) {
+    conditions.push('d.type = ?');
+    params.push(type);
+  }
+  if (isActive !== null) {
+    conditions.push('d.is_active = ?');
+    params.push(isActive ? 1 : 0);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+  if (!includeStats) {
+    const [rows] = await pool.execute(
+      `SELECT d.id, d.name, d.type, d.is_active
+       FROM departments d
+       ${whereClause}
+       ORDER BY d.name ASC`,
+      params
+    );
+
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      type: row.type,
+      is_active: Boolean(row.is_active),
+    }));
+  }
+
+  const [rows] = await pool.execute(
+    `SELECT
+       d.id,
+       d.name,
+       d.type,
+       d.is_active,
+       COALESCE(u_stats.staff_count, 0) AS staff_count,
+       COALESCE(u_stats.active_staff_count, 0) AS active_staff_count,
+       COALESCE(w_stats.ward_count, 0) AS ward_count,
+       COALESCE(a_stats.appointment_count, 0) AS appointment_count
+     FROM departments d
+     LEFT JOIN (
+       SELECT
+         department_id,
+         COUNT(*) AS staff_count,
+         SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active_staff_count
+       FROM users
+       WHERE department_id IS NOT NULL
+       GROUP BY department_id
+     ) u_stats ON u_stats.department_id = d.id
+     LEFT JOIN (
+       SELECT department_id, COUNT(*) AS ward_count
+       FROM wards
+       WHERE department_id IS NOT NULL AND is_active = 1
+       GROUP BY department_id
+     ) w_stats ON w_stats.department_id = d.id
+     LEFT JOIN (
+       SELECT department_id, COUNT(*) AS appointment_count
+       FROM appointments
+       WHERE department_id IS NOT NULL
+       GROUP BY department_id
+     ) a_stats ON a_stats.department_id = d.id
+     ${whereClause}
+     ORDER BY d.name ASC`,
+    params
+  );
+
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    is_active: Boolean(row.is_active),
+    stats: {
+      staff_count: Number(row.staff_count),
+      active_staff_count: Number(row.active_staff_count),
+      ward_count: Number(row.ward_count),
+      appointment_count: Number(row.appointment_count),
+    },
+  }));
+}
+
+async function getDepartmentById(departmentId) {
+  const [deptRows] = await pool.execute(
+    `SELECT d.id, d.name, d.type, d.is_active
+     FROM departments d
+     WHERE d.id = ?
+     LIMIT 1`,
+    [departmentId]
+  );
+
+  if (deptRows.length === 0) {
+    throw new AppError(404, 'Department not found.', 'DEPARTMENT_NOT_FOUND');
+  }
+
+  const dept = deptRows[0];
+
+  // Never select or return password_hash
+  const [staffRows] = await pool.execute(
+    `SELECT
+       u.id,
+       u.full_name,
+       u.email,
+       u.license_no,
+       u.is_active,
+       u.created_at,
+       GROUP_CONCAT(r.name ORDER BY r.id ASC SEPARATOR ',') AS role_names
+     FROM users u
+     LEFT JOIN user_roles ur ON ur.user_id = u.id
+     LEFT JOIN roles r ON r.id = ur.role_id
+     WHERE u.department_id = ?
+     GROUP BY u.id, u.full_name, u.email, u.license_no, u.is_active, u.created_at
+     ORDER BY u.full_name ASC`,
+    [departmentId]
+  );
+
+  const [[wardStats]] = await pool.execute(
+    `SELECT COUNT(*) AS ward_count
+     FROM wards
+     WHERE department_id = ? AND is_active = 1`,
+    [departmentId]
+  );
+
+  const [[apptStats]] = await pool.execute(
+    `SELECT COUNT(*) AS appointment_count
+     FROM appointments
+     WHERE department_id = ?`,
+    [departmentId]
+  );
+
+  const staff = staffRows.map((s) => ({
+    id: s.id,
+    full_name: s.full_name,
+    email: s.email,
+    license_no: s.license_no || null,
+    is_active: Boolean(s.is_active),
+    created_at: s.created_at,
+    roles: s.role_names ? s.role_names.split(',') : [],
+  }));
+
+  return {
+    id: dept.id,
+    name: dept.name,
+    type: dept.type,
+    is_active: Boolean(dept.is_active),
+    stats: {
+      staff_count: staff.length,
+      active_staff_count: staff.filter((s) => s.is_active).length,
+      ward_count: Number(wardStats.ward_count),
+      appointment_count: Number(apptStats.appointment_count),
+    },
+    staff,
+  };
+}
+
+async function createDepartment({ name, type, actorId, requestMeta = {} }) {
+  return withTransaction(async (conn) => {
+    const [existing] = await conn.execute(
+      `SELECT id FROM departments WHERE LOWER(name) = LOWER(?) LIMIT 1`,
+      [name]
+    );
+    if (existing.length > 0) {
+      throw new AppError(409, 'A department with this name already exists.', 'DUPLICATE_ENTRY');
+    }
+
+    const [result] = await conn.execute(
+      `INSERT INTO departments (name, type, is_active) VALUES (?, ?, 1)`,
+      [name, type]
+    );
+
+    const createdId = result.insertId;
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'create',
+        tableName: 'departments',
+        recordId: createdId,
+        newValue: {
+          id: createdId,
+          name,
+          type,
+          is_active: true,
+          ...requestMeta,
+        },
+        reason: 'Department created',
+      },
+      conn
+    );
+
+    return {
+      id: createdId,
+      name,
+      type,
+      is_active: true,
+    };
+  });
+}
+
+async function updateDepartment({ departmentId, name, type, actorId, requestMeta = {} }) {
+  return withTransaction(async (conn) => {
+    const [rows] = await conn.execute(
+      `SELECT id, name, type, is_active
+       FROM departments
+       WHERE id = ?
+       FOR UPDATE`,
+      [departmentId]
+    );
+
+    if (rows.length === 0) {
+      throw new AppError(404, 'Department not found.', 'DEPARTMENT_NOT_FOUND');
+    }
+
+    const current = rows[0];
+    const nextName = name !== undefined ? name : current.name;
+    const nextType = type !== undefined ? type : current.type;
+
+    if (nextName.toLowerCase() !== current.name.toLowerCase()) {
+      const [dup] = await conn.execute(
+        `SELECT id FROM departments WHERE LOWER(name) = LOWER(?) AND id <> ? LIMIT 1`,
+        [nextName, departmentId]
+      );
+      if (dup.length > 0) {
+        throw new AppError(409, 'A department with this name already exists.', 'DUPLICATE_ENTRY');
+      }
+    }
+
+    await conn.execute(
+      `UPDATE departments SET name = ?, type = ? WHERE id = ?`,
+      [nextName, nextType, departmentId]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'departments',
+        recordId: departmentId,
+        oldValue: {
+          name: current.name,
+          type: current.type,
+        },
+        newValue: {
+          name: nextName,
+          type: nextType,
+          ...requestMeta,
+        },
+        reason: 'Department updated',
+      },
+      conn
+    );
+
+    return {
+      id: current.id,
+      name: nextName,
+      type: nextType,
+      is_active: Boolean(current.is_active),
+    };
+  });
+}
+
+async function updateDepartmentStatus({ departmentId, isActive, reason = null, actorId, requestMeta = {} }) {
+  return withTransaction(async (conn) => {
+    const [rows] = await conn.execute(
+      `SELECT id, name, type, is_active
+       FROM departments
+       WHERE id = ?
+       FOR UPDATE`,
+      [departmentId]
+    );
+
+    if (rows.length === 0) {
+      throw new AppError(404, 'Department not found.', 'DEPARTMENT_NOT_FOUND');
+    }
+
+    const current = rows[0];
+    const nextFlag = isActive ? 1 : 0;
+
+    await conn.execute(
+      `UPDATE departments SET is_active = ? WHERE id = ?`,
+      [nextFlag, departmentId]
+    );
+
+    const auditReason =
+      reason || (isActive ? 'Department activated' : 'Department deactivated');
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'departments',
+        recordId: departmentId,
+        oldValue: {
+          name: current.name,
+          is_active: Boolean(current.is_active),
+        },
+        newValue: {
+          name: current.name,
+          is_active: Boolean(nextFlag),
+          ...requestMeta,
+        },
+        reason: auditReason,
+      },
+      conn
+    );
+
+    return {
+      id: current.id,
+      name: current.name,
+      type: current.type,
+      is_active: Boolean(nextFlag),
+    };
+  });
+}
+
+module.exports = {
+  DEPARTMENT_TYPES,
+  listDepartments,
+  getDepartmentById,
+  createDepartment,
+  updateDepartment,
+  updateDepartmentStatus,
+};
