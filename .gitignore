@@ -1,6 +1,10 @@
 # Dependencies
 node_modules/
 
+# Build outputs
+dist/
+frontend/dist/
+
 # Environment secrets
 .env
 .env.local
