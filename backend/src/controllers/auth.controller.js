@@ -45,6 +45,7 @@ async function logout(req, res, next) {
     await recordLogout({
       userId: req.user.id,
       email: req.user.email,
+      tokenPayload: req.tokenPayload || null,
       requestMeta: extractRequestMeta(req),
     });
 
@@ -52,7 +53,7 @@ async function logout(req, res, next) {
       success: true,
       data: {
         message:
-          'Logout recorded. Please discard the access token on the client; stateless JWTs remain valid until expiry.',
+          'Logout recorded and current access token revoked for this server instance.',
       },
     });
   } catch (err) {

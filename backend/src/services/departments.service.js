@@ -1,5 +1,6 @@
 const { pool, withTransaction } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
+const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 
 const DEPARTMENT_TYPES = ['clinical', 'lab', 'imaging', 'pharmacy', 'admin'];
@@ -9,8 +10,8 @@ async function listDepartments({ search = null, type = null, isActive = null, in
   const params = [];
 
   if (search) {
-    conditions.push('d.name LIKE ?');
-    params.push(`%${search}%`);
+    conditions.push("d.name LIKE ? ESCAPE '\\\\'");
+    params.push(`%${escapeLikePattern(search)}%`);
   }
   if (type) {
     conditions.push('d.type = ?');

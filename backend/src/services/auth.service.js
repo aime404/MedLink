@@ -1,9 +1,69 @@
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { pool } = require('../config/db');
 const env = require('../config/env');
 const { AppError } = require('../middleware/error.middleware');
 const { logAuditEvent } = require('./audit.service');
+
+/**
+ * In-memory token revocation stores (no-database-change temporary mitigation for Milestone 5B).
+ * LIMITATION: These stores exist only in the current Node.js process memory. They do NOT
+ * survive server restarts and do NOT synchronize across multiple backend instances.
+ * Persistent cross-restart/multi-instance revocation requires a database column (e.g. users.token_version)
+ * or a shared store (e.g. Redis) in a later database-approved milestone.
+ */
+const revokedJtis = new Map(); // jti -> expMs
+const userTokenGenerations = new Map(); // userId -> generation counter (incremented on password reset / deactivation)
+
+function pruneExpiredRevokedJtis(now = Date.now()) {
+  for (const [jti, expMs] of revokedJtis.entries()) {
+    if (expMs <= now) {
+      revokedJtis.delete(jti);
+    }
+  }
+}
+
+function getUserTokenGeneration(userId) {
+  return userTokenGenerations.get(Number(userId)) || 0;
+}
+
+function invalidateUserTokens(userId) {
+  const numericId = Number(userId);
+  if (Number.isInteger(numericId) && numericId > 0) {
+    userTokenGenerations.set(numericId, getUserTokenGeneration(numericId) + 1);
+  }
+}
+
+function revokeAccessToken(payload) {
+  if (!payload || typeof payload.jti !== 'string' || payload.jti.trim().length === 0) {
+    throw new AppError(401, 'Invalid authentication token.', 'INVALID_TOKEN');
+  }
+  const jti = payload.jti.trim();
+  const now = Date.now();
+  if (revokedJtis.size >= 1000) {
+    pruneExpiredRevokedJtis(now);
+  }
+  const expMs = Number.isFinite(Number(payload.exp))
+    ? Number(payload.exp) * 1000
+    : now + 24 * 60 * 60 * 1000;
+  if (expMs > now) {
+    revokedJtis.set(jti, expMs);
+  }
+  return true;
+}
+
+function resetRevocationStoresForTests() {
+  revokedJtis.clear();
+  userTokenGenerations.clear();
+}
+
+function getRevocationStatsForTests() {
+  return {
+    revokedJtisSize: revokedJtis.size,
+    userTokenGenerationsSize: userTokenGenerations.size,
+  };
+}
 
 // Precomputed valid bcrypt hash used to equalize timing when email does not exist.
 const DUMMY_BCRYPT_HASH = bcrypt.hashSync('medlink-timing-equalizer-placeholder', 10);
@@ -69,18 +129,20 @@ async function loadAuthenticatedUser(userId) {
 }
 
 /**
- * Signs a minimal JWT containing only the subject (user ID).
+ * Signs a minimal JWT containing the subject (user ID), unique jti, and current in-memory generation.
  * Roles and permissions are never embedded in the JWT.
  */
 function signAccessToken(userId) {
-  return jwt.sign({ sub: userId }, env.jwt.secret, {
+  const jti = crypto.randomUUID();
+  const tv = getUserTokenGeneration(userId);
+  return jwt.sign({ sub: userId, jti, tv }, env.jwt.secret, {
     algorithm: env.jwt.algorithm,
     expiresIn: env.jwt.expiresIn,
   });
 }
 
 /**
- * Verifies a JWT strictly allowing HS256 only.
+ * Verifies a JWT strictly allowing HS256 only, plus in-memory revocation checks.
  */
 function verifyAccessToken(token) {
   try {
@@ -91,6 +153,32 @@ function verifyAccessToken(token) {
     if (!Number.isInteger(subjectId) || subjectId <= 0) {
       throw new AppError(401, 'Invalid authentication token.', 'INVALID_TOKEN');
     }
+
+    if (!payload || typeof payload.jti !== 'string' || payload.jti.trim().length === 0) {
+      throw new AppError(401, 'Invalid authentication token.', 'INVALID_TOKEN');
+    }
+
+    const jti = payload.jti.trim();
+    if (revokedJtis.has(jti)) {
+      const expMs = revokedJtis.get(jti);
+      if (expMs > Date.now()) {
+        throw new AppError(401, 'Authentication token has been revoked.', 'TOKEN_REVOKED');
+      }
+      revokedJtis.delete(jti);
+    }
+
+    if (
+      typeof payload.tv !== 'number' ||
+      !Number.isInteger(payload.tv) ||
+      payload.tv < 0
+    ) {
+      throw new AppError(401, 'Invalid authentication token.', 'INVALID_TOKEN');
+    }
+
+    if (payload.tv < getUserTokenGeneration(subjectId)) {
+      throw new AppError(401, 'Authentication token has been revoked.', 'TOKEN_REVOKED');
+    }
+
     return { userId: subjectId, payload };
   } catch (err) {
     if (err instanceof AppError) {
@@ -168,12 +256,16 @@ async function loginWithEmailPassword({ email, password, requestMeta = {} }) {
 }
 
 /**
- * Records a logout event in audit_logs.
- * Note: Because JWT authentication in Milestone 2 is stateless, this endpoint
- * does not revoke the token server-side; the client must discard the token,
- * and the token remains valid until its configured expiration.
+ * Revokes the current access token in memory and records a logout event in audit_logs.
+ * Note: In-memory revocation applies to the active server process only; it does not
+ * persist across restarts or synchronize across multiple backend instances.
  */
-async function recordLogout({ userId, email, requestMeta = {} }) {
+async function recordLogout({ userId, email, tokenPayload = null, requestMeta = {} }) {
+  const revoked = revokeAccessToken(tokenPayload);
+  if (!revoked) {
+    throw new AppError(401, 'Unable to revoke authentication token.', 'TOKEN_REVOCATION_FAILED');
+  }
+
   await logAuditEvent({
     userId,
     action: 'login',
@@ -182,9 +274,10 @@ async function recordLogout({ userId, email, requestMeta = {} }) {
     newValue: {
       outcome: 'logout',
       email,
+      jti_revoked: true,
       ...requestMeta,
     },
-    reason: 'User logged out (client must discard stateless JWT)',
+    reason: 'User logged out and token revoked (in-memory single-instance store)',
   });
 }
 
@@ -194,4 +287,8 @@ module.exports = {
   verifyAccessToken,
   loginWithEmailPassword,
   recordLogout,
+  invalidateUserTokens,
+  revokeAccessToken,
+  resetRevocationStoresForTests,
+  getRevocationStatsForTests,
 };

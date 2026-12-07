@@ -1,5 +1,6 @@
 const { pool } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
+const { escapeLikePattern } = require('../utils/validation');
 
 const AUDIT_ACTIONS = ['create', 'update', 'delete', 'login', 'print', 'reopen'];
 
@@ -79,9 +80,9 @@ async function listAuditLogs({
   }
   if (search) {
     conditions.push(
-      '(a.reason LIKE ? OR a.table_name LIKE ? OR u.full_name LIKE ? OR u.email LIKE ?)'
+      "(a.reason LIKE ? ESCAPE '\\\\' OR a.table_name LIKE ? ESCAPE '\\\\' OR u.full_name LIKE ? ESCAPE '\\\\' OR u.email LIKE ? ESCAPE '\\\\')"
     );
-    const pattern = `%${search}%`;
+    const pattern = `%${escapeLikePattern(search)}%`;
     params.push(pattern, pattern, pattern, pattern);
   }
 

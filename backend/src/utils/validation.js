@@ -146,6 +146,16 @@ function parsePositiveIntArray(value, { allowEmpty = false } = {}) {
   return unique;
 }
 
+/**
+ * Escapes SQL LIKE wildcards (%, _, \) so user-supplied search terms match literally.
+ */
+function escapeLikePattern(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  return String(value).replace(/[\\%_]/g, '\\$&');
+}
+
 module.exports = {
   sanitizeString,
   validateEmail,
@@ -158,4 +168,5 @@ module.exports = {
   validateDateRange,
   parseBoolean,
   parsePositiveIntArray,
+  escapeLikePattern,
 };

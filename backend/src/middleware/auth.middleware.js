@@ -17,7 +17,7 @@ async function authenticateUser(req, res, next) {
       throw new AppError(401, 'Authentication required.', 'AUTH_REQUIRED');
     }
 
-    const { userId } = verifyAccessToken(token);
+    const { userId, payload } = verifyAccessToken(token);
     const user = await loadAuthenticatedUser(userId);
 
     if (!user) {
@@ -29,6 +29,7 @@ async function authenticateUser(req, res, next) {
     }
 
     req.user = user;
+    req.tokenPayload = payload;
     return next();
   } catch (err) {
     return next(err);

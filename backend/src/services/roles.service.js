@@ -153,6 +153,14 @@ async function getRoleUsers(roleId) {
 async function createRole({ name, actorId, requestMeta = {} }) {
   const normalizedName = name.trim().toLowerCase();
 
+  if (isProtectedSystemRole(normalizedName)) {
+    throw new AppError(
+      409,
+      `Role name "${normalizedName}" is reserved for a protected system role.`,
+      'DUPLICATE_ENTRY'
+    );
+  }
+
   return withTransaction(async (conn) => {
     const [existing] = await conn.execute(
       `SELECT id FROM roles WHERE LOWER(name) = ? LIMIT 1`,
