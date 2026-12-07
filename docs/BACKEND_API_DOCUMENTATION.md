@@ -1,7 +1,7 @@
 # MEDLINK — Backend API Documentation (Milestones 2 & 3)
 
 **Master Functional Specification:** `MEDLINK GUIDEBOOK-1.pdf` (DIRECA Company Ltd)  
-**Backend Stack:** Node.js + Express.js + `mysql2/promise` (existing `medlink` MariaDB/MySQL database, 41 tables)  
+**Backend Stack:** Node.js + Express.js + `mysql2/promise` (`medlink` MariaDB/MySQL database — currently verified canonical baseline: **32 tables** and **11 permissions**; see [CANONICAL_DATABASE_BASELINE.md](./CANONICAL_DATABASE_BASELINE.md). *Historical note: earlier drafts referenced 41 tables and 21 permissions from an unrecovered Windows host dump.*)
 **Scope:** Milestone 2 (Authentication, JWT & Live DB RBAC) and Milestone 3 (Administrator APIs: Departments, Audit Logs, Roles, Permissions, User Management, Dashboard Analytics).
 
 ---
@@ -15,10 +15,11 @@ The backend follows a layered architecture:
 C:\xampp\htdocs\Medlink\
 ├── .gitignore
 ├── docs/
-│   └── BACKEND_API_DOCUMENTATION.md
+│   ├── BACKEND_API_DOCUMENTATION.md
+│   └── CANONICAL_DATABASE_BASELINE.md
 ├── database/
 │   ├── backups/
-│   │   └── medlink_pre_migration_001.sql     (gitignored)
+│   │   └── medlink_pre_migration_001.sql     (historical reference; gitignored)
 │   └── migrations/
 │       └── 001_admin_dashboard_extensions.sql (adds departments.is_active idempotently)
 └── backend/
@@ -150,7 +151,7 @@ Verify startup: `GET http://127.0.0.1:5000/api/health` returns `{ "status": "ok"
 | 15 | `POST /api/admin/roles` | JWT | `requirePermission('roles.manage')` | Create custom role (`name`: 2–50 chars, normalized lowercase) |
 | 16 | `PATCH /api/admin/roles/:id` | JWT | `requirePermission('roles.manage')` | Rename custom role (blocks 8 system roles with `403 SYSTEM_ROLE_PROTECTED`) |
 | 17 | `DELETE /api/admin/roles/:id` | JWT | `requirePermission('roles.manage')` | Delete unused custom role (blocks system roles `403` & assigned roles `409 ROLE_IN_USE`) |
-| 18 | `GET /api/admin/permissions` | JWT | `requirePermission('permissions.manage')` | List all 21 permissions (flat + grouped `by_module`) with assigned `roles[]` |
+| 18 | `GET /api/admin/permissions` | JWT | `requirePermission('permissions.manage')` | List all verified permissions (currently 11 in canonical baseline; flat + grouped `by_module`) with assigned `roles[]` *(historically documented as 21)* |
 | 19 | `GET /api/admin/roles/:id/permissions` | JWT | `requirePermission('permissions.manage')` | List permissions assigned to a role + `protected_permission_codes` |
 | 20 | `PUT /api/admin/roles/:id/permissions` | JWT | `requirePermission('permissions.manage')` | Atomically replace role permissions (`permission_ids[]`, protects 7 admin core perms) |
 | 21 | `POST /api/admin/roles/:id/permissions` | JWT | `requirePermission('permissions.manage')` | Assign one (`permission_id`) or multiple (`permission_ids[]`) permissions to a role |
@@ -226,7 +227,7 @@ Verify startup: `GET http://127.0.0.1:5000/api/health` returns `{ "status": "ok"
       "department_name": "OPD",
       "is_active": true,
       "roles": ["admin"],
-      "permissions": ["admissions.manage", "appointments.manage", "... (21 total)"]
+      "permissions": ["admissions.manage", "appointments.manage", "... (11 verified in canonical baseline; historically 21)"]
     }
   }
 }
