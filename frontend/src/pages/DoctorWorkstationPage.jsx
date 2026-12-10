@@ -1,0 +1,306 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  AlertTriangle,
+  ClipboardList,
+  Clock,
+  Eye,
+  HeartPulse,
+  RefreshCw,
+  Search,
+  Stethoscope,
+} from 'lucide-react';
+import { getVisitOptions } from '../services/visitsService';
+import { listDoctorQueue } from '../services/consultationsService';
+import StatCard from '../components/common/StatCard';
+import StatusBadge from '../components/common/StatusBadge';
+import LoadingSpinner from '../components/common/LoadingSpinner';
+import ErrorState from '../components/common/ErrorState';
+import EmptyState from '../components/common/EmptyState';
+import Pagination from '../components/common/Pagination';
+import { formatDateTime, formatNumber } from '../utils/formatters';
+import { getQueueBadgeProps, getVisitBadgeProps } from '../utils/visitsHelpers';
+
+export default function DoctorWorkstationPage() {
+  const [visits, setVisits] = useState([]);
+  const [summary, setSummary] = useState({
+    awaiting_doctor: 0,
+    in_consultation: 0,
+    pending_triage: 0,
+  });
+  const [pagination, setPagination] = useState({ page: 1, limit: 20, total: 0, total_pages: 1 });
+  const [departments, setDepartments] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  const [search, setSearch] = useState('');
+  const [queueFilter, setQueueFilter] = useState('');
+  const [departmentFilter, setDepartmentFilter] = useState('');
+  const [includeCompleted, setIncludeCompleted] = useState(false);
+  const [page, setPage] = useState(1);
+
+  const loadQueue = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [queueData, opts] = await Promise.all([
+        listDoctorQueue({
+          search,
+          queue_status: queueFilter,
+          department_id: departmentFilter,
+          include_completed: includeCompleted ? 'true' : '',
+          page,
+          limit: 20,
+        }),
+        getVisitOptions().catch(() => ({ departments: [] })),
+      ]);
+      setVisits(queueData?.visits || []);
+      setSummary(queueData?.summary || { awaiting_doctor: 0, in_consultation: 0, pending_triage: 0 });
+      setPagination(queueData?.pagination || { page: 1, limit: 20, total: 0, total_pages: 1 });
+      setDepartments(opts?.departments || []);
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || err?.message || 'Could not load doctor queue.');
+    } finally {
+      setLoading(false);
+    }
+  }, [search, queueFilter, departmentFilter, includeCompleted, page]);
+
+  useEffect(() => {
+    loadQueue();
+  }, [loadQueue]);
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Doctor Consultation Queue</h1>
+          <p className="mt-0.5 text-sm text-slate-500">
+            Review triaged visits awaiting clinician assessment, inspect vitals and history, record diagnoses, prescriptions, and lab/imaging orders.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/visits"
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <ClipboardList className="h-4 w-4 text-slate-500" />
+            Reception Queue
+          </Link>
+          <button
+            type="button"
+            onClick={loadQueue}
+            disabled={loading}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* KPIs */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <StatCard
+          label="Awaiting Doctor"
+          value={formatNumber(summary.awaiting_doctor)}
+          subtitle="Triaged visits ready for consultation"
+          icon={Stethoscope}
+          tone="blue"
+        />
+        <StatCard
+          label="In Consultation"
+          value={formatNumber(summary.in_consultation)}
+          subtitle="Active clinician encounters"
+          icon={ClipboardList}
+          tone="indigo"
+        />
+        <StatCard
+          label="Pending Nursing Triage"
+          value={formatNumber(summary.pending_triage)}
+          subtitle="Checked in or in triage"
+          icon={Clock}
+          tone="amber"
+        />
+      </div>
+
+      {/* Filters */}
+      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="relative flex-1 max-w-md">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Search Visit #, Queue #, Patient ID, or Patient Name..."
+              className="block w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter doctor queue stage"
+              value={queueFilter}
+              onChange={(e) => {
+                setQueueFilter(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700"
+            >
+              <option value="">All Active Doctor/Queue Stages</option>
+              <option value="awaiting_doctor">Awaiting Doctor</option>
+              <option value="in_consultation">In Consultation</option>
+              <option value="waiting_triage">Waiting Triage</option>
+              <option value="in_triage">In Triage</option>
+              <option value="completed">Completed Visits</option>
+            </select>
+
+            <select
+              aria-label="Filter by department"
+              value={departmentFilter}
+              onChange={(e) => {
+                setDepartmentFilter(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700"
+            >
+              <option value="">All Departments</option>
+              {departments.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
+            </select>
+
+            <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700 px-2">
+              <input
+                type="checkbox"
+                checked={includeCompleted}
+                onChange={(e) => {
+                  setIncludeCompleted(e.target.checked);
+                  setPage(1);
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-blue-600"
+              />
+              Include Closed
+            </label>
+          </div>
+        </div>
+      </div>
+
+      {/* Table */}
+      <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+        {loading ? (
+          <div className="py-12">
+            <LoadingSpinner label="Loading clinical queue..." />
+          </div>
+        ) : error ? (
+          <div className="p-6">
+            <ErrorState title="Could not load doctor queue" message={error} onRetry={loadQueue} />
+          </div>
+        ) : visits.length === 0 ? (
+          <EmptyState
+            title="No visits in doctor queue"
+            description="Visits checked in through Reception and Nursing Triage will appear here."
+          />
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+                <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="px-5 py-3.5">Visit / Queue</th>
+                    <th className="px-5 py-3.5">Patient & Alerts</th>
+                    <th className="px-5 py-3.5">Department</th>
+                    <th className="px-5 py-3.5">Stage</th>
+                    <th className="px-5 py-3.5">Clinical Progress</th>
+                    <th className="px-5 py-3.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {visits.map((v) => {
+                    const qBadge = getQueueBadgeProps(v.queue_status);
+                    const vBadge = getVisitBadgeProps(v.status);
+                    return (
+                      <tr key={v.id} className="hover:bg-slate-50/70">
+                        <td className="px-5 py-3.5 text-xs">
+                          <p className="font-mono font-semibold text-blue-700">{v.visit_no}</p>
+                          <p className="font-mono text-[11px] text-slate-500">
+                            {v.queue_number} · {v.visit_type}
+                          </p>
+                          <p className="text-[11px] text-slate-400">{formatDateTime(v.created_at)}</p>
+                        </td>
+                        <td className="px-5 py-3.5 text-xs">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Link
+                              to={`/patients/${v.patient_id}`}
+                              className="text-sm font-semibold text-slate-900 hover:text-blue-600"
+                            >
+                              {v.patient_name}
+                            </Link>
+                            {v.urgent_flagged && <StatusBadge label="Urgent" tone="red" />}
+                          </div>
+                          <p className="font-mono text-[11px] text-slate-500">
+                            {v.patient_no} · {v.patient_sex} · DOB {v.patient_dob}
+                          </p>
+                          {v.patient_allergies && (
+                            <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                              <AlertTriangle className="h-3 w-3" />
+                              Allergies: {v.patient_allergies}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-5 py-3.5 text-xs text-slate-700">
+                          <p className="font-medium">{v.department_name || 'Unassigned'}</p>
+                          <p className="text-slate-500">
+                            {v.assigned_doctor_name ? `Dr. ${v.assigned_doctor_name}` : 'Clinician open'}
+                          </p>
+                        </td>
+                        <td className="px-5 py-3.5">
+                          <div className="flex flex-col items-start gap-1">
+                            <StatusBadge label={qBadge.label} tone={qBadge.tone} />
+                            <StatusBadge label={vBadge.label} tone={vBadge.tone} />
+                          </div>
+                        </td>
+                        <td className="px-5 py-3.5 text-xs text-slate-600 space-y-0.5">
+                          <p className="flex items-center gap-1">
+                            <HeartPulse className="h-3.5 w-3.5 text-red-500" />
+                            Triage: {formatNumber(v.triage_count)}
+                          </p>
+                          <p>
+                            Notes: {formatNumber(v.consultation_count)} · Rx:{' '}
+                            {formatNumber(v.prescription_count)} · Orders: {formatNumber(v.order_count)}
+                          </p>
+                        </td>
+                        <td className="px-5 py-3.5 text-right">
+                          <Link
+                            to={`/doctor/visits/${v.id}`}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-blue-700"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            Open Consultation
+                          </Link>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <Pagination
+              page={pagination.page}
+              limit={pagination.limit}
+              total={pagination.total}
+              totalPages={pagination.total_pages}
+              onPageChange={setPage}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

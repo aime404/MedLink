@@ -16,7 +16,7 @@ const TEST_JWT_SECRET = 'test-only-medlink-jwt-secret-at-least-64-bytes-long-012
 
 function setupIsolatedApp() {
   process.env.NODE_ENV = 'test';
-  process.env.DB_NAME = 'medlink';
+  process.env.DB_NAME = 'medlink_test';
   process.env.JWT_SECRET = TEST_JWT_SECRET;
   process.env.JWT_EXPIRES_IN = '8h';
   process.env.FRONTEND_ORIGIN = 'http://localhost:5173';
@@ -92,6 +92,10 @@ describe('MEDLINK Milestone 5B — Unit & Administrative Regression Tests', () =
         new_password: 'NewSecret123',
         current_password: 'OldSecret123',
         confirm_password: 'NewSecret123',
+        card_number: 'INSURANCE-CARD-01',
+        policy_number: 'POLICY-01',
+        principal_member_number: 'PRINCIPAL-01',
+        dependant_number: 'BENEFICIARY-01',
         nested: { token: 'jwt', password_hash: 'hash', new_password: 'nestedSecret', ok: true },
       });
       assert.deepEqual(cleaned, { email: 'a@b.rw', nested: { ok: true } });
@@ -109,6 +113,10 @@ describe('MEDLINK Milestone 5B — Unit & Administrative Regression Tests', () =
           newValue: {
             new_password: 'NewPassword999',
             confirm_password: 'NewPassword999',
+            card_number: 'INSURANCE-CARD-01',
+            policy_number: 'POLICY-01',
+            principal_member_number: 'PRINCIPAL-01',
+            dependant_number: 'BENEFICIARY-01',
             updated: true,
           },
           reason: 'Redaction check',
@@ -121,6 +129,14 @@ describe('MEDLINK Milestone 5B — Unit & Administrative Regression Tests', () =
         assert.equal(raw.includes('new_password'), false);
         assert.equal(raw.includes('current_password'), false);
         assert.equal(raw.includes('confirm_password'), false);
+        for (const identifier of [
+          'INSURANCE-CARD-01',
+          'POLICY-01',
+          'PRINCIPAL-01',
+          'BENEFICIARY-01',
+        ]) {
+          assert.equal(raw.includes(identifier), false);
+        }
         assert.deepEqual(JSON.parse(rows[0].new_value), { updated: true });
       } finally {
         await isoCtx.close();
@@ -176,11 +192,28 @@ describe('MEDLINK Milestone 5B — Unit & Administrative Regression Tests', () =
     });
 
     it('roles, permissions core protection, and self/last-admin locks continue working', async () => {
+      // Unresolved facility_id blocks accidental globally shared custom role creation
+      const blockedUnresolved = await request(ctx.baseUrl, 'POST', '/api/admin/roles', {
+        token: adminToken,
+        body: { name: 'ward_supervisor' },
+      });
+      assert.equal(blockedUnresolved.status, 409);
+      assert.equal(blockedUnresolved.json.error.code, 'FACILITY_SCOPE_REQUIRED');
+
+      // Seed resolved facility row in mockDb for custom role CRUD verification
+      ctx.mockDb.getState().facilities.push({
+        id: 1,
+        code: 'TEST_FAC_1',
+        name: 'Test Facility #1',
+        is_active: 1,
+      });
+
       const newRole = await request(ctx.baseUrl, 'POST', '/api/admin/roles', {
         token: adminToken,
         body: { name: 'ward_supervisor' },
       });
       assert.equal(newRole.status, 201);
+      assert.equal(newRole.json.data.role.facility_id, 1);
       const roleId = newRole.json.data.role.id;
 
       const renameSystem = await request(ctx.baseUrl, 'PATCH', '/api/admin/roles/4', {
@@ -219,6 +252,87 @@ describe('MEDLINK Milestone 5B — Unit & Administrative Regression Tests', () =
       });
       assert.equal(selfLock.status, 400);
       assert.equal(selfLock.json.error.code, 'SELF_ADMIN_LOCKOUT');
+    });
+
+    it('enforces 3-tier role governance across protected roles, editable templates, and role cloning', async () => {
+      // 1. Listing roles returns 33 catalog roles (14 protected_system + 19 editable_template)
+      const listRes = await request(ctx.baseUrl, 'GET', '/api/admin/roles', {
+        token: adminToken,
+      });
+      assert.equal(listRes.status, 200);
+      const roles = listRes.json.data.roles;
+      const protectedRoles = roles.filter((r) => r.role_classification === 'protected_system');
+      const templateRoles = roles.filter((r) => r.role_classification === 'editable_template');
+      assert.equal(protectedRoles.length, 14);
+      assert.equal(templateRoles.length, 19);
+
+      // 2. OD-1 protected role (e.g. managing_director) cannot be renamed or deleted
+      const mdRole = roles.find((r) => r.name === 'managing_director');
+      assert.ok(mdRole);
+      const renameMd = await request(ctx.baseUrl, 'PATCH', `/api/admin/roles/${mdRole.id}`, {
+        token: adminToken,
+        body: { name: 'ceo_custom' },
+      });
+      assert.equal(renameMd.status, 403);
+      assert.equal(renameMd.json.error.code, 'SYSTEM_ROLE_PROTECTED');
+
+      const deleteMd = await request(ctx.baseUrl, 'DELETE', `/api/admin/roles/${mdRole.id}`, {
+        token: adminToken,
+      });
+      assert.equal(deleteMd.status, 403);
+      assert.equal(deleteMd.json.error.code, 'SYSTEM_ROLE_PROTECTED');
+
+      // 3. Editable template (e.g. accountant) allows display_name edit, blocks internal name rename and deletion
+      const accountantRole = roles.find((r) => r.name === 'accountant');
+      assert.ok(accountantRole);
+      const editDisplayOk = await request(ctx.baseUrl, 'PATCH', `/api/admin/roles/${accountantRole.id}`, {
+        token: adminToken,
+        body: { display_name: 'Chief Accountant' },
+      });
+      assert.equal(editDisplayOk.status, 200);
+      assert.equal(editDisplayOk.json.data.role.name, 'accountant');
+      assert.equal(editDisplayOk.json.data.role.display_name, 'Chief Accountant');
+
+      const renameTemplateKey = await request(ctx.baseUrl, 'PATCH', `/api/admin/roles/${accountantRole.id}`, {
+        token: adminToken,
+        body: { name: 'accountant_renamed' },
+      });
+      assert.equal(renameTemplateKey.status, 403);
+      assert.equal(renameTemplateKey.json.error.code, 'SYSTEM_TEMPLATE_PROTECTED');
+
+      const deleteTemplate = await request(ctx.baseUrl, 'DELETE', `/api/admin/roles/${accountantRole.id}`, {
+        token: adminToken,
+      });
+      assert.equal(deleteTemplate.status, 403);
+      assert.equal(deleteTemplate.json.error.code, 'SYSTEM_TEMPLATE_PROTECTED');
+
+      // 4. Ensure facility is configured before cloning; verify cloned role receives facility_id (not NULL)
+      ctx.mockDb.getState().facilities.push({
+        id: 1,
+        code: 'TEST_FAC_1',
+        name: 'Test Facility #1',
+        is_active: 1,
+      });
+
+      const cloneRes = await request(ctx.baseUrl, 'POST', `/api/admin/roles/${accountantRole.id}/clone`, {
+        token: adminToken,
+        body: {
+          name: 'senior_accountant_custom',
+          display_name: 'Senior Accountant Custom',
+          copy_permissions: true,
+        },
+      });
+      assert.equal(cloneRes.status, 201);
+      const cloned = cloneRes.json.data.role;
+      assert.equal(cloned.role_classification, 'custom');
+      assert.equal(cloned.is_protected, false);
+      assert.equal(cloned.is_template, false);
+      assert.equal(cloned.facility_id, 1);
+
+      const delCloned = await request(ctx.baseUrl, 'DELETE', `/api/admin/roles/${cloned.id}`, {
+        token: adminToken,
+      });
+      assert.equal(delCloned.status, 200);
     });
 
     it('dashboard overview, appointments, revenue reconciliation, and bed occupancy return expected contracts', async () => {

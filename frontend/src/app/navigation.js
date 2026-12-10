@@ -9,6 +9,16 @@ import {
   Building2,
   FileSearch,
   UserCircle,
+  HeartHandshake,
+  ClipboardList,
+  CalendarPlus,
+  HeartPulse,
+  Stethoscope,
+  Pill,
+  FlaskConical,
+  ScanLine,
+  Receipt,
+  Scale,
 } from 'lucide-react';
 import { canAccessGuard } from '../utils/permissions.js';
 
@@ -17,6 +27,116 @@ import { canAccessGuard } from '../utils/permissions.js';
  * No fake modules or invented permission codes.
  */
 export const NAVIGATION_ITEMS = [
+  {
+    key: 'patients',
+    label: 'Patient Management',
+    path: '/patients',
+    icon: HeartHandshake,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Milestone 6C',
+    guard: { requiredPermissions: ['patients.view'] },
+  },
+  {
+    key: 'appointments-desk',
+    label: 'Appointments',
+    path: '/appointments',
+    icon: CalendarPlus,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Milestone 6E',
+    guard: { anyPermissions: ['appointments.view', 'appointments.create', 'appointments.manage'] },
+  },
+  {
+    key: 'visits',
+    label: 'Visits & Queue',
+    path: '/visits',
+    icon: ClipboardList,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Milestone 6C',
+    guard: { anyPermissions: ['visits.view', 'visits.manage_queue', 'triage.view', 'triage.record'] },
+  },
+  {
+    key: 'triage',
+    label: 'Nursing Triage',
+    path: '/triage',
+    icon: HeartPulse,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Milestone 6C',
+    guard: { anyPermissions: ['triage.view', 'triage.record'] },
+  },
+  {
+    key: 'doctor',
+    label: 'Doctor Queue',
+    path: '/doctor',
+    icon: Stethoscope,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Milestone 6C',
+    guard: { anyPermissions: ['consultations.create', 'consultations.update'] },
+  },
+  {
+    key: 'pharmacy',
+    label: 'Pharmacy',
+    path: '/pharmacy',
+    icon: Pill,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Milestone 6C',
+    guard: { requiredPermissions: ['pharmacy.view'] },
+  },
+  {
+    key: 'laboratory',
+    label: 'Laboratory',
+    path: '/laboratory',
+    icon: FlaskConical,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Milestone 6C',
+    guard: { requiredPermissions: ['lab.view'] },
+  },
+  {
+    key: 'imaging',
+    label: 'Imaging & Radiology',
+    path: '/imaging',
+    icon: ScanLine,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Milestone 6C',
+    guard: { requiredPermissions: ['imaging.view'] },
+  },
+  {
+    key: 'billing',
+    label: 'Billing & Cashier',
+    path: '/billing',
+    icon: Receipt,
+    section: 'Finance & Insurance',
+    implemented: true,
+    scheduledPhase: 'Milestone 6H',
+    guard: { anyPermissions: ['finance.invoices.view', 'finance.invoices.create', 'finance.payments.collect', 'billing.manage'] },
+  },
+  {
+    key: 'insurance',
+    label: 'Insurance & Claims',
+    path: '/insurance',
+    icon: ShieldCheck,
+    section: 'Finance & Insurance',
+    implemented: true,
+    scheduledPhase: 'Milestone 6H',
+    guard: { anyPermissions: ['insurance.view', 'insurance.claims.manage', 'insurance.claims.approve'] },
+  },
+  {
+    key: 'reconciliation',
+    label: 'Financial Reconciliation',
+    path: '/reconciliation',
+    icon: Scale,
+    section: 'Finance & Insurance',
+    implemented: true,
+    scheduledPhase: 'Milestone 6H',
+    guard: { anyPermissions: ['reports.view', 'finance.approve', 'billing.manage'] },
+  },
   {
     key: 'overview',
     label: 'Overview',
@@ -131,6 +251,27 @@ export function getPermittedNavigation(user) {
  * In Phase 4B, /profile is the first fully implemented destination for all roles.
  */
 export function getDefaultLandingPath(user) {
+  if (
+    canAccessGuard(user, { requiredPermissions: ['pharmacy.view'] }) &&
+    !canAccessGuard(user, { requiredPermissions: ['patients.create'] }) &&
+    !canAccessGuard(user, { requiredPermissions: ['consultations.create'] })
+  ) {
+    return '/pharmacy';
+  }
+  if (
+    canAccessGuard(user, { requiredPermissions: ['lab.view'] }) &&
+    !canAccessGuard(user, { requiredPermissions: ['patients.create'] }) &&
+    !canAccessGuard(user, { requiredPermissions: ['consultations.create'] })
+  ) {
+    return '/laboratory';
+  }
+  if (
+    canAccessGuard(user, { requiredPermissions: ['imaging.view'] }) &&
+    !canAccessGuard(user, { requiredPermissions: ['patients.create'] }) &&
+    !canAccessGuard(user, { requiredPermissions: ['consultations.create'] })
+  ) {
+    return '/imaging';
+  }
   const permitted = getPermittedNavigation(user);
   const firstImplemented = permitted.find((item) => item.implemented);
   return firstImplemented ? firstImplemented.path : '/profile';

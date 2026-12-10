@@ -127,13 +127,19 @@ async function createUser(req, res, next) {
       }
     }
 
-    const roleIds = parsePositiveIntArray(req.body?.role_ids, { allowEmpty: false });
-    if (!roleIds) {
-      throw new AppError(
-        400,
-        'Field "role_ids" is required and must be a non-empty array of positive integer role IDs.',
-        'VALIDATION_ERROR'
-      );
+    let assignments = null;
+    let roleIds = null;
+    if (Array.isArray(req.body?.assignments) && req.body.assignments.length > 0) {
+      assignments = req.body.assignments;
+    } else {
+      roleIds = parsePositiveIntArray(req.body?.role_ids, { allowEmpty: false });
+      if (!roleIds) {
+        throw new AppError(
+          400,
+          'Field "role_ids" or non-empty "assignments" array is required.',
+          'VALIDATION_ERROR'
+        );
+      }
     }
 
     const user = await usersService.createUser({
@@ -143,6 +149,7 @@ async function createUser(req, res, next) {
       departmentId,
       licenseNo,
       roleIds,
+      assignments,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -302,13 +309,19 @@ async function replaceUserRoles(req, res, next) {
       throw new AppError(400, 'Invalid user ID.', 'VALIDATION_ERROR');
     }
 
-    const roleIds = parsePositiveIntArray(req.body?.role_ids, { allowEmpty: false });
-    if (!roleIds) {
-      throw new AppError(
-        400,
-        'Field "role_ids" is required and must be a non-empty array of positive integer role IDs.',
-        'VALIDATION_ERROR'
-      );
+    let assignments = null;
+    let roleIds = null;
+    if (Array.isArray(req.body?.assignments) && req.body.assignments.length > 0) {
+      assignments = req.body.assignments;
+    } else {
+      roleIds = parsePositiveIntArray(req.body?.role_ids, { allowEmpty: false });
+      if (!roleIds) {
+        throw new AppError(
+          400,
+          'Field "role_ids" or non-empty "assignments" array is required.',
+          'VALIDATION_ERROR'
+        );
+      }
     }
 
     let reason = null;
@@ -322,6 +335,7 @@ async function replaceUserRoles(req, res, next) {
     const user = await usersService.replaceUserRoles({
       userId,
       roleIds,
+      assignments,
       reason,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
@@ -343,20 +357,42 @@ async function assignUserRoles(req, res, next) {
       throw new AppError(400, 'Invalid user ID.', 'VALIDATION_ERROR');
     }
 
+    let assignments = null;
     let roleIds = null;
-    if (req.body?.role_ids !== undefined) {
+    if (Array.isArray(req.body?.assignments) && req.body.assignments.length > 0) {
+      assignments = req.body.assignments;
+    } else if (req.body?.role_ids !== undefined) {
       roleIds = parsePositiveIntArray(req.body.role_ids, { allowEmpty: false });
     } else if (req.body?.role_id !== undefined) {
       const single = parsePositiveInt(req.body.role_id);
       if (single) {
-        roleIds = [single];
+        if (
+          req.body?.facility_id !== undefined ||
+          req.body?.department_id !== undefined ||
+          req.body?.scope_type !== undefined ||
+          req.body?.starts_at !== undefined ||
+          req.body?.expires_at !== undefined
+        ) {
+          assignments = [
+            {
+              role_id: single,
+              facility_id: req.body.facility_id ?? null,
+              department_id: req.body.department_id ?? null,
+              scope_type: req.body.scope_type ?? null,
+              starts_at: req.body.starts_at ?? null,
+              expires_at: req.body.expires_at ?? null,
+            },
+          ];
+        } else {
+          roleIds = [single];
+        }
       }
     }
 
-    if (!roleIds || roleIds.length === 0) {
+    if ((!roleIds || roleIds.length === 0) && (!assignments || assignments.length === 0)) {
       throw new AppError(
         400,
-        'Provide a valid "role_id" or non-empty "role_ids" array of positive integers.',
+        'Provide a valid "role_id", "role_ids", or non-empty "assignments" array.',
         'VALIDATION_ERROR'
       );
     }
@@ -372,6 +408,7 @@ async function assignUserRoles(req, res, next) {
     const user = await usersService.assignUserRoles({
       userId,
       roleIds,
+      assignments,
       reason,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
@@ -456,6 +493,77 @@ async function resetUserPassword(req, res, next) {
   }
 }
 
+async function updateUserRoleAssignmentStatus(req, res, next) {
+  try {
+    const userId = parsePositiveInt(req.params.id);
+    const assignmentId = parsePositiveInt(req.params.assignmentId);
+    if (!userId || !assignmentId) {
+      throw new AppError(400, 'Invalid user ID or assignment ID.', 'VALIDATION_ERROR');
+    }
+
+    if (typeof req.body?.is_active !== 'boolean') {
+      throw new AppError(400, 'Field "is_active" (boolean) is required.', 'VALIDATION_ERROR');
+    }
+
+    let reason = null;
+    if (req.body?.reason !== undefined && req.body?.reason !== null && String(req.body.reason).trim() !== '') {
+      reason = sanitizeString(String(req.body.reason), { maxLength: 255 });
+      if (reason === null) {
+        throw new AppError(400, 'Reason must be 255 characters or fewer.', 'VALIDATION_ERROR');
+      }
+    }
+
+    const user = await usersService.updateUserRoleAssignmentStatus({
+      userId,
+      assignmentId,
+      isActive: req.body.is_active,
+      reason,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: { user },
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function removeUserRoleAssignment(req, res, next) {
+  try {
+    const userId = parsePositiveInt(req.params.id);
+    const assignmentId = parsePositiveInt(req.params.assignmentId);
+    if (!userId || !assignmentId) {
+      throw new AppError(400, 'Invalid user ID or assignment ID.', 'VALIDATION_ERROR');
+    }
+
+    let reason = null;
+    if (req.body?.reason !== undefined && req.body?.reason !== null && String(req.body.reason).trim() !== '') {
+      reason = sanitizeString(String(req.body.reason), { maxLength: 255 });
+      if (reason === null) {
+        throw new AppError(400, 'Reason must be 255 characters or fewer.', 'VALIDATION_ERROR');
+      }
+    }
+
+    const user = await usersService.removeUserRoleAssignment({
+      userId,
+      assignmentId,
+      reason,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: { user },
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   listUsers,
   getUserById,
@@ -465,5 +573,7 @@ module.exports = {
   replaceUserRoles,
   assignUserRoles,
   removeUserRole,
+  updateUserRoleAssignmentStatus,
+  removeUserRoleAssignment,
   resetUserPassword,
 };

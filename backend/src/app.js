@@ -7,6 +7,13 @@ const { apiRateLimiter } = require('./middleware/rateLimit.middleware');
 const { notFoundHandler, errorHandler } = require('./middleware/error.middleware');
 const authRoutes = require('./routes/auth.routes');
 const adminRoutes = require('./routes/admin.routes');
+const patientsRoutes = require('./routes/patients.routes');
+const visitsRoutes = require('./routes/visits.routes');
+const consultationsRoutes = require('./routes/consultations.routes');
+const pharmacyRoutes = require('./routes/pharmacy.routes');
+const diagnosticsRoutes = require('./routes/diagnostics.routes');
+const appointmentsRoutes = require('./routes/appointments.routes');
+const billingRoutes = require('./routes/billing.routes');
 
 const app = express();
 
@@ -39,6 +46,13 @@ app.get('/api/health', async (req, res) => {
 
 app.use('/api/auth', authRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/patients', patientsRoutes);
+app.use('/api/appointments', appointmentsRoutes);
+app.use('/api/visits', visitsRoutes);
+app.use('/api/clinical', consultationsRoutes);
+app.use('/api/pharmacy', pharmacyRoutes);
+app.use('/api/diagnostics', diagnosticsRoutes);
+app.use('/api/billing', billingRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

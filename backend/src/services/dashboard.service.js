@@ -56,7 +56,7 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
   const asOfDate = to || getTodayIsoDate();
 
   // 1. Period Invoicing (invoices.created_at — NEVER joined to payments)
-  const invConditions = [];
+  const invConditions = ["i.status NOT IN ('draft', 'cancelled')"];
   const invParams = [];
   if (from) {
     invConditions.push('DATE(i.created_at) >= ?');
@@ -96,16 +96,17 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
     paid: { count: 0, total_amount: 0 },
   };
   for (const row of invStatusRows) {
-    if (byStatus[row.status]) {
-      byStatus[row.status] = {
-        count: Number(row.count),
-        total_amount: roundMoney(row.total_amount),
+    const key = row.status === 'issued' ? 'pending' : row.status;
+    if (byStatus[key]) {
+      byStatus[key] = {
+        count: byStatus[key].count + Number(row.count),
+        total_amount: roundMoney(byStatus[key].total_amount + Number(row.total_amount)),
       };
     }
   }
 
   // 2. Period Collections (payments.paid_at — separate query)
-  const payConditions = [];
+  const payConditions = ["p.status = 'recorded'"];
   const payParams = [];
   if (from) {
     payConditions.push('DATE(p.paid_at) >= ?');
@@ -155,7 +156,7 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
   );
 
   // 3. Outstanding Balances on Period Invoices (per-invoice pre-aggregated payments <= asOfDate)
-  const periodOutConditions = ['DATE(i.created_at) <= ?'];
+  const periodOutConditions = ["i.status NOT IN ('draft', 'cancelled')", 'DATE(i.created_at) <= ?'];
   const periodOutParams = [asOfDate, asOfDate];
   if (from) {
     periodOutConditions.push('DATE(i.created_at) >= ?');
@@ -182,7 +183,7 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
          SUM(CASE WHEN method <> 'insurance' THEN amount ELSE 0 END) AS paid_patient,
          SUM(CASE WHEN method = 'insurance' THEN amount ELSE 0 END) AS paid_insurance
        FROM payments
-       WHERE DATE(paid_at) <= ?
+       WHERE DATE(paid_at) <= ? AND status = 'recorded'
        GROUP BY invoice_id
      ) p ON p.invoice_id = i.id
      WHERE ${periodOutConditions.join(' AND ')}`,
@@ -222,10 +223,10 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
          SUM(CASE WHEN method <> 'insurance' THEN amount ELSE 0 END) AS paid_patient,
          SUM(CASE WHEN method = 'insurance' THEN amount ELSE 0 END) AS paid_insurance
        FROM payments
-       WHERE DATE(paid_at) <= ?
+       WHERE DATE(paid_at) <= ? AND status = 'recorded'
        GROUP BY invoice_id
      ) p ON p.invoice_id = i.id
-     WHERE DATE(i.created_at) <= ?`,
+     WHERE DATE(i.created_at) <= ? AND i.status NOT IN ('draft', 'cancelled')`,
     [asOfDate, asOfDate]
   );
 

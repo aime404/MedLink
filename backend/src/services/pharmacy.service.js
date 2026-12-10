@@ -1,0 +1,1025 @@
+const { pool, withTransaction } = require('../config/db');
+const { AppError } = require('../middleware/error.middleware');
+const { escapeLikePattern } = require('../utils/validation');
+const { logAuditEvent } = require('./audit.service');
+const { emitBillingEventTx, voidOrReverseBillingEventTx } = require('./billingEngine.service');
+
+const PRESCRIPTION_STATUSES = [
+  'prescribed',
+  'paid',
+  'partially_dispensed',
+  'dispensed',
+  'cancelled',
+];
+
+const DISPENSATION_STATUSES = ['recorded', 'reversed'];
+const DISPENSE_TYPES = ['partial', 'full'];
+
+function formatPrescriptionRow(r) {
+  const quantity = Number(r.quantity || 0);
+  const dispensedQty = Number(r.dispensed_quantity || 0);
+  const remainingQty = Math.max(0, quantity - dispensedQty);
+  return {
+    id: Number(r.id),
+    visit_id: Number(r.visit_id),
+    consultation_id: r.consultation_id ? Number(r.consultation_id) : null,
+    visit_no: r.visit_no || null,
+    visit_type: r.visit_type || null,
+    visit_status: r.visit_status || null,
+    department_name: r.department_name || null,
+    patient_id: r.patient_id !== undefined && r.patient_id !== null ? Number(r.patient_id) : null,
+    patient_no: r.patient_no || null,
+    patient_name: r.patient_name || null,
+    patient_sex: r.patient_sex || null,
+    patient_dob: r.patient_dob || null,
+    patient_phone: r.patient_phone || null,
+    patient_allergies: r.patient_allergies || null,
+    patient_chronic_diseases: r.patient_chronic_diseases || null,
+    drug_id: Number(r.drug_id),
+    drug_code: r.drug_code || null,
+    drug_name: r.drug_name || null,
+    drug_unit: r.drug_unit || null,
+    drug_stock_qty: r.drug_stock_qty !== undefined && r.drug_stock_qty !== null ? Number(r.drug_stock_qty) : 0,
+    prescribed_by: Number(r.prescribed_by),
+    prescribed_by_name: r.prescribed_by_name || null,
+    dose: r.dose || null,
+    frequency: r.frequency || null,
+    duration_days: r.duration_days !== null && r.duration_days !== undefined ? Number(r.duration_days) : null,
+    instructions: r.instructions || null,
+    quantity,
+    dispensed_quantity: dispensedQty,
+    remaining_quantity: remainingQty,
+    unit_price: Number(r.unit_price || 0),
+    status: r.status || 'prescribed',
+    status_reason: r.status_reason || null,
+    dispensed_by: r.dispensed_by ? Number(r.dispensed_by) : null,
+    dispensed_by_name: r.dispensed_by_name || null,
+    dispensed_at: r.dispensed_at || null,
+    cancelled_by: r.cancelled_by ? Number(r.cancelled_by) : null,
+    cancelled_by_name: r.cancelled_by_name || null,
+    cancelled_at: r.cancelled_at || null,
+    created_at: r.created_at || null,
+  };
+}
+
+function formatDispensationRow(d) {
+  return {
+    id: Number(d.id),
+    prescription_id: Number(d.prescription_id),
+    visit_id: Number(d.visit_id),
+    visit_no: d.visit_no || null,
+    patient_id: d.patient_id ? Number(d.patient_id) : null,
+    patient_no: d.patient_no || null,
+    patient_name: d.patient_name || null,
+    drug_id: Number(d.drug_id),
+    drug_code: d.drug_code || null,
+    drug_name: d.drug_name || null,
+    drug_unit: d.drug_unit || null,
+    prescribed_quantity: d.prescribed_quantity !== undefined && d.prescribed_quantity !== null ? Number(d.prescribed_quantity) : null,
+    dose: d.dose || null,
+    frequency: d.frequency || null,
+    dispensed_by: Number(d.dispensed_by),
+    dispensed_by_name: d.dispensed_by_name || null,
+    quantity_dispensed: Number(d.quantity_dispensed),
+    dispense_type: d.dispense_type,
+    status: d.status,
+    batch_number: d.batch_number || null,
+    notes: d.notes || null,
+    client_request_id: d.client_request_id || null,
+    dispensed_at: d.dispensed_at || null,
+    reversed_by: d.reversed_by ? Number(d.reversed_by) : null,
+    reversed_by_name: d.reversed_by_name || null,
+    reversed_at: d.reversed_at || null,
+    reversal_reason: d.reversal_reason || null,
+  };
+}
+
+async function getPharmacyDashboard() {
+  const [[summaryRow]] = await pool.execute(
+    `SELECT
+       SUM(CASE WHEN status IN ('prescribed', 'paid') THEN 1 ELSE 0 END) AS pending_count,
+       SUM(CASE WHEN status = 'partially_dispensed' THEN 1 ELSE 0 END) AS partially_dispensed_count,
+       SUM(CASE WHEN status = 'dispensed' THEN 1 ELSE 0 END) AS dispensed_count,
+       SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count,
+       COUNT(*) AS total_prescriptions
+     FROM prescriptions`
+  );
+
+  const [[todayRow]] = await pool.execute(
+    `SELECT
+       COUNT(*) AS dispensed_today_count,
+       COALESCE(SUM(quantity_dispensed), 0) AS units_dispensed_today
+     FROM prescription_dispensations
+     WHERE status = 'recorded' AND DATE(dispensed_at) = CURDATE()`
+  );
+
+  const [[stockRow]] = await pool.execute(
+    `SELECT
+       COUNT(*) AS total_drugs,
+       SUM(CASE WHEN stock_qty <= 20 THEN 1 ELSE 0 END) AS low_stock_drugs_count
+     FROM drugs`
+  );
+
+  const [recentDispensations] = await pool.execute(
+    `SELECT
+       pd.id,
+       pd.prescription_id,
+       pd.visit_id,
+       v.visit_no,
+       v.patient_id,
+       p.patient_no,
+       p.full_name AS patient_name,
+       pd.drug_id,
+       dr.code AS drug_code,
+       dr.name AS drug_name,
+       dr.unit AS drug_unit,
+       pr.quantity AS prescribed_quantity,
+       pr.dose,
+       pr.frequency,
+       pd.dispensed_by,
+       u_disp.full_name AS dispensed_by_name,
+       pd.quantity_dispensed,
+       pd.dispense_type,
+       pd.status,
+       pd.batch_number,
+       pd.notes,
+       pd.client_request_id,
+       pd.dispensed_at,
+       pd.reversed_by,
+       u_rev.full_name AS reversed_by_name,
+       pd.reversed_at,
+       pd.reversal_reason
+     FROM prescription_dispensations pd
+     INNER JOIN prescriptions pr ON pr.id = pd.prescription_id
+     INNER JOIN visits v ON v.id = pd.visit_id
+     INNER JOIN patients p ON p.id = v.patient_id
+     LEFT JOIN drugs dr ON dr.id = pd.drug_id
+     LEFT JOIN users u_disp ON u_disp.id = pd.dispensed_by
+     LEFT JOIN users u_rev ON u_rev.id = pd.reversed_by
+     ORDER BY pd.dispensed_at DESC, pd.id DESC
+     LIMIT 8`
+  );
+
+  const [drugs] = await pool.execute(
+    `SELECT id, code, name, unit, unit_price, stock_qty
+     FROM drugs
+     ORDER BY stock_qty ASC, name ASC`
+  );
+
+  return {
+    summary: {
+      pending_count: Number(summaryRow?.pending_count || 0),
+      partially_dispensed_count: Number(summaryRow?.partially_dispensed_count || 0),
+      dispensed_count: Number(summaryRow?.dispensed_count || 0),
+      cancelled_count: Number(summaryRow?.cancelled_count || 0),
+      total_prescriptions: Number(summaryRow?.total_prescriptions || 0),
+      dispensed_today_count: Number(todayRow?.dispensed_today_count || 0),
+      units_dispensed_today: Number(todayRow?.units_dispensed_today || 0),
+      total_drugs: Number(stockRow?.total_drugs || 0),
+      low_stock_drugs_count: Number(stockRow?.low_stock_drugs_count || 0),
+    },
+    recent_dispensations: recentDispensations.map(formatDispensationRow),
+    drugs: drugs.map((d) => ({
+      id: Number(d.id),
+      code: d.code || null,
+      name: d.name,
+      unit: d.unit || null,
+      unit_price: Number(d.unit_price || 0),
+      stock_qty: Number(d.stock_qty || 0),
+    })),
+  };
+}
+
+async function listPharmacyPrescriptions({
+  search = null,
+  status = null,
+  visitId = null,
+  patientId = null,
+  page = 1,
+  limit = 20,
+} = {}) {
+  const conditions = ["v.status <> 'cancelled'"];
+  const params = [];
+
+  if (search) {
+    const escaped = `%${escapeLikePattern(search)}%`;
+    conditions.push(
+      "(p.full_name LIKE ? ESCAPE '\\\\' OR p.patient_no LIKE ? ESCAPE '\\\\' OR v.visit_no LIKE ? ESCAPE '\\\\' OR dr.name LIKE ? ESCAPE '\\\\' OR COALESCE(dr.code, '') LIKE ? ESCAPE '\\\\' OR COALESCE(u_doc.full_name, '') LIKE ? ESCAPE '\\\\')"
+    );
+    params.push(escaped, escaped, escaped, escaped, escaped, escaped);
+  }
+
+  if (status === 'pending_queue') {
+    conditions.push("pr.status IN ('prescribed', 'paid', 'partially_dispensed')");
+  } else if (status) {
+    conditions.push('pr.status = ?');
+    params.push(status);
+  }
+
+  if (visitId) {
+    conditions.push('pr.visit_id = ?');
+    params.push(visitId);
+  }
+
+  if (patientId) {
+    conditions.push('v.patient_id = ?');
+    params.push(patientId);
+  }
+
+  const whereClause = `WHERE ${conditions.join(' AND ')}`;
+  const offset = (page - 1) * limit;
+
+  const [[countRow]] = await pool.execute(
+    `SELECT COUNT(*) AS total
+     FROM prescriptions pr
+     INNER JOIN visits v ON v.id = pr.visit_id
+     INNER JOIN patients p ON p.id = v.patient_id
+     LEFT JOIN drugs dr ON dr.id = pr.drug_id
+     LEFT JOIN users u_doc ON u_doc.id = pr.prescribed_by
+     ${whereClause}`,
+    params
+  );
+
+  const total = Number(countRow?.total || 0);
+
+  const [rows] = await pool.execute(
+    `SELECT
+       pr.id,
+       pr.visit_id,
+       pr.consultation_id,
+       v.visit_no,
+       v.visit_type,
+       v.status AS visit_status,
+       d.name AS department_name,
+       v.patient_id,
+       p.patient_no,
+       p.full_name AS patient_name,
+       p.sex AS patient_sex,
+       DATE_FORMAT(p.date_of_birth, '%Y-%m-%d') AS patient_dob,
+       p.phone AS patient_phone,
+       p.allergies AS patient_allergies,
+       p.chronic_diseases AS patient_chronic_diseases,
+       pr.drug_id,
+       dr.code AS drug_code,
+       dr.name AS drug_name,
+       dr.unit AS drug_unit,
+       dr.stock_qty AS drug_stock_qty,
+       pr.prescribed_by,
+       u_doc.full_name AS prescribed_by_name,
+       pr.dose,
+       pr.frequency,
+       pr.duration_days,
+       pr.instructions,
+       pr.quantity,
+       pr.dispensed_quantity,
+       pr.unit_price,
+       pr.status,
+       pr.status_reason,
+       pr.dispensed_by,
+       u_disp.full_name AS dispensed_by_name,
+       pr.dispensed_at,
+       pr.cancelled_by,
+       u_can.full_name AS cancelled_by_name,
+       pr.cancelled_at,
+       pr.created_at
+     FROM prescriptions pr
+     INNER JOIN visits v ON v.id = pr.visit_id
+     INNER JOIN patients p ON p.id = v.patient_id
+     LEFT JOIN visit_queues vq ON vq.visit_id = v.id
+     LEFT JOIN departments d ON d.id = vq.department_id
+     LEFT JOIN drugs dr ON dr.id = pr.drug_id
+     LEFT JOIN users u_doc ON u_doc.id = pr.prescribed_by
+     LEFT JOIN users u_disp ON u_disp.id = pr.dispensed_by
+     LEFT JOIN users u_can ON u_can.id = pr.cancelled_by
+     ${whereClause}
+     ORDER BY FIELD(pr.status, 'prescribed', 'paid', 'partially_dispensed', 'dispensed', 'cancelled'), pr.created_at DESC, pr.id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+
+  const [[summaryRow]] = await pool.execute(
+    `SELECT
+       SUM(CASE WHEN pr.status IN ('prescribed', 'paid') THEN 1 ELSE 0 END) AS pending_count,
+       SUM(CASE WHEN pr.status = 'partially_dispensed' THEN 1 ELSE 0 END) AS partially_dispensed_count,
+       SUM(CASE WHEN pr.status = 'dispensed' THEN 1 ELSE 0 END) AS dispensed_count,
+       SUM(CASE WHEN pr.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count
+     FROM prescriptions pr
+     INNER JOIN visits v ON v.id = pr.visit_id
+     WHERE v.status <> 'cancelled'`
+  );
+
+  return {
+    prescriptions: rows.map(formatPrescriptionRow),
+    summary: {
+      pending_count: Number(summaryRow?.pending_count || 0),
+      partially_dispensed_count: Number(summaryRow?.partially_dispensed_count || 0),
+      dispensed_count: Number(summaryRow?.dispensed_count || 0),
+      cancelled_count: Number(summaryRow?.cancelled_count || 0),
+    },
+    pagination: {
+      page,
+      limit,
+      total,
+      total_pages: Math.max(1, Math.ceil(total / limit)),
+    },
+  };
+}
+
+async function getPrescriptionDetail(prescriptionId, executor = pool) {
+  const [rows] = await executor.execute(
+    `SELECT
+       pr.id,
+       pr.visit_id,
+       pr.consultation_id,
+       v.visit_no,
+       v.visit_type,
+       v.status AS visit_status,
+       d.name AS department_name,
+       v.patient_id,
+       p.patient_no,
+       p.full_name AS patient_name,
+       p.sex AS patient_sex,
+       DATE_FORMAT(p.date_of_birth, '%Y-%m-%d') AS patient_dob,
+       p.phone AS patient_phone,
+       p.allergies AS patient_allergies,
+       p.chronic_diseases AS patient_chronic_diseases,
+       pr.drug_id,
+       dr.code AS drug_code,
+       dr.name AS drug_name,
+       dr.unit AS drug_unit,
+       dr.stock_qty AS drug_stock_qty,
+       pr.prescribed_by,
+       u_doc.full_name AS prescribed_by_name,
+       pr.dose,
+       pr.frequency,
+       pr.duration_days,
+       pr.instructions,
+       pr.quantity,
+       pr.dispensed_quantity,
+       pr.unit_price,
+       pr.status,
+       pr.status_reason,
+       pr.dispensed_by,
+       u_disp.full_name AS dispensed_by_name,
+       pr.dispensed_at,
+       pr.cancelled_by,
+       u_can.full_name AS cancelled_by_name,
+       pr.cancelled_at,
+       pr.created_at
+     FROM prescriptions pr
+     INNER JOIN visits v ON v.id = pr.visit_id
+     INNER JOIN patients p ON p.id = v.patient_id
+     LEFT JOIN visit_queues vq ON vq.visit_id = v.id
+     LEFT JOIN departments d ON d.id = vq.department_id
+     LEFT JOIN drugs dr ON dr.id = pr.drug_id
+     LEFT JOIN users u_doc ON u_doc.id = pr.prescribed_by
+     LEFT JOIN users u_disp ON u_disp.id = pr.dispensed_by
+     LEFT JOIN users u_can ON u_can.id = pr.cancelled_by
+     WHERE pr.id = ?
+     LIMIT 1`,
+    [prescriptionId]
+  );
+
+  if (rows.length === 0) {
+    throw new AppError(404, 'Prescription not found.', 'PRESCRIPTION_NOT_FOUND');
+  }
+
+  const [historyRows] = await executor.execute(
+    `SELECT
+       pd.id,
+       pd.prescription_id,
+       pd.visit_id,
+       v.visit_no,
+       v.patient_id,
+       p.patient_no,
+       p.full_name AS patient_name,
+       pd.drug_id,
+       dr.code AS drug_code,
+       dr.name AS drug_name,
+       dr.unit AS drug_unit,
+       pr.quantity AS prescribed_quantity,
+       pr.dose,
+       pr.frequency,
+       pd.dispensed_by,
+       u_disp.full_name AS dispensed_by_name,
+       pd.quantity_dispensed,
+       pd.dispense_type,
+       pd.status,
+       pd.batch_number,
+       pd.notes,
+       pd.client_request_id,
+       pd.dispensed_at,
+       pd.reversed_by,
+       u_rev.full_name AS reversed_by_name,
+       pd.reversed_at,
+       pd.reversal_reason
+     FROM prescription_dispensations pd
+     INNER JOIN prescriptions pr ON pr.id = pd.prescription_id
+     INNER JOIN visits v ON v.id = pd.visit_id
+     INNER JOIN patients p ON p.id = v.patient_id
+     LEFT JOIN drugs dr ON dr.id = pd.drug_id
+     LEFT JOIN users u_disp ON u_disp.id = pd.dispensed_by
+     LEFT JOIN users u_rev ON u_rev.id = pd.reversed_by
+     WHERE pd.prescription_id = ?
+     ORDER BY pd.dispensed_at DESC, pd.id DESC`,
+    [prescriptionId]
+  );
+
+  const dispIds = historyRows.map((h) => Number(h.id));
+  const auditConditions = ["(al.table_name = 'prescriptions' AND al.record_id = ?)"];
+  const auditParams = [prescriptionId];
+  if (dispIds.length > 0) {
+    auditConditions.push(`(al.table_name = 'prescription_dispensations' AND al.record_id IN (${dispIds.map(() => '?').join(', ')}))`);
+    auditParams.push(...dispIds);
+  }
+  const [auditRows] = await executor.execute(
+    `SELECT
+       al.id,
+       al.user_id,
+       u.full_name AS actor_name,
+       al.action,
+       al.table_name,
+       al.record_id,
+       al.reason,
+       al.created_at
+     FROM audit_logs al
+     LEFT JOIN users u ON u.id = al.user_id
+     WHERE ${auditConditions.join(' OR ')}
+     ORDER BY al.created_at DESC, al.id DESC
+     LIMIT 40`,
+    auditParams
+  );
+
+  return {
+    prescription: formatPrescriptionRow(rows[0]),
+    dispensing_history: historyRows.map(formatDispensationRow),
+    audit_history: auditRows.map((a) => ({
+      id: Number(a.id),
+      user_id: a.user_id ? Number(a.user_id) : null,
+      actor_name: a.actor_name || null,
+      action: a.action,
+      table_name: a.table_name,
+      record_id: a.record_id ? Number(a.record_id) : null,
+      reason: a.reason || null,
+      created_at: a.created_at || null,
+    })),
+  };
+}
+
+async function dispensePrescription({
+  prescriptionId,
+  quantityDispensed,
+  batchNumber = null,
+  notes = null,
+  clientRequestId = null,
+  actorId,
+  requestMeta = {},
+}) {
+  const dispensationId = await withTransaction(async (conn) => {
+    // 1. Lock prescription row first
+    const [rxRows] = await conn.execute(
+      `SELECT id, visit_id, drug_id, quantity, dispensed_quantity, status, dispensed_by, dispensed_at
+       FROM prescriptions
+       WHERE id = ?
+       FOR UPDATE`,
+      [prescriptionId]
+    );
+    if (rxRows.length === 0) {
+      throw new AppError(404, 'Prescription not found.', 'PRESCRIPTION_NOT_FOUND');
+    }
+    const pr = rxRows[0];
+
+    // 2. Lock parent visit to block dispensing only if the visit itself was cancelled
+    const [visitRows] = await conn.execute(
+      `SELECT id, visit_no, patient_id, status FROM visits WHERE id = ? FOR UPDATE`,
+      [pr.visit_id]
+    );
+    if (visitRows.length === 0) {
+      throw new AppError(404, 'Associated visit not found.', 'VISIT_NOT_FOUND');
+    }
+    if (visitRows[0].status === 'cancelled') {
+      throw new AppError(
+        409,
+        `Cannot dispense prescription for cancelled visit "${visitRows[0].visit_no}".`,
+        'VISIT_NOT_ACTIVE'
+      );
+    }
+
+    // 3. Enforce idempotency / duplicate submission prevention if clientRequestId supplied
+    if (clientRequestId) {
+      const [dupRows] = await conn.execute(
+        `SELECT id FROM prescription_dispensations WHERE prescription_id = ? AND client_request_id = ? LIMIT 1`,
+        [prescriptionId, clientRequestId]
+      );
+      if (dupRows.length > 0) {
+        throw new AppError(
+          409,
+          'This dispensing request has already been processed.',
+          'DUPLICATE_DISPENSATION'
+        );
+      }
+    }
+
+    // 4. Validate prescription status and remaining dispensable balance
+    if (pr.status === 'cancelled' || pr.status === 'dispensed') {
+      throw new AppError(
+        409,
+        `Prescription cannot be dispensed from status "${pr.status}".`,
+        'INVALID_STATUS_TRANSITION'
+      );
+    }
+
+    const totalPrescribed = Number(pr.quantity);
+    const alreadyDispensed = Number(pr.dispensed_quantity || 0);
+    const remaining = totalPrescribed - alreadyDispensed;
+
+    if (remaining <= 0) {
+      throw new AppError(
+        409,
+        'Prescription has already been fully dispensed.',
+        'INVALID_STATUS_TRANSITION'
+      );
+    }
+
+    if (quantityDispensed > remaining) {
+      throw new AppError(
+        409,
+        `Cannot dispense ${quantityDispensed}; only ${remaining} remaining of ${totalPrescribed} prescribed.`,
+        'QUANTITY_EXCEEDED'
+      );
+    }
+
+    // 5. Lock drug inventory row and validate sufficient stock
+    const [drugRows] = await conn.execute(
+      `SELECT id, name, unit, stock_qty FROM drugs WHERE id = ? FOR UPDATE`,
+      [pr.drug_id]
+    );
+    if (drugRows.length === 0) {
+      throw new AppError(404, 'Prescribed medication not found in drug catalog.', 'DRUG_NOT_FOUND');
+    }
+    const drug = drugRows[0];
+    const currentStock = Number(drug.stock_qty || 0);
+    if (currentStock < quantityDispensed) {
+      throw new AppError(
+        409,
+        `Insufficient pharmacy stock for "${drug.name}": available ${currentStock}, requested ${quantityDispensed}.`,
+        'INSUFFICIENT_STOCK'
+      );
+    }
+
+    const nextDispensedTotal = alreadyDispensed + quantityDispensed;
+    const dispenseType = nextDispensedTotal === totalPrescribed ? 'full' : 'partial';
+    const nextStatus = dispenseType === 'full' ? 'dispensed' : 'partially_dispensed';
+    const nextStock = currentStock - quantityDispensed;
+
+    let insRes;
+    try {
+      [insRes] = await conn.execute(
+        `INSERT INTO prescription_dispensations
+           (prescription_id, visit_id, drug_id, dispensed_by, quantity_dispensed, dispense_type, status, batch_number, notes, client_request_id, facility_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'recorded', ?, ?, ?, NULL)`,
+        [
+          prescriptionId,
+          pr.visit_id,
+          pr.drug_id,
+          actorId,
+          quantityDispensed,
+          dispenseType,
+          batchNumber,
+          notes,
+          clientRequestId,
+        ]
+      );
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY') {
+        throw new AppError(
+          409,
+          'This dispensing request has already been processed.',
+          'DUPLICATE_DISPENSATION'
+        );
+      }
+      throw err;
+    }
+
+    await conn.execute(`UPDATE drugs SET stock_qty = stock_qty - ? WHERE id = ?`, [
+      quantityDispensed,
+      pr.drug_id,
+    ]);
+
+    await conn.execute(
+      `UPDATE prescriptions
+       SET dispensed_quantity = ?,
+           status = ?,
+           dispensed_by = ?,
+           dispensed_at = NOW()
+       WHERE id = ?`,
+      [nextDispensedTotal, nextStatus, actorId, prescriptionId]
+    );
+
+    await emitBillingEventTx(conn, {
+      patientId: Number(visitRows[0].patient_id),
+      visitId: Number(pr.visit_id),
+      sourceModule: 'pharmacy',
+      sourceType: 'dispensation',
+      sourceId: insRes.insertId,
+      activeSourceKey: `disp:${insRes.insertId}`,
+      drugId: Number(pr.drug_id),
+      description: `${drug.name} (${quantityDispensed} ${drug.unit || 'unit'})`,
+      quantity: quantityDispensed,
+      fallbackUnitPrice: Number(pr.unit_price || 0),
+      performedBy: actorId,
+      actorId,
+    });
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'create',
+        tableName: 'prescription_dispensations',
+        recordId: insRes.insertId,
+        oldValue: {
+          prescription_id: prescriptionId,
+          status: pr.status,
+          dispensed_quantity: alreadyDispensed,
+          drug_stock_qty: currentStock,
+        },
+        newValue: {
+          dispensation_id: insRes.insertId,
+          prescription_id: prescriptionId,
+          visit_id: Number(pr.visit_id),
+          drug_id: Number(pr.drug_id),
+          drug_name: drug.name,
+          quantity_dispensed: quantityDispensed,
+          dispense_type: dispenseType,
+          next_status: nextStatus,
+          total_dispensed: nextDispensedTotal,
+          remaining_quantity: totalPrescribed - nextDispensedTotal,
+          drug_stock_qty: nextStock,
+          batch_number: batchNumber,
+          notes,
+          ...requestMeta,
+        },
+        reason:
+          dispenseType === 'full'
+            ? 'Medication dispensing completed'
+            : 'Partial medication dispensing recorded',
+      },
+      conn
+    );
+
+    return insRes.insertId;
+  });
+
+  const detail = await getPrescriptionDetail(prescriptionId);
+  return {
+    ...detail,
+    dispensation:
+      detail.dispensing_history.find((d) => d.id === Number(dispensationId)) ||
+      detail.dispensing_history[0] ||
+      null,
+  };
+}
+
+async function reverseDispensation({
+  dispensationId,
+  reason,
+  actorId,
+  requestMeta = {},
+}) {
+  const prescriptionId = await withTransaction(async (conn) => {
+    const [dispRows] = await conn.execute(
+      `SELECT * FROM prescription_dispensations WHERE id = ? FOR UPDATE`,
+      [dispensationId]
+    );
+    if (dispRows.length === 0) {
+      throw new AppError(404, 'Dispensing transaction not found.', 'DISPENSATION_NOT_FOUND');
+    }
+    const disp = dispRows[0];
+    if (disp.status === 'reversed') {
+      throw new AppError(
+        409,
+        'This dispensing transaction has already been reversed.',
+        'ALREADY_REVERSED'
+      );
+    }
+
+    const [rxRows] = await conn.execute(
+      `SELECT id, visit_id, drug_id, quantity, dispensed_quantity, status
+       FROM prescriptions
+       WHERE id = ?
+       FOR UPDATE`,
+      [disp.prescription_id]
+    );
+    if (rxRows.length === 0) {
+      throw new AppError(404, 'Prescription not found.', 'PRESCRIPTION_NOT_FOUND');
+    }
+    const pr = rxRows[0];
+    if (pr.status === 'cancelled') {
+      throw new AppError(
+        409,
+        'Cannot reverse dispensation for a cancelled prescription.',
+        'INVALID_STATUS_TRANSITION'
+      );
+    }
+
+    const [drugRows] = await conn.execute(
+      `SELECT id, name, stock_qty FROM drugs WHERE id = ? FOR UPDATE`,
+      [disp.drug_id]
+    );
+    if (drugRows.length === 0) {
+      throw new AppError(404, 'Drug record not found.', 'DRUG_NOT_FOUND');
+    }
+    const drug = drugRows[0];
+
+    const qtyToRestore = Number(disp.quantity_dispensed);
+    const prevDispensedTotal = Number(pr.dispensed_quantity || 0);
+    const nextDispensedTotal = Math.max(0, prevDispensedTotal - qtyToRestore);
+    const nextStatus =
+      nextDispensedTotal === 0
+        ? 'prescribed'
+        : nextDispensedTotal >= Number(pr.quantity)
+          ? 'dispensed'
+          : 'partially_dispensed';
+
+    await conn.execute(
+      `UPDATE prescription_dispensations
+       SET status = 'reversed',
+           reversed_by = ?,
+           reversed_at = NOW(),
+           reversal_reason = ?
+       WHERE id = ?`,
+      [actorId, reason, dispensationId]
+    );
+
+    await conn.execute(`UPDATE drugs SET stock_qty = stock_qty + ? WHERE id = ?`, [
+      qtyToRestore,
+      disp.drug_id,
+    ]);
+
+    if (nextDispensedTotal === 0) {
+      await conn.execute(
+        `UPDATE prescriptions
+         SET dispensed_quantity = 0,
+             status = 'prescribed',
+             dispensed_by = NULL,
+             dispensed_at = NULL
+         WHERE id = ?`,
+        [pr.id]
+      );
+    } else {
+      await conn.execute(
+        `UPDATE prescriptions
+         SET dispensed_quantity = ?,
+             status = ?
+         WHERE id = ?`,
+        [nextDispensedTotal, nextStatus, pr.id]
+      );
+    }
+
+    await voidOrReverseBillingEventTx(conn, {
+      activeSourceKey: `disp:${dispensationId}`,
+      nextStatus: 'reversed',
+      reason,
+      actorId,
+      requestMeta,
+    });
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'prescription_dispensations',
+        recordId: dispensationId,
+        oldValue: {
+          status: 'recorded',
+          prescription_status: pr.status,
+          dispensed_quantity: prevDispensedTotal,
+          drug_stock_qty: Number(drug.stock_qty || 0),
+        },
+        newValue: {
+          status: 'reversed',
+          prescription_status: nextStatus,
+          dispensed_quantity: nextDispensedTotal,
+          quantity_restored: qtyToRestore,
+          drug_stock_qty: Number(drug.stock_qty || 0) + qtyToRestore,
+          reversal_reason: reason,
+          ...requestMeta,
+        },
+        reason: `Pharmacy dispensation reversed: ${reason}`,
+      },
+      conn
+    );
+
+    return Number(pr.id);
+  });
+
+  return getPrescriptionDetail(prescriptionId);
+}
+
+async function listDispensations({
+  search = null,
+  status = null,
+  dispenseType = null,
+  page = 1,
+  limit = 20,
+} = {}) {
+  const conditions = [];
+  const params = [];
+
+  if (search) {
+    const escaped = `%${escapeLikePattern(search)}%`;
+    conditions.push(
+      "(p.full_name LIKE ? ESCAPE '\\\\' OR p.patient_no LIKE ? ESCAPE '\\\\' OR v.visit_no LIKE ? ESCAPE '\\\\' OR dr.name LIKE ? ESCAPE '\\\\' OR COALESCE(pd.batch_number, '') LIKE ? ESCAPE '\\\\' OR COALESCE(u_disp.full_name, '') LIKE ? ESCAPE '\\\\')"
+    );
+    params.push(escaped, escaped, escaped, escaped, escaped, escaped);
+  }
+
+  if (status) {
+    conditions.push('pd.status = ?');
+    params.push(status);
+  }
+
+  if (dispenseType) {
+    conditions.push('pd.dispense_type = ?');
+    params.push(dispenseType);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const offset = (page - 1) * limit;
+
+  const [[countRow]] = await pool.execute(
+    `SELECT COUNT(*) AS total
+     FROM prescription_dispensations pd
+     INNER JOIN prescriptions pr ON pr.id = pd.prescription_id
+     INNER JOIN visits v ON v.id = pd.visit_id
+     INNER JOIN patients p ON p.id = v.patient_id
+     LEFT JOIN drugs dr ON dr.id = pd.drug_id
+     LEFT JOIN users u_disp ON u_disp.id = pd.dispensed_by
+     ${whereClause}`,
+    params
+  );
+
+  const total = Number(countRow?.total || 0);
+
+  const [rows] = await pool.execute(
+    `SELECT
+       pd.id,
+       pd.prescription_id,
+       pd.visit_id,
+       v.visit_no,
+       v.patient_id,
+       p.patient_no,
+       p.full_name AS patient_name,
+       pd.drug_id,
+       dr.code AS drug_code,
+       dr.name AS drug_name,
+       dr.unit AS drug_unit,
+       pr.quantity AS prescribed_quantity,
+       pr.dose,
+       pr.frequency,
+       pd.dispensed_by,
+       u_disp.full_name AS dispensed_by_name,
+       pd.quantity_dispensed,
+       pd.dispense_type,
+       pd.status,
+       pd.batch_number,
+       pd.notes,
+       pd.client_request_id,
+       pd.dispensed_at,
+       pd.reversed_by,
+       u_rev.full_name AS reversed_by_name,
+       pd.reversed_at,
+       pd.reversal_reason
+     FROM prescription_dispensations pd
+     INNER JOIN prescriptions pr ON pr.id = pd.prescription_id
+     INNER JOIN visits v ON v.id = pd.visit_id
+     INNER JOIN patients p ON p.id = v.patient_id
+     LEFT JOIN drugs dr ON dr.id = pd.drug_id
+     LEFT JOIN users u_disp ON u_disp.id = pd.dispensed_by
+     LEFT JOIN users u_rev ON u_rev.id = pd.reversed_by
+     ${whereClause}
+     ORDER BY pd.dispensed_at DESC, pd.id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+
+  return {
+    dispensations: rows.map(formatDispensationRow),
+    pagination: {
+      page,
+      limit,
+      total,
+      total_pages: Math.max(1, Math.ceil(total / limit)),
+    },
+  };
+}
+
+/**
+ * Reject or cancel a pending prescription from the Pharmacy queue with mandatory audit reason.
+ * Partially/fully dispensed prescriptions must reverse active dispensations first.
+ */
+async function cancelPrescriptionByPharmacist({
+  prescriptionId,
+  reason,
+  actorId,
+  requestMeta = {},
+}) {
+  await withTransaction(async (conn) => {
+    const [rxRows] = await conn.execute(
+      `SELECT id, visit_id, drug_id, quantity, dispensed_quantity, status
+       FROM prescriptions
+       WHERE id = ?
+       FOR UPDATE`,
+      [prescriptionId]
+    );
+    if (rxRows.length === 0) {
+      throw new AppError(404, 'Prescription not found.', 'PRESCRIPTION_NOT_FOUND');
+    }
+    const rx = rxRows[0];
+    if (rx.status === 'cancelled') {
+      throw new AppError(409, 'Prescription has already been cancelled.', 'INVALID_STATUS_TRANSITION');
+    }
+    if (rx.status === 'dispensed') {
+      throw new AppError(
+        409,
+        'Fully dispensed prescriptions cannot be cancelled. Reverse active dispensations first.',
+        'INVALID_STATUS_TRANSITION'
+      );
+    }
+    if (Number(rx.dispensed_quantity || 0) > 0) {
+      throw new AppError(
+        409,
+        'Prescription already has dispensed quantities. Reverse existing dispensations before cancelling.',
+        'INVALID_STATUS_TRANSITION'
+      );
+    }
+
+    await conn.execute(
+      `UPDATE prescriptions
+       SET status = 'cancelled',
+           status_reason = ?,
+           cancelled_by = ?,
+           cancelled_at = NOW()
+       WHERE id = ?`,
+      [reason, actorId, prescriptionId]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'prescriptions',
+        recordId: prescriptionId,
+        oldValue: { status: rx.status },
+        newValue: { status: 'cancelled', status_reason: reason, ...requestMeta },
+        reason: `Pharmacy rejected/cancelled prescription: ${reason}`,
+      },
+      conn
+    );
+  });
+
+  return getPrescriptionDetail(prescriptionId);
+}
+
+async function listDrugsInventory({ search = null } = {}) {
+  const conditions = [];
+  const params = [];
+  if (search) {
+    const escaped = `%${escapeLikePattern(search)}%`;
+    conditions.push("(name LIKE ? ESCAPE '\\\\' OR COALESCE(code, '') LIKE ? ESCAPE '\\\\')");
+    params.push(escaped, escaped);
+  }
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const [rows] = await pool.execute(
+    `SELECT id, code, name, unit, unit_price, stock_qty
+     FROM drugs
+     ${whereClause}
+     ORDER BY name ASC`,
+    params
+  );
+
+  return {
+    drugs: rows.map((d) => ({
+      id: Number(d.id),
+      code: d.code || null,
+      name: d.name,
+      unit: d.unit || null,
+      unit_price: Number(d.unit_price || 0),
+      stock_qty: Number(d.stock_qty || 0),
+    })),
+  };
+}
+
+module.exports = {
+  PRESCRIPTION_STATUSES,
+  DISPENSATION_STATUSES,
+  DISPENSE_TYPES,
+  getPharmacyDashboard,
+  listPharmacyPrescriptions,
+  getPrescriptionDetail,
+  dispensePrescription,
+  reverseDispensation,
+  cancelPrescriptionByPharmacist,
+  listDispensations,
+  listDrugsInventory,
+};

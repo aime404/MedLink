@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 
-export default function Pagination({ page, limit, total, totalPages, onPageChange }) {
+export default function Pagination({ page = 1, limit = 20, total, totalPages, onPageChange }) {
   if (!total || total <= 0) {
     return null;
   }

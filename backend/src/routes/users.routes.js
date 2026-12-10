@@ -46,6 +46,18 @@ router.delete(
   requirePermission('users.update', 'roles.manage'),
   usersController.removeUserRole
 );
+router.patch(
+  '/:id/role-assignments/:assignmentId/status',
+  authenticateUser,
+  requirePermission('users.update', 'roles.manage'),
+  usersController.updateUserRoleAssignmentStatus
+);
+router.delete(
+  '/:id/role-assignments/:assignmentId',
+  authenticateUser,
+  requirePermission('users.update', 'roles.manage'),
+  usersController.removeUserRoleAssignment
+);
 
 // Secure password reset
 router.post(

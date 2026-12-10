@@ -6,6 +6,7 @@ const {
   PROTECTED_ADMIN_CORE_PERMISSIONS,
   PROTECTED_ADMIN_CORE_SET,
   isProtectedSystemRole,
+  classifyRole,
 } = require('./roles.service');
 
 /**
@@ -18,7 +19,7 @@ const {
  */
 async function lockRoleAndActorContext(conn, { actorId, roleId, requestMeta = {} }) {
   const [roleRows] = await conn.execute(
-    `SELECT id, name FROM roles WHERE id = ? FOR UPDATE`,
+    `SELECT id, name, display_name, role_category, is_system, facility_id FROM roles WHERE id = ? FOR UPDATE`,
     [roleId]
   );
 
@@ -150,7 +151,9 @@ async function listPermissions({ moduleName = null, search = null } = {}) {
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
   const [permRows] = await pool.execute(
-    `SELECT p.id, p.permission_code, p.permission_name, p.module_name, p.description, p.created_at
+    `SELECT p.id, p.permission_code, p.permission_name, p.module_name, p.description,
+            p.module_code, p.resource_code, p.action_code, p.default_scope, p.is_deprecated,
+            p.created_at
      FROM permissions p
      ${whereClause}
      ORDER BY p.module_name ASC, p.id ASC`,
@@ -181,6 +184,12 @@ async function listPermissions({ moduleName = null, search = null } = {}) {
     permission_name: p.permission_name,
     module_name: p.module_name,
     description: p.description || null,
+    module_code: p.module_code || null,
+    resource_code: p.resource_code || null,
+    action_code: p.action_code || null,
+    default_scope: p.default_scope || null,
+    is_deprecated: Boolean(p.is_deprecated),
+    is_protected_core: PROTECTED_ADMIN_CORE_SET.has(p.permission_code),
     created_at: p.created_at,
     roles: rolesByPermId.get(p.id) || [],
   }));
@@ -220,7 +229,8 @@ async function getRolePermissions(roleId) {
   const isAdminRole = role.name.trim().toLowerCase() === 'admin';
 
   const [permRows] = await pool.execute(
-    `SELECT p.id, p.permission_code, p.permission_name, p.module_name, p.description
+    `SELECT p.id, p.permission_code, p.permission_name, p.module_name, p.description,
+            p.module_code, p.resource_code, p.action_code, p.default_scope, p.is_deprecated
      FROM role_permissions rp
      INNER JOIN permissions p ON p.id = rp.permission_id
      WHERE rp.role_id = ?
@@ -241,6 +251,12 @@ async function getRolePermissions(roleId) {
       permission_name: p.permission_name,
       module_name: p.module_name,
       description: p.description || null,
+      module_code: p.module_code || null,
+      resource_code: p.resource_code || null,
+      action_code: p.action_code || null,
+      default_scope: p.default_scope || null,
+      is_deprecated: Boolean(p.is_deprecated),
+      is_protected_core: PROTECTED_ADMIN_CORE_SET.has(p.permission_code),
     })),
     total: permRows.length,
   };

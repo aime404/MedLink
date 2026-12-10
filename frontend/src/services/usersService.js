@@ -84,12 +84,60 @@ export async function updateUserStatus(userId, { is_active, reason }) {
   return response.data?.data?.user;
 }
 
-export async function replaceUserRoles(userId, { role_ids, reason }) {
-  const payload = { role_ids };
+export async function replaceUserRoles(userId, { role_ids, assignments, reason }) {
+  const payload = {};
+  if (Array.isArray(assignments) && assignments.length > 0) {
+    payload.assignments = assignments;
+  } else {
+    payload.role_ids = role_ids;
+  }
   if (reason && String(reason).trim() !== '') {
     payload.reason = String(reason).trim();
   }
   const response = await apiClient.put(`/admin/users/${userId}/roles`, payload);
+  return response.data?.data?.user;
+}
+
+export async function assignScopedUserRole(
+  userId,
+  { role_id, scope_type, facility_id, department_id, starts_at, expires_at, reason }
+) {
+  const payload = {
+    role_id: Number(role_id),
+    scope_type: scope_type || 'unassigned',
+    facility_id: facility_id ? Number(facility_id) : null,
+    department_id: department_id ? Number(department_id) : null,
+    starts_at: starts_at || null,
+    expires_at: expires_at || null,
+  };
+  if (reason && String(reason).trim() !== '') {
+    payload.reason = String(reason).trim();
+  }
+  const response = await apiClient.post(`/admin/users/${userId}/roles`, payload);
+  return response.data?.data?.user;
+}
+
+export async function updateUserRoleAssignmentStatus(userId, assignmentId, { is_active, reason }) {
+  const payload = { is_active: Boolean(is_active) };
+  if (reason && String(reason).trim() !== '') {
+    payload.reason = String(reason).trim();
+  }
+  const response = await apiClient.patch(
+    `/admin/users/${userId}/role-assignments/${assignmentId}/status`,
+    payload
+  );
+  return response.data?.data?.user;
+}
+
+export async function removeUserRoleAssignment(userId, assignmentId, { reason } = {}) {
+  const config = {};
+  if (reason && String(reason).trim() !== '') {
+    config.data = { reason: String(reason).trim() };
+  }
+  const response = await apiClient.delete(
+    `/admin/users/${userId}/role-assignments/${assignmentId}`,
+    config
+  );
   return response.data?.data?.user;
 }
 

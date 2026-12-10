@@ -1,5 +1,35 @@
 const { AppError } = require('../middleware/error.middleware');
-const { verifyAccessToken, loadAuthenticatedUser } = require('../services/auth.service');
+const {
+  verifyAccessToken,
+  loadAuthenticatedUser,
+  isTokenRevokedInDb,
+  evaluateUserScope,
+} = require('../services/auth.service');
+const { logAuditEvent, extractRequestMeta } = require('../services/audit.service');
+
+async function auditForbiddenAccess(req, requiredPermissions) {
+  if (!req?.user?.id) {
+    return;
+  }
+  try {
+    await logAuditEvent({
+      userId: req.user.id,
+      action: 'update',
+      tableName: 'rbac_access_denied',
+      recordId: req.user.id,
+      newValue: {
+        method: req.method,
+        path: String(req.originalUrl || req.path || '').slice(0, 200),
+        required_permissions: requiredPermissions,
+        roles: (req.user.roles || []).map((r) => r.name || r),
+        ...extractRequestMeta(req),
+      },
+      reason: `Unauthorized access blocked (missing ${requiredPermissions.join(', ')})`,
+    });
+  } catch {
+    // Non-blocking audit telemetry for denied access
+  }
+}
 
 /**
  * Authenticates the request using Bearer JWT (HS256 only) and resolves
@@ -18,7 +48,11 @@ async function authenticateUser(req, res, next) {
     }
 
     const { userId, payload } = verifyAccessToken(token);
-    const user = await loadAuthenticatedUser(userId);
+    if (await isTokenRevokedInDb(payload.jti)) {
+      throw new AppError(401, 'Authentication token has been revoked.', 'TOKEN_REVOKED');
+    }
+
+    const user = await loadAuthenticatedUser(userId, { minTokenVersion: payload.tv });
 
     if (!user) {
       throw new AppError(
@@ -40,7 +74,7 @@ async function authenticateUser(req, res, next) {
  * Requires ALL specified permission codes to be present in req.user.permissions.
  */
 function requirePermission(...requiredPermissions) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     if (!req.user) {
       return next(new AppError(401, 'Authentication required.', 'AUTH_REQUIRED'));
     }
@@ -49,6 +83,7 @@ function requirePermission(...requiredPermissions) {
     const missing = requiredPermissions.filter((perm) => !userPermissions.has(perm));
 
     if (missing.length > 0) {
+      await auditForbiddenAccess(req, missing);
       return next(
         new AppError(
           403,
@@ -66,7 +101,7 @@ function requirePermission(...requiredPermissions) {
  * Requires AT LEAST ONE of the specified permission codes to be present.
  */
 function requireAnyPermission(...allowedPermissions) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     if (!req.user) {
       return next(new AppError(401, 'Authentication required.', 'AUTH_REQUIRED'));
     }
@@ -75,6 +110,7 @@ function requireAnyPermission(...allowedPermissions) {
     const hasAny = allowedPermissions.some((perm) => userPermissions.has(perm));
 
     if (!hasAny) {
+      await auditForbiddenAccess(req, allowedPermissions);
       return next(
         new AppError(
           403,
@@ -106,9 +142,38 @@ function requireAdmin(req, res, next) {
   return next();
 }
 
+/**
+ * Evaluates permission + optional facility/department scope using resolveTargetScope(req).
+ */
+function requireScopedPermission(permissionCode, resolveTargetScope = null) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return next(new AppError(401, 'Authentication required.', 'AUTH_REQUIRED'));
+    }
+
+    const userPermissions = new Set(req.user.permissions || []);
+    if (!userPermissions.has(permissionCode)) {
+      return next(
+        new AppError(403, 'You do not have permission to perform this action.', 'FORBIDDEN')
+      );
+    }
+
+    const targetScope =
+      typeof resolveTargetScope === 'function' ? resolveTargetScope(req) || {} : {};
+    const scopeCheck = evaluateUserScope(req.user, permissionCode, targetScope);
+    if (!scopeCheck.allowed) {
+      return next(new AppError(403, scopeCheck.reason, 'SCOPE_FORBIDDEN'));
+    }
+
+    req.scopeDecision = scopeCheck;
+    return next();
+  };
+}
+
 module.exports = {
   authenticateUser,
   requirePermission,
   requireAnyPermission,
   requireAdmin,
+  requireScopedPermission,
 };

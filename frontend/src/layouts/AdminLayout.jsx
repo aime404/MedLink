@@ -35,7 +35,7 @@ export default function AdminLayout() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="min-h-screen bg-[#F5F7FB] text-[#172033]">
       <AdminSidebar
         user={user}
         onLogout={handleLogout}
@@ -52,7 +52,7 @@ export default function AdminLayout() {
         />
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8">
-          <div className="mx-auto max-w-6xl">
+          <div className="mx-auto max-w-[1440px]">
             <Outlet />
           </div>
         </main>

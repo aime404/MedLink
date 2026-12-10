@@ -4,11 +4,13 @@ import {
   Edit3,
   Eye,
   KeyRound,
+  Plus,
   Power,
   RefreshCw,
   RotateCcw,
   Search,
   Shield,
+  Trash2,
   UserCheck,
   UserPlus,
   Users,
@@ -17,18 +19,22 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { hasAllPermissions, hasPermission } from '../utils/permissions';
 import {
+  assignScopedUserRole,
   createUser,
   getUserById,
   listRolesForSelection,
   listUsers,
-  replaceUserRoles,
+  removeUserRoleAssignment,
   resetUserPassword,
   updateUser,
+  updateUserRoleAssignmentStatus,
   updateUserStatus,
 } from '../services/usersService';
 import { listDepartments } from '../services/departmentsService';
+import { listFacilities } from '../services/rolesPermissionsService';
 import { normalizeApiError } from '../services/apiClient';
 import { formatDateTime, formatNumber } from '../utils/formatters';
+import { formatAssignmentScope, getAssignmentStatusBadge } from '../utils/rolesHelpers';
 import StatCard from '../components/common/StatCard';
 import StatusBadge from '../components/common/StatusBadge';
 import Pagination from '../components/common/Pagination';
@@ -57,8 +63,9 @@ export default function UsersPage() {
   const canManageRoles = hasAllPermissions(currentUser, ['users.update', 'roles.manage']);
   const canListRoles = hasPermission(currentUser, 'roles.manage');
 
-  // Reference options (departments & roles)
+  // Reference options (departments, facilities & roles)
   const [departments, setDepartments] = useState([]);
+  const [facilities, setFacilities] = useState([]);
   const [roles, setRoles] = useState([]);
 
   // Filters & pagination
@@ -106,10 +113,19 @@ export default function UsersPage() {
   const [editError, setEditError] = useState(null);
   const [editSubmitting, setEditSubmitting] = useState(false);
 
-  // Manage roles modal
+  // Manage scoped role assignments modal
   const [rolesTarget, setRolesTarget] = useState(null);
-  const [selectedRoleIds, setSelectedRoleIds] = useState([]);
-  const [rolesReason, setRolesReason] = useState('');
+  const [rolesDetail, setRolesDetail] = useState(null);
+  const [rolesLoading, setRolesLoading] = useState(false);
+  const [newAssignForm, setNewAssignForm] = useState({
+    role_id: '',
+    scope_type: 'unassigned',
+    facility_id: '',
+    department_id: '',
+    starts_at: '',
+    expires_at: '',
+    reason: '',
+  });
   const [rolesError, setRolesError] = useState(null);
   const [rolesSubmitting, setRolesSubmitting] = useState(false);
 
@@ -137,8 +153,14 @@ export default function UsersPage() {
     let mounted = true;
     (async () => {
       try {
-        const deptRes = await listDepartments();
-        if (mounted) setDepartments(deptRes?.departments || []);
+        const [deptRes, facRes] = await Promise.all([
+          listDepartments(),
+          listFacilities({ activeOnly: true }).catch(() => ({ facilities: [] })),
+        ]);
+        if (mounted) {
+          setDepartments(deptRes?.departments || []);
+          setFacilities(facRes?.facilities || []);
+        }
       } catch {
         // Non-blocking
       }
@@ -317,38 +339,111 @@ export default function UsersPage() {
     }
   };
 
-  // Manage Roles
+  // Manage Scoped Role Assignments
+  const loadRolesModalDetail = async (userId) => {
+    setRolesLoading(true);
+    setRolesError(null);
+    try {
+      const fullUser = await getUserById(userId);
+      setRolesDetail(fullUser);
+    } catch (err) {
+      setRolesError(normalizeApiError(err).message);
+    } finally {
+      setRolesLoading(false);
+    }
+  };
+
   const openRolesModal = (u) => {
     setRolesTarget(u);
-    setSelectedRoleIds((u.role_details || []).map((r) => r.id));
-    setRolesReason('');
+    setRolesDetail(null);
     setRolesError(null);
+    setNewAssignForm({
+      role_id: roles[0]?.id ? String(roles[0].id) : '',
+      scope_type: 'unassigned',
+      facility_id: facilities.length === 1 ? String(facilities[0].id) : '',
+      department_id: '',
+      starts_at: '',
+      expires_at: '',
+      reason: '',
+    });
+    loadRolesModalDetail(u.id);
   };
 
-  const toggleAssignedRole = (roleId) => {
-    setSelectedRoleIds((prev) =>
-      prev.includes(roleId) ? prev.filter((id) => id !== roleId) : [...prev, roleId]
-    );
-  };
-
-  const handleRolesSubmit = async (e) => {
+  const handleAssignScopedRole = async (e) => {
     e.preventDefault();
     if (!rolesTarget) return;
     setRolesError(null);
 
-    if (selectedRoleIds.length === 0) {
-      setRolesError('A user must retain at least one assigned role.');
+    if (!newAssignForm.role_id) {
+      setRolesError('Select a role to assign.');
+      return;
+    }
+    if (newAssignForm.scope_type === 'department' && !newAssignForm.department_id) {
+      setRolesError('Select a department for department-scoped assignment.');
+      return;
+    }
+    if (newAssignForm.scope_type === 'facility' && !newAssignForm.facility_id) {
+      setRolesError('Select an active facility for facility-scoped assignment (or choose Unassigned while facility identity is pending).');
       return;
     }
 
     setRolesSubmitting(true);
     try {
-      const updated = await replaceUserRoles(rolesTarget.id, {
-        role_ids: selectedRoleIds,
-        reason: rolesReason,
+      const updated = await assignScopedUserRole(rolesTarget.id, {
+        role_id: Number(newAssignForm.role_id),
+        scope_type: newAssignForm.scope_type,
+        facility_id:
+          newAssignForm.scope_type === 'facility' || newAssignForm.scope_type === 'department'
+            ? newAssignForm.facility_id || null
+            : null,
+        department_id:
+          newAssignForm.scope_type === 'department' ? newAssignForm.department_id || null : null,
+        starts_at: newAssignForm.starts_at || null,
+        expires_at: newAssignForm.expires_at || null,
+        reason: newAssignForm.reason,
       });
-      setRolesTarget(null);
-      setSuccessNotice(`Roles updated for "${updated.full_name}" (${updated.roles.join(', ')}).`);
+      setRolesDetail(updated);
+      setNewAssignForm((prev) => ({ ...prev, reason: '', starts_at: '', expires_at: '' }));
+      setSuccessNotice(`Scoped role assignment added for "${updated.full_name}" (${updated.roles.join(', ')}).`);
+      await loadUsers(filters);
+    } catch (err) {
+      setRolesError(normalizeApiError(err).message);
+    } finally {
+      setRolesSubmitting(false);
+    }
+  };
+
+  const handleToggleAssignmentStatus = async (assignment) => {
+    if (!rolesTarget || !assignment?.id) return;
+    setRolesError(null);
+    setRolesSubmitting(true);
+    try {
+      const updated = await updateUserRoleAssignmentStatus(rolesTarget.id, assignment.id, {
+        is_active: !assignment.is_active,
+        reason: assignment.is_active
+          ? `Deactivated scoped "${assignment.role_name}" assignment`
+          : `Re-activated scoped "${assignment.role_name}" assignment`,
+      });
+      setRolesDetail(updated);
+      setSuccessNotice(`Assignment status updated for "${updated.full_name}".`);
+      await loadUsers(filters);
+    } catch (err) {
+      setRolesError(normalizeApiError(err).message);
+    } finally {
+      setRolesSubmitting(false);
+    }
+  };
+
+  const handleRemoveAssignment = async (assignment) => {
+    if (!rolesTarget || !assignment?.id) return;
+    setRolesError(null);
+    setRolesSubmitting(true);
+    try {
+      const updated = await removeUserRoleAssignment(rolesTarget.id, assignment.id, {
+        reason: `Removed "${assignment.role_name}" assignment`,
+      });
+      setRolesDetail(updated);
+      setSuccessNotice(`Assignment removed from "${updated.full_name}".`);
       await loadUsers(filters);
     } catch (err) {
       setRolesError(normalizeApiError(err).message);
@@ -940,56 +1035,318 @@ export default function UsersPage() {
         </div>
       )}
 
-      {/* Manage Roles Modal */}
+      {/* Manage Scoped Role Assignments Modal */}
       {rolesTarget && (
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div className="fixed inset-0 bg-slate-900/50" onClick={() => !rolesSubmitting && setRolesTarget(null)} />
-          <div className="relative z-10 w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
-              <h3 className="text-base font-semibold text-slate-900">
-                Manage Roles — {rolesTarget.full_name}
-              </h3>
+          <div className="relative z-10 flex max-h-[90vh] w-full max-w-3xl flex-col rounded-2xl border border-slate-200 bg-white shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Manage Role Assignments — {rolesTarget.full_name}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Assign multiple roles, bind optional facility or department scopes, configure validity dates, and review effective permissions.
+                </p>
+              </div>
               <button type="button" onClick={() => !rolesSubmitting && setRolesTarget(null)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100">
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <form onSubmit={handleRolesSubmit} className="mt-4 space-y-4">
-              {rolesError && <div role="alert" className="rounded-lg bg-red-50 px-3.5 py-2.5 text-xs text-red-700">{rolesError}</div>}
-              <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
-                {roles.map((r) => (
-                  <label key={r.id} className="flex items-center gap-2 text-sm capitalize text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={selectedRoleIds.includes(r.id)}
-                      onChange={() => toggleAssignedRole(r.id)}
-                      disabled={rolesSubmitting}
-                      className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                    />
-                    <span>{r.name}</span>
-                  </label>
-                ))}
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700">Reason (optional, recorded in audit log)</label>
-                <input
-                  type="text"
-                  maxLength={255}
-                  value={rolesReason}
-                  onChange={(e) => setRolesReason(e.target.value)}
-                  disabled={rolesSubmitting}
-                  placeholder="Reason for role update..."
-                  className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-              <div className="flex justify-end gap-2.5 pt-2">
-                <button type="button" disabled={rolesSubmitting} onClick={() => setRolesTarget(null)} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">
-                  Cancel
-                </button>
-                <button type="submit" disabled={rolesSubmitting} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60">
-                  {rolesSubmitting ? 'Updating...' : 'Save Roles'}
-                </button>
-              </div>
-            </form>
+
+            <div className="overflow-y-auto px-6 py-5 space-y-5">
+              {rolesError && (
+                <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                  {rolesError}
+                </div>
+              )}
+
+              {rolesLoading ? (
+                <LoadingSpinner label="Loading scoped role assignments..." />
+              ) : (
+                <>
+                  {/* Existing Assignments */}
+                  <div>
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Assigned Role Scopes ({rolesDetail?.role_assignments?.length || 0})
+                    </h4>
+                    {!rolesDetail?.role_assignments || rolesDetail.role_assignments.length === 0 ? (
+                      <p className="mt-2 rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">
+                        No role assignments found.
+                      </p>
+                    ) : (
+                      <div className="mt-2 overflow-x-auto rounded-xl border border-slate-200">
+                        <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                          <thead className="bg-slate-50 text-slate-500">
+                            <tr>
+                              <th className="px-3 py-2 font-semibold">Role</th>
+                              <th className="px-3 py-2 font-semibold">Scope</th>
+                              <th className="px-3 py-2 font-semibold">Validity Window</th>
+                              <th className="px-3 py-2 font-semibold">Status</th>
+                              <th className="px-3 py-2 text-right font-semibold">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 bg-white">
+                            {rolesDetail.role_assignments.map((a) => {
+                              const badge = getAssignmentStatusBadge(a);
+                              return (
+                                <tr key={a.id}>
+                                  <td className="px-3 py-2.5">
+                                    <p className="font-semibold text-slate-900">
+                                      {a.role_display_name || a.role_name}
+                                    </p>
+                                    <p className="font-mono text-[11px] text-slate-400">
+                                      {a.role_name}
+                                      {a.granted_by_name ? ` · by ${a.granted_by_name}` : ''}
+                                    </p>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-slate-600">
+                                    {formatAssignmentScope(a)}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-slate-600">
+                                    {a.starts_at || a.expires_at ? (
+                                      <span>
+                                        {a.starts_at ? formatDateTime(a.starts_at) : 'Immediate'} →{' '}
+                                        {a.expires_at ? formatDateTime(a.expires_at) : 'No expiry'}
+                                      </span>
+                                    ) : (
+                                      'Permanent'
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-2.5">
+                                    <StatusBadge label={badge.label} tone={badge.tone} />
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={rolesSubmitting}
+                                        onClick={() => handleToggleAssignmentStatus(a)}
+                                        className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                                      >
+                                        {a.is_active ? 'Deactivate' : 'Activate'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={rolesSubmitting}
+                                        onClick={() => handleRemoveAssignment(a)}
+                                        title="Remove role assignment"
+                                        className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2 py-1 text-[11px] font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                        Remove
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Add Scoped Role Assignment Form */}
+                  <form
+                    onSubmit={handleAssignScopedRole}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
+                  >
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-700">
+                      Add Scoped Role Assignment
+                    </h4>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700">Role *</label>
+                        <select
+                          value={newAssignForm.role_id}
+                          onChange={(e) =>
+                            setNewAssignForm((prev) => ({ ...prev, role_id: e.target.value }))
+                          }
+                          disabled={rolesSubmitting}
+                          className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        >
+                          <option value="">Select role...</option>
+                          {roles.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.display_name || r.name} ({r.name})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700">Scope Type</label>
+                        <select
+                          value={newAssignForm.scope_type}
+                          onChange={(e) =>
+                            setNewAssignForm((prev) => ({ ...prev, scope_type: e.target.value }))
+                          }
+                          disabled={rolesSubmitting}
+                          className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        >
+                          <option value="unassigned">Unassigned (Safe / Pending Facility)</option>
+                          <option value="department">Department-Scoped</option>
+                          <option value="facility">Facility-Scoped</option>
+                          <option value="org_wide">Organization-Wide</option>
+                        </select>
+                      </div>
+
+                      {newAssignForm.scope_type === 'department' && (
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700">Department *</label>
+                          <select
+                            value={newAssignForm.department_id}
+                            onChange={(e) =>
+                              setNewAssignForm((prev) => ({ ...prev, department_id: e.target.value }))
+                            }
+                            disabled={rolesSubmitting}
+                            className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          >
+                            <option value="">Select department...</option>
+                            {departments.map((d) => (
+                              <option key={d.id} value={d.id}>
+                                {d.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {(newAssignForm.scope_type === 'facility' ||
+                        newAssignForm.scope_type === 'department') && (
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700">
+                            Facility {newAssignForm.scope_type === 'facility' ? '*' : '(Optional)'}
+                          </label>
+                          {facilities.length === 0 ? (
+                            <p className="mt-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-800">
+                              Facility identity pending (facility_id stays unassigned).
+                            </p>
+                          ) : (
+                            <select
+                              value={newAssignForm.facility_id}
+                              onChange={(e) =>
+                                setNewAssignForm((prev) => ({ ...prev, facility_id: e.target.value }))
+                              }
+                              disabled={rolesSubmitting}
+                              className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            >
+                              <option value="">Unassigned Facility</option>
+                              {facilities.map((f) => (
+                                <option key={f.id} value={f.id}>
+                                  {f.name} ({f.code})
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700">
+                          Start Date/Time (Optional)
+                        </label>
+                        <input
+                          type="datetime-local"
+                          value={newAssignForm.starts_at}
+                          onChange={(e) =>
+                            setNewAssignForm((prev) => ({ ...prev, starts_at: e.target.value }))
+                          }
+                          disabled={rolesSubmitting}
+                          className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700">
+                          Expiry Date/Time (Optional)
+                        </label>
+                        <input
+                          type="datetime-local"
+                          value={newAssignForm.expires_at}
+                          onChange={(e) =>
+                            setNewAssignForm((prev) => ({ ...prev, expires_at: e.target.value }))
+                          }
+                          disabled={rolesSubmitting}
+                          className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                      <div className="flex-1">
+                        <label className="block text-xs font-medium text-slate-700">
+                          Audit Reason (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={255}
+                          value={newAssignForm.reason}
+                          onChange={(e) =>
+                            setNewAssignForm((prev) => ({ ...prev, reason: e.target.value }))
+                          }
+                          disabled={rolesSubmitting}
+                          placeholder="Reason recorded in audit log..."
+                          className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={rolesSubmitting}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {rolesSubmitting ? 'Saving...' : 'Assign Scoped Role'}
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Live Effective Permissions Preview */}
+                  {rolesDetail && (
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                        Effective Live Permissions ({rolesDetail.permissions?.length || 0})
+                      </p>
+                      <div className="mt-2 max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-2.5 flex flex-wrap gap-1.5">
+                        {(rolesDetail.effective_permissions || []).length > 0
+                          ? rolesDetail.effective_permissions.map((ep) => (
+                              <span
+                                key={ep.permission_code}
+                                title={`${ep.permission_name} (${ep.module_name}) — via ${ep.via_roles.join(', ')}`}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                              >
+                                {ep.permission_code}
+                                <span className="font-sans text-[10px] text-blue-600">
+                                  ({ep.via_roles.join('+')})
+                                </span>
+                              </span>
+                            ))
+                          : (rolesDetail.permissions || []).map((p) => (
+                              <span
+                                key={p}
+                                className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                              >
+                                {p}
+                              </span>
+                            ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="flex justify-end border-t border-slate-100 px-6 py-3.5">
+              <button
+                type="button"
+                disabled={rolesSubmitting}
+                onClick={() => setRolesTarget(null)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1104,23 +1461,72 @@ export default function UsersPage() {
                     </div>
                   </dl>
                   <div>
-                    <p className="text-xs font-semibold uppercase text-slate-500">Assigned Roles ({detailUser.roles?.length || 0})</p>
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {(detailUser.roles || []).map((r) => (
-                        <span key={r} className="rounded-md bg-blue-50 px-2.5 py-1 text-xs font-medium capitalize text-blue-700">
-                          {r}
-                        </span>
-                      ))}
-                    </div>
+                    <p className="text-xs font-semibold uppercase text-slate-500">
+                      Scoped Role Assignments ({detailUser.role_assignments?.length || detailUser.roles?.length || 0})
+                    </p>
+                    {detailUser.role_assignments && detailUser.role_assignments.length > 0 ? (
+                      <div className="mt-2 overflow-x-auto rounded-lg border border-slate-200">
+                        <table className="min-w-full divide-y divide-slate-100 text-left text-xs">
+                          <thead className="bg-slate-50 text-slate-500">
+                            <tr>
+                              <th className="px-3 py-2 font-semibold">Role</th>
+                              <th className="px-3 py-2 font-semibold">Scope</th>
+                              <th className="px-3 py-2 font-semibold">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 bg-white">
+                            {detailUser.role_assignments.map((a) => {
+                              const badge = getAssignmentStatusBadge(a);
+                              return (
+                                <tr key={a.id}>
+                                  <td className="px-3 py-2 font-medium text-slate-900">
+                                    {a.role_display_name || a.role_name}
+                                  </td>
+                                  <td className="px-3 py-2 text-slate-600">
+                                    {formatAssignmentScope(a)}
+                                  </td>
+                                  <td className="px-3 py-2">
+                                    <StatusBadge label={badge.label} tone={badge.tone} />
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {(detailUser.roles || []).map((r) => (
+                          <span key={r} className="rounded-md bg-blue-50 px-2.5 py-1 text-xs font-medium capitalize text-blue-700">
+                            {r}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <div>
-                    <p className="text-xs font-semibold uppercase text-slate-500">Effective Live Permissions ({detailUser.permissions?.length || 0})</p>
+                    <p className="text-xs font-semibold uppercase text-slate-500">
+                      Effective Live Permissions ({detailUser.permissions?.length || 0})
+                    </p>
                     <div className="mt-2 flex flex-wrap gap-1.5">
-                      {(detailUser.permissions || []).map((p) => (
-                        <span key={p} className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700">
-                          {p}
-                        </span>
-                      ))}
+                      {(detailUser.effective_permissions || []).length > 0
+                        ? detailUser.effective_permissions.map((ep) => (
+                            <span
+                              key={ep.permission_code}
+                              title={`${ep.permission_name} (${ep.module_name}) — via ${ep.via_roles.join(', ')}`}
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                            >
+                              {ep.permission_code}
+                              <span className="font-sans text-[10px] text-blue-600">
+                                ({ep.via_roles.join('+')})
+                              </span>
+                            </span>
+                          ))
+                        : (detailUser.permissions || []).map((p) => (
+                            <span key={p} className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700">
+                              {p}
+                            </span>
+                          ))}
                     </div>
                   </div>
                 </div>

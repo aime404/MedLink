@@ -19,6 +19,22 @@ const UsersPage = lazy(() => import('../pages/UsersPage'));
 const RolesPage = lazy(() => import('../pages/RolesPage'));
 const PermissionsPage = lazy(() => import('../pages/PermissionsPage'));
 const AuditLogsPage = lazy(() => import('../pages/AuditLogsPage'));
+const PatientsPage = lazy(() => import('../pages/PatientsPage'));
+const PatientProfilePage = lazy(() => import('../pages/PatientProfilePage'));
+const AppointmentsPage = lazy(() => import('../pages/AppointmentsPage'));
+const VisitsQueuePage = lazy(() => import('../pages/VisitsQueuePage'));
+const VisitDetailsPage = lazy(() => import('../pages/VisitDetailsPage'));
+const TriageQueuePage = lazy(() => import('../pages/TriageQueuePage'));
+const DoctorWorkstationPage = lazy(() => import('../pages/DoctorWorkstationPage'));
+const DoctorConsultationPage = lazy(() => import('../pages/DoctorConsultationPage'));
+const PharmacyPage = lazy(() => import('../pages/PharmacyPage'));
+const PharmacyPrescriptionPage = lazy(() => import('../pages/PharmacyPrescriptionPage'));
+const LaboratoryPage = lazy(() => import('../pages/LaboratoryPage'));
+const DiagnosticOrderPage = lazy(() => import('../pages/DiagnosticOrderPage'));
+const BillingPage = lazy(() => import('../pages/BillingPage'));
+const InvoiceDetailPage = lazy(() => import('../pages/InvoiceDetailPage'));
+const InsurancePage = lazy(() => import('../pages/InsurancePage'));
+const FinancialReconciliationPage = lazy(() => import('../pages/FinancialReconciliationPage'));
 
 function PageFallback({ fullScreen = false }) {
   return (
@@ -84,6 +100,206 @@ export default function AppRoutes() {
             <Suspense fallback={<PageFallback />}>
               <ForbiddenPage />
             </Suspense>
+          }
+        />
+
+        {/* Milestone 6C Patient Management (live verified APIs) */}
+        <Route
+          path="/patients"
+          element={
+            <ProtectedRoute requiredPermissions={['patients.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <PatientsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/patients/:id"
+          element={
+            <ProtectedRoute requiredPermissions={['patients.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <PatientProfilePage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Milestone 6E Appointments Management (live verified APIs) */}
+        <Route
+          path="/appointments"
+          element={
+            <ProtectedRoute
+              anyPermissions={['appointments.view', 'appointments.create', 'appointments.manage']}
+            >
+              <Suspense fallback={<PageFallback />}>
+                <AppointmentsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Milestone 6C Phase B Visits, Queue & Nursing Triage (live verified APIs) */}
+        <Route
+          path="/visits"
+          element={
+            <ProtectedRoute
+              anyPermissions={['visits.view', 'visits.manage_queue', 'triage.view', 'triage.record']}
+            >
+              <Suspense fallback={<PageFallback />}>
+                <VisitsQueuePage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/visits/:id"
+          element={
+            <ProtectedRoute
+              anyPermissions={['visits.view', 'visits.manage_queue', 'triage.view', 'triage.record']}
+            >
+              <Suspense fallback={<PageFallback />}>
+                <VisitDetailsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/triage"
+          element={
+            <ProtectedRoute anyPermissions={['triage.view', 'triage.record']}>
+              <Suspense fallback={<PageFallback />}>
+                <TriageQueuePage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Milestone 6C Phase C Doctor Consultation & Clinical Orders (live verified APIs) */}
+        <Route
+          path="/doctor"
+          element={
+            <ProtectedRoute anyPermissions={['consultations.create', 'consultations.update']}>
+              <Suspense fallback={<PageFallback />}>
+                <DoctorWorkstationPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/doctor/visits/:visitId"
+          element={
+            <ProtectedRoute anyPermissions={['consultations.create', 'consultations.update']}>
+              <Suspense fallback={<PageFallback />}>
+                <DoctorConsultationPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Milestone 6C Pharmacy Management & Medication Dispensing (live verified APIs) */}
+        <Route
+          path="/pharmacy"
+          element={
+            <ProtectedRoute requiredPermissions={['pharmacy.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <PharmacyPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/pharmacy/prescriptions/:id"
+          element={
+            <ProtectedRoute requiredPermissions={['pharmacy.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <PharmacyPrescriptionPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Milestone 6C Laboratory & Imaging Management (live verified APIs) */}
+        <Route
+          path="/laboratory"
+          element={
+            <ProtectedRoute anyPermissions={['lab.view', 'imaging.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <LaboratoryPage defaultModality="lab" />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/laboratory/orders/:id"
+          element={
+            <ProtectedRoute requiredPermissions={['lab.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <DiagnosticOrderPage modality="lab" />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/imaging"
+          element={
+            <ProtectedRoute requiredPermissions={['imaging.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <LaboratoryPage defaultModality="imaging" />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/imaging/orders/:id"
+          element={
+            <ProtectedRoute requiredPermissions={['imaging.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <DiagnosticOrderPage modality="imaging" />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Milestone 6H Billing, Payments, Insurance & Financial Reconciliation */}
+        <Route
+          path="/billing"
+          element={
+            <ProtectedRoute anyPermissions={['finance.invoices.view', 'finance.invoices.create', 'finance.payments.collect', 'billing.manage']}>
+              <Suspense fallback={<PageFallback />}>
+                <BillingPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/billing/invoices/:id"
+          element={
+            <ProtectedRoute anyPermissions={['finance.invoices.view', 'finance.payments.collect', 'billing.manage']}>
+              <Suspense fallback={<PageFallback />}>
+                <InvoiceDetailPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/insurance"
+          element={
+            <ProtectedRoute anyPermissions={['insurance.view', 'insurance.claims.manage', 'insurance.claims.approve']}>
+              <Suspense fallback={<PageFallback />}>
+                <InsurancePage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/reconciliation"
+          element={
+            <ProtectedRoute anyPermissions={['reports.view', 'finance.approve', 'billing.manage']}>
+              <Suspense fallback={<PageFallback />}>
+                <FinancialReconciliationPage />
+              </Suspense>
+            </ProtectedRoute>
           }
         />
 

@@ -28,6 +28,7 @@ import ErrorState from '../components/common/ErrorState';
 import EmptyState from '../components/common/EmptyState';
 import ConfirmationModal from '../components/common/ConfirmationModal';
 import { formatNumber } from '../utils/formatters';
+import { ACTION_LABELS, getPermissionActionBadge } from '../utils/rolesHelpers';
 
 function getApiErrorMessage(err, fallback) {
   return err?.response?.data?.error?.message || err?.message || fallback;
@@ -63,6 +64,7 @@ export default function PermissionsPage() {
   const [draftIds, setDraftIds] = useState(new Set());
   const [matrixSearch, setMatrixSearch] = useState('');
   const [matrixModuleFilter, setMatrixModuleFilter] = useState('');
+  const [matrixActionFilter, setMatrixActionFilter] = useState('');
 
   // Save confirmation modal
   const [saveModalOpen, setSaveModalOpen] = useState(false);
@@ -186,11 +188,20 @@ export default function PermissionsPage() {
 
   useEffect(() => {
     if (activeTab !== 'directory') return undefined;
+    const delayMs = dirSearch.trim() ? 200 : 0;
     const timer = setTimeout(() => {
       fetchDirectory();
-    }, 200);
+    }, delayMs);
     return () => clearTimeout(timer);
-  }, [activeTab, fetchDirectory]);
+  }, [activeTab, dirSearch, fetchDirectory]);
+
+  const effectiveDirData = useMemo(() => {
+    if (dirData) return dirData;
+    if (!dirSearch.trim() && !dirModule && catalog.permissions.length > 0) {
+      return catalog;
+    }
+    return null;
+  }, [dirData, dirSearch, dirModule, catalog]);
 
   const moduleNames = useMemo(
     () => catalog.by_module.map((m) => m.module_name),
@@ -230,6 +241,10 @@ export default function PermissionsPage() {
       .map((mod) => ({
         ...mod,
         permissions: mod.permissions.filter((p) => {
+          if (matrixActionFilter) {
+            const code = (p.action_code || String(p.permission_code || '').split('.').pop() || '').toLowerCase();
+            if (code !== matrixActionFilter) return false;
+          }
           if (!q) return true;
           return (
             p.permission_code.toLowerCase().includes(q) ||
@@ -239,7 +254,7 @@ export default function PermissionsPage() {
         }),
       }))
       .filter((mod) => mod.permissions.length > 0);
-  }, [catalog.by_module, matrixSearch, matrixModuleFilter]);
+  }, [catalog.by_module, matrixSearch, matrixModuleFilter, matrixActionFilter]);
 
   const totalMappings = useMemo(
     () => catalog.permissions.reduce((sum, p) => sum + (p.roles?.length || 0), 0),
@@ -619,6 +634,19 @@ export default function PermissionsPage() {
                         </option>
                       ))}
                     </select>
+                    <select
+                      aria-label="Filter matrix by action"
+                      value={matrixActionFilter}
+                      onChange={(e) => setMatrixActionFilter(e.target.value)}
+                      className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    >
+                      <option value="">All Actions</option>
+                      {Object.entries(ACTION_LABELS).map(([key, info]) => (
+                        <option key={key} value={key}>
+                          {info.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
 
@@ -695,6 +723,12 @@ export default function PermissionsPage() {
                                         <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700">
                                           {perm.permission_code}
                                         </code>
+                                        <StatusBadge {...getPermissionActionBadge(perm)} />
+                                        {perm.default_scope && (
+                                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                                            Scope: {perm.default_scope}
+                                          </span>
+                                        )}
                                         {locked && (
                                           <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
                                             <Lock className="h-3 w-3" />
@@ -770,7 +804,7 @@ export default function PermissionsPage() {
             </div>
           </div>
 
-          {dirLoading ? (
+          {dirLoading && !effectiveDirData ? (
             <div className="rounded-xl border border-slate-200 bg-white py-12">
               <LoadingSpinner label="Searching permissions..." />
             </div>
@@ -780,14 +814,14 @@ export default function PermissionsPage() {
               message={dirError}
               onRetry={fetchDirectory}
             />
-          ) : !dirData || dirData.by_module.length === 0 ? (
+          ) : !effectiveDirData || effectiveDirData.by_module.length === 0 ? (
             <EmptyState
               title="No permissions found"
               description="Adjust your search query or module filter to inspect available permissions."
             />
           ) : (
             <div className="space-y-4">
-              {dirData.by_module.map((mod) => (
+              {effectiveDirData.by_module.map((mod) => (
                 <div
                   key={mod.module_name}
                   className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
@@ -804,48 +838,67 @@ export default function PermissionsPage() {
                         <tr>
                           <th className="px-5 py-2.5">Code</th>
                           <th className="px-5 py-2.5">Permission Name</th>
+                          <th className="px-5 py-2.5">Action & Scope</th>
                           <th className="px-5 py-2.5">Description</th>
                           <th className="px-5 py-2.5">Assigned Roles</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {mod.permissions.map((perm) => (
-                          <tr key={perm.id} className="hover:bg-slate-50/70">
-                            <td className="px-5 py-3 whitespace-nowrap">
-                              <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-blue-700">
-                                {perm.permission_code}
-                              </code>
-                            </td>
-                            <td className="px-5 py-3 font-medium text-slate-900">
-                              {perm.permission_name}
-                            </td>
-                            <td className="px-5 py-3 text-xs text-slate-500">
-                              {perm.description || '—'}
-                            </td>
-                            <td className="px-5 py-3">
-                              {perm.roles && perm.roles.length > 0 ? (
-                                <div className="flex flex-wrap gap-1.5">
-                                  {perm.roles.map((r) => (
-                                    <button
-                                      key={r.id}
-                                      type="button"
-                                      onClick={() => {
-                                        handleSelectRole(r.id);
-                                        setActiveTab('matrix');
-                                      }}
-                                      title={`Edit permissions for ${r.name}`}
-                                      className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
-                                    >
-                                      {r.name}
-                                    </button>
-                                  ))}
+                        {mod.permissions.map((perm) => {
+                          const actBadge = getPermissionActionBadge(perm);
+                          return (
+                            <tr key={perm.id} className="hover:bg-slate-50/70">
+                              <td className="px-5 py-3 whitespace-nowrap">
+                                <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-blue-700">
+                                  {perm.permission_code}
+                                </code>
+                              </td>
+                              <td className="px-5 py-3 font-medium text-slate-900">
+                                <div className="flex items-center gap-2">
+                                  <span>{perm.permission_name}</span>
+                                  {perm.is_protected_core && (
+                                    <StatusBadge label="Core Protected" tone="indigo" />
+                                  )}
                                 </div>
-                              ) : (
-                                <span className="text-xs text-slate-400">Unassigned</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
+                              </td>
+                              <td className="px-5 py-3 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  <StatusBadge label={actBadge.label} tone={actBadge.tone} />
+                                  {perm.default_scope && (
+                                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600">
+                                      {perm.default_scope}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-5 py-3 text-xs text-slate-500">
+                                {perm.description || '—'}
+                              </td>
+                              <td className="px-5 py-3">
+                                {perm.roles && perm.roles.length > 0 ? (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {perm.roles.map((r) => (
+                                      <button
+                                        key={r.id}
+                                        type="button"
+                                        onClick={() => {
+                                          handleSelectRole(r.id);
+                                          setActiveTab('matrix');
+                                        }}
+                                        title={`Edit permissions for ${r.name}`}
+                                        className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700"
+                                      >
+                                        {r.name}
+                                      </button>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-slate-400">Unassigned</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

@@ -24,13 +24,19 @@ if (Buffer.byteLength(jwtSecret, 'utf8') < 32 || jwtSecret.includes('REPLACE_WIT
   );
 }
 
+const nodeEnv = process.env.NODE_ENV || 'development';
 const dbName = process.env.DB_NAME || '';
 if (!dbName) {
   throw new Error('FATAL: DB_NAME environment variable is required.');
 }
+if (nodeEnv !== 'production' && dbName.trim().toLowerCase() === 'medlink') {
+  throw new Error(
+    'FATAL: Refusing to connect to production database "medlink" when NODE_ENV !== "production". Use DB_NAME=medlink_test for development/testing.'
+  );
+}
 
 const env = {
-  nodeEnv: process.env.NODE_ENV || 'development',
+  nodeEnv,
   port: Number(process.env.PORT) || 5000,
   frontendOrigin: process.env.FRONTEND_ORIGIN || 'http://localhost:5173',
   trustProxy: parseTrustProxy(process.env.TRUST_PROXY),

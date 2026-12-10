@@ -15,6 +15,7 @@ router.get(
   rolesController.getRoleUsers
 );
 router.post('/', authenticateUser, requirePermission('roles.manage'), rolesController.createRole);
+router.post('/:id/clone', authenticateUser, requirePermission('roles.manage'), rolesController.cloneRole);
 router.patch('/:id', authenticateUser, requirePermission('roles.manage'), rolesController.renameRole);
 router.delete('/:id', authenticateUser, requirePermission('roles.manage'), rolesController.deleteRole);
 

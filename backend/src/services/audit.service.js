@@ -25,6 +25,10 @@ const SENSITIVE_KEYS = new Set([
   'jwt',
   'authorization',
   'secret',
+  'card_number',
+  'policy_number',
+  'principal_member_number',
+  'dependant_number',
 ]);
 
 function redactSensitive(value) {

@@ -75,11 +75,16 @@ export default function OverviewPage() {
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h2 className="text-xl font-bold text-slate-900">Executive Hospital Overview</h2>
-          <p className="mt-1 text-sm text-slate-600">
-            Real-time operational, clinical, bed, and financial summary from the MEDLINK database.
+          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#1677F2]">
+            Executive dashboard
+          </p>
+          <h2 className="mt-1 text-2xl font-bold tracking-tight text-[#102A56]">
+            Hospital overview
+          </h2>
+          <p className="mt-1 max-w-3xl text-sm leading-6 text-slate-600">
+            Operational, clinical, bed, and financial summary from MEDLINK.
             {data?.generated_at && (
-              <span className="ml-2 text-xs text-slate-400">
+              <span className="mt-1 block text-xs text-slate-400 sm:inline sm:pl-2">
                 Updated {formatDateTime(data.generated_at)}
               </span>
             )}
@@ -89,7 +94,7 @@ export default function OverviewPage() {
           type="button"
           onClick={() => loadData(filters)}
           disabled={loading}
-          className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors"
+          className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition-colors hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
         >
           <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
           Refresh
@@ -114,7 +119,7 @@ export default function OverviewPage() {
 
       {/* Primary KPI Grid */}
       <section aria-label="Key hospital indicators">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
           <StatCard
             label="Total Patients"
             value={formatNumber(stats.total_patients)}
@@ -155,7 +160,7 @@ export default function OverviewPage() {
 
       {/* Secondary KPI Grid: Admissions & Reconciled Financial Totals */}
       <section aria-label="Admissions and financial summary">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
           <StatCard
             label="Admissions"
             value={formatNumber(stats.active_admissions)}
@@ -190,7 +195,7 @@ export default function OverviewPage() {
       {/* Financial & Appointment Breakdown Row */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Financial Summary Card */}
-        <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+        <section className="rounded-2xl border border-[#E5EAF2] bg-white p-5 shadow-[0_2px_12px_-8px_rgba(16,42,86,0.2)] sm:p-6">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">Financial Reconciliation Summary</h3>
             {financial?.as_of_outstanding_receivables?.reconciles && (
@@ -205,25 +210,25 @@ export default function OverviewPage() {
           </p>
 
           <dl className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="rounded-lg bg-slate-50 p-3.5">
+            <div className="rounded-xl border border-slate-100 bg-slate-50/80 p-3.5">
               <dt className="text-xs font-medium text-slate-500">Patient Collections (Period)</dt>
               <dd className="mt-1 text-base font-bold text-slate-900">
                 {formatRwf(financial?.period_collections?.patient_collected)}
               </dd>
             </div>
-            <div className="rounded-lg bg-slate-50 p-3.5">
+            <div className="rounded-xl border border-slate-100 bg-slate-50/80 p-3.5">
               <dt className="text-xs font-medium text-slate-500">Insurance Settlements (Period)</dt>
               <dd className="mt-1 text-base font-bold text-slate-900">
                 {formatRwf(financial?.period_collections?.insurance_collected)}
               </dd>
             </div>
-            <div className="rounded-lg bg-slate-50 p-3.5">
+            <div className="rounded-xl border border-slate-100 bg-slate-50/80 p-3.5">
               <dt className="text-xs font-medium text-slate-500">Patient Receivables (As Of)</dt>
               <dd className="mt-1 text-base font-bold text-amber-700">
                 {formatRwf(financial?.as_of_outstanding_receivables?.patient_outstanding)}
               </dd>
             </div>
-            <div className="rounded-lg bg-slate-50 p-3.5">
+            <div className="rounded-xl border border-slate-100 bg-slate-50/80 p-3.5">
               <dt className="text-xs font-medium text-slate-500">Insurer Receivables (As Of)</dt>
               <dd className="mt-1 text-base font-bold text-blue-700">
                 {formatRwf(financial?.as_of_outstanding_receivables?.insurance_outstanding)}
@@ -233,7 +238,7 @@ export default function OverviewPage() {
         </section>
 
         {/* Appointment Status Summary Card */}
-        <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+        <section className="rounded-2xl border border-[#E5EAF2] bg-white p-5 shadow-[0_2px_12px_-8px_rgba(16,42,86,0.2)] sm:p-6">
           <h3 className="text-sm font-semibold text-slate-900">Appointments Status Breakdown</h3>
           <p className="mt-1 text-xs text-slate-500">
             Using verified database statuses (total in period: {formatNumber(apptOverview.total)}).
@@ -248,7 +253,7 @@ export default function OverviewPage() {
               { label: 'Cancelled', val: apptOverview?.by_status?.cancelled, color: 'text-red-700 bg-red-50' },
               { label: 'No Show', val: apptOverview?.by_status?.no_show, color: 'text-amber-700 bg-amber-50' },
             ].map((item) => (
-              <div key={item.label} className={`rounded-lg p-3 ${item.color}`}>
+              <div key={item.label} className={`rounded-xl p-3 ${item.color}`}>
                 <p className="text-xs font-medium opacity-80">{item.label}</p>
                 <p className="mt-1 text-xl font-bold">{formatNumber(item.val)}</p>
               </div>
@@ -259,7 +264,7 @@ export default function OverviewPage() {
 
       {/* Department Overview & Recent Administrative Activity */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm lg:col-span-2">
+        <section className="rounded-2xl border border-[#E5EAF2] bg-white p-5 shadow-[0_2px_12px_-8px_rgba(16,42,86,0.2)] sm:p-6 lg:col-span-2">
           <h3 className="text-sm font-semibold text-slate-900">Department Overview</h3>
           <p className="mt-1 text-xs text-slate-500">
             Staffing, active wards, and period appointment counts per department.
@@ -313,7 +318,7 @@ export default function OverviewPage() {
           )}
         </section>
 
-        <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+        <section className="rounded-2xl border border-[#E5EAF2] bg-white p-5 shadow-[0_2px_12px_-8px_rgba(16,42,86,0.2)] sm:p-6">
           <h3 className="text-sm font-semibold text-slate-900">Recent Administrative Activity</h3>
           <p className="mt-1 text-xs text-slate-500">Latest 10 entries from audit_logs.</p>
 

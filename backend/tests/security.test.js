@@ -9,7 +9,7 @@ const TEST_JWT_SECRET = 'test-only-medlink-jwt-secret-at-least-64-bytes-long-012
 
 function setupIsolatedApp() {
   process.env.NODE_ENV = 'test';
-  process.env.DB_NAME = 'medlink';
+  process.env.DB_NAME = 'medlink_test';
   process.env.JWT_SECRET = TEST_JWT_SECRET;
   process.env.JWT_EXPIRES_IN = '8h';
   process.env.FRONTEND_ORIGIN = 'http://localhost:5173';
@@ -578,14 +578,93 @@ describe('MEDLINK Milestone 5B — Security & Privilege Escalation Tests', () =>
   });
 
   describe('C. Protected System Role Guard, LIKE Escaping & API Security (Findings 5–6)', () => {
-    it('Finding 5: createRole rejects all 8 reserved system role names even if absent from DB query', async () => {
+    it('Finding 5: createRole rejects all reserved protected and template role names even if absent from DB query', async () => {
       const rolesService = require('../src/services/roles.service');
-      for (const sysRole of ['ADMIN', 'Doctor', 'pharmacist', 'cashier']) {
+      assert.equal(rolesService.PROTECTED_SYSTEM_ROLE_NAMES.size, 14);
+      assert.equal(rolesService.EDITABLE_TEMPLATE_ROLE_NAMES.size, 19);
+
+      for (const sysRole of [
+        'ADMIN',
+        'Doctor',
+        'pharmacist',
+        'cashier',
+        'managing_director',
+        'clinical_director',
+        'director_of_finance',
+        'auditor',
+        'patient',
+        'guardian',
+        'accountant',
+        'hr_manager',
+        'hmis_officer',
+      ]) {
         await assert.rejects(
           () => rolesService.createRole({ name: sysRole, actorId: 1 }),
           (err) => err.statusCode === 409 && err.code === 'DUPLICATE_ENTRY'
         );
       }
+    });
+
+    it('Finding 5B: cloneRole enforces permissions.manage and anti-escalation guards for non-admin actors', async () => {
+      const state = ctx.mockDb.getState();
+      // Give receptionist (role 2) roles.manage (5) ONLY (NOT permissions.manage = 6)
+      state.role_permissions.push({ role_id: 2, permission_id: 5 });
+      // Give nurse (role 3) reports.view (8) + billing.manage (10)
+      state.role_permissions.push({ role_id: 3, permission_id: 8 }, { role_id: 3, permission_id: 10 });
+
+      const hrLogin = await loginAs(ctx.baseUrl, 'hr@stmichel.rw', 'StaffTest123');
+
+      // 0. While facilities is empty, createRole and cloneRole cannot create globally shared custom roles -> 409 FACILITY_SCOPE_REQUIRED
+      const createNoFac = await request(ctx.baseUrl, 'POST', '/api/admin/roles', {
+        token: hrLogin.token,
+        body: { name: 'accidental_global_custom' },
+      });
+      assert.equal(createNoFac.status, 409);
+      assert.equal(createNoFac.json.error.code, 'FACILITY_SCOPE_REQUIRED');
+
+      const cloneNoFac = await request(ctx.baseUrl, 'POST', '/api/admin/roles/3/clone', {
+        token: hrLogin.token,
+        body: { name: 'cloned_nurse_global_attempt', copy_permissions: false },
+      });
+      assert.equal(cloneNoFac.status, 409);
+      assert.equal(cloneNoFac.json.error.code, 'FACILITY_SCOPE_REQUIRED');
+
+      // Provision facility in live mockDb state to verify clone anti-escalation rules
+      ctx.mockDb.getState().facilities.push({ id: 1, code: 'TEST_FAC', name: 'Test Facility', is_active: 1 });
+
+      // 1. Without permissions.manage, cloning a role WITH permissions (copy_permissions=true) is blocked -> 403
+      const cloneNoPermManage = await request(ctx.baseUrl, 'POST', '/api/admin/roles/3/clone', {
+        token: hrLogin.token,
+        body: { name: 'cloned_nurse_unauth', copy_permissions: true },
+      });
+      assert.equal(cloneNoPermManage.status, 403);
+      assert.equal(cloneNoPermManage.json.error.code, 'FORBIDDEN');
+
+      // 2. Grant permissions.manage (6) and reports.view (8) to receptionist, NOT billing.manage (10)
+      ctx.mockDb.getState().role_permissions.push({ role_id: 2, permission_id: 6 }, { role_id: 2, permission_id: 8 });
+
+      // Cloning nurse (which holds billing.manage) must still fail because actor does not hold billing.manage
+      const cloneUnheld = await request(ctx.baseUrl, 'POST', '/api/admin/roles/3/clone', {
+        token: hrLogin.token,
+        body: { name: 'cloned_nurse_unheld', copy_permissions: true },
+      });
+      assert.equal(cloneUnheld.status, 403);
+      assert.equal(cloneUnheld.json.error.code, 'FORBIDDEN');
+
+      // 3. Cloning admin role with copy_permissions=true by non-admin is blocked -> 403
+      const cloneAdmin = await request(ctx.baseUrl, 'POST', '/api/admin/roles/1/clone', {
+        token: hrLogin.token,
+        body: { name: 'cloned_admin_escalation', copy_permissions: true },
+      });
+      assert.equal(cloneAdmin.status, 403);
+
+      // 4. Cloning with copy_permissions=false (0 permissions copied) succeeds for authorized roles.manage actor
+      const cloneEmptyOk = await request(ctx.baseUrl, 'POST', '/api/admin/roles/3/clone', {
+        token: hrLogin.token,
+        body: { name: 'cloned_nurse_empty', copy_permissions: false },
+      });
+      assert.equal(cloneEmptyOk.status, 201);
+      assert.equal(cloneEmptyOk.json.data.role.permission_count, 0);
     });
 
     it('Finding 6: search queries escape SQL LIKE wildcards (%, _, and \\) across endpoints and resist SQL injection payloads', async () => {
@@ -632,11 +711,18 @@ describe('MEDLINK Milestone 5B — Security & Privilege Escalation Tests', () =>
       assert.equal(underscores.json.data.departments.length, 0);
 
       // Permissions search endpoint escapes wildcards (% and _) cleanly
+      const permPctWildcard = await request(ctx.baseUrl, 'GET', '/api/admin/permissions?search=%25', {
+        token: adminLogin.token,
+      });
+      assert.equal(permPctWildcard.status, 200);
+      assert.equal(permPctWildcard.json.data.permissions.length, 0);
+
       const permWildcard = await request(ctx.baseUrl, 'GET', '/api/admin/permissions?search=%5F', {
         token: adminLogin.token,
       });
       assert.equal(permWildcard.status, 200);
-      assert.equal(permWildcard.json.data.permissions.length, 0);
+      assert.equal(permWildcard.json.data.permissions.length, 1);
+      assert.equal(permWildcard.json.data.permissions[0].permission_code, 'visits.manage_queue');
 
       const permLiteral = await request(ctx.baseUrl, 'GET', '/api/admin/permissions?search=users.', {
         token: adminLogin.token,
@@ -746,6 +832,27 @@ describe('MEDLINK Milestone 5B — Security & Privilege Escalation Tests', () =>
       });
       assert.equal(rateLimited.status, 429);
       assert.equal(rateLimited.json.error.code, 'TOO_MANY_REQUESTS');
+    });
+
+    it('fails closed if non-production environment attempts to configure DB_NAME=medlink', () => {
+      const { spawnSync } = require('node:child_process');
+      const path = require('node:path');
+      const envPath = path.resolve(__dirname, '../src/config/env.js');
+      const child = spawnSync(
+        process.execPath,
+        ['-e', `require(${JSON.stringify(envPath)})`],
+        {
+          env: {
+            ...process.env,
+            NODE_ENV: 'development',
+            DB_NAME: 'medlink',
+            JWT_SECRET: 'test-secret-at-least-32-bytes-long-for-env-check',
+          },
+          encoding: 'utf8',
+        }
+      );
+      assert.notEqual(child.status, 0);
+      assert.match(child.stderr, /Refusing to connect to production database "medlink"/);
     });
   });
 });
