@@ -4469,6 +4469,38 @@ function createMockDatabase() {
     ) {
       return [targetState.patient_insurances.filter((policy) => policy.id === Number(params[0]))];
     }
+    if (
+      sql.includes('SELECT id, patient_id, insurer_id, plan_id, scheme_name, card_number, policy_number') &&
+      sql.includes('FROM patient_insurances WHERE patient_id = ? AND insurer_id = ? AND policy_number = ?')
+    ) {
+      const policy = targetState.patient_insurances
+        .filter(
+          (item) =>
+            item.patient_id === Number(params[0]) &&
+            item.insurer_id === Number(params[1]) &&
+            item.policy_number === params[2] &&
+            Number(item.is_active) === 1
+        )
+        .sort((a, b) => b.id - a.id)[0];
+      return [policy ? [policy] : []];
+    }
+    if (
+      sql.includes('SELECT id FROM patient_insurances') &&
+      sql.includes('policy_number = ? AND is_active = 1 AND id <> ?')
+    ) {
+      return [
+        targetState.patient_insurances
+          .filter(
+            (policy) =>
+              policy.patient_id === Number(params[0]) &&
+              policy.insurer_id === Number(params[1]) &&
+              policy.policy_number === params[2] &&
+              Number(policy.is_active) === 1 &&
+              policy.id !== Number(params[3])
+          )
+          .map(({ id }) => ({ id })),
+      ];
+    }
     if (sql.includes('SELECT * FROM patient_insurances WHERE id = ? FOR UPDATE')) {
       return [targetState.patient_insurances.filter((x) => x.id === Number(params[0]))];
     }

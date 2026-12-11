@@ -33,6 +33,10 @@ import {
   updateEmergencyContact,
   updatePatient,
 } from '../services/patientsService';
+import {
+  registerPatientInsurance,
+  updatePatientInsuranceRegistration,
+} from '../services/billingService';
 import StatusBadge from '../components/common/StatusBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
@@ -314,6 +318,9 @@ export default function PatientProfilePage() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const canUpdate = hasPermission(user, 'patients.update');
+  const canManageInsurance = hasPermission(user, 'patients.insurance.manage');
+  const canVerifyInsurance =
+    hasPermission(user, 'insurance.claims.approve') || hasPermission(user, 'billing.manage');
   const canOpenVisit = hasPermission(user, 'visits.create');
   const canBookAppointment = hasPermission(user, 'appointments.create');
 
@@ -358,13 +365,55 @@ export default function PatientProfilePage() {
   const handleUpdatePatient = async (payload) => {
     setEditSubmitting(true);
     setEditError(null);
+    let patientProfileSaved = false;
     try {
-      await updatePatient(id, payload);
+      const { insurance_capture: insuranceCapture, ...patientPayload } = payload;
+      const updatedPatient = await updatePatient(id, patientPayload);
+      patientProfileSaved = true;
+
+      if (insuranceCapture && insuranceCapture.coverage_mode !== 'none') {
+        const insurancePayload = {
+          patient_id: updatedPatient.id,
+          insurer_id: insuranceCapture.insurer_id,
+          plan_id: insuranceCapture.plan_id,
+          scheme_name: insuranceCapture.scheme_name,
+          card_number: insuranceCapture.card_number || null,
+          policy_number: insuranceCapture.policy_number,
+          principal_name: insuranceCapture.principal_name,
+          principal_member_number: insuranceCapture.principal_member_number,
+          relationship_to_principal: insuranceCapture.relationship_to_principal,
+          dependant_number: insuranceCapture.dependant_number,
+          valid_from: insuranceCapture.valid_from,
+          valid_to: insuranceCapture.valid_to,
+          eligibility_status: insuranceCapture.eligibility_status,
+        };
+
+        if (insuranceCapture.policy_id) {
+          await updatePatientInsuranceRegistration(
+            insuranceCapture.policy_id,
+            insurancePayload
+          );
+        } else {
+          await registerPatientInsurance(insurancePayload);
+        }
+      }
+
       setEditOpen(false);
-      setFeedback({ type: 'success', message: 'Patient demographics and clinical summary updated.' });
+      setFeedback({
+        type: 'success',
+        message:
+          insuranceCapture && insuranceCapture.coverage_mode !== 'none'
+            ? 'Patient profile and insurance information updated.'
+            : 'Patient demographics and clinical summary updated.',
+      });
       await loadAll();
     } catch (err) {
-      setEditError(getApiErrorMessage(err, 'Failed to update patient profile.'));
+      const message = getApiErrorMessage(err, 'Failed to update patient profile.');
+      setEditError(
+        patientProfileSaved
+          ? `Patient profile was saved, but insurance information could not be updated: ${message}`
+          : message
+      );
     } finally {
       setEditSubmitting(false);
     }
@@ -1194,6 +1243,8 @@ export default function PatientProfilePage() {
         open={editOpen}
         mode="edit"
         patient={patient}
+        canManageInsurance={canManageInsurance}
+        canVerifyInsurance={canVerifyInsurance}
         submitting={editSubmitting}
         errorMessage={editError}
         onClose={() => !editSubmitting && setEditOpen(false)}

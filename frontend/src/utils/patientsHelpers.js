@@ -29,14 +29,41 @@ export const RELATIONSHIP_SUGGESTIONS = [
 
 export const INSURANCE_RELATIONSHIPS = ['self', 'spouse', 'child', 'dependant', 'parent', 'other'];
 export const INSURANCE_VERIFICATION_STATUSES = ['pending', 'verified', 'rejected', 'expired', 'suspended'];
+export const INSURANCE_PROVIDER_OPTIONS = [
+  'SanlamAllianz',
+  'Britam Rwanda',
+  'Radiant Insurance',
+  'Prime Insurance',
+  'Old Mutual Insurance Rwanda',
+  'MUA Insurance Rwanda',
+  'SONARWA',
+  'MMI',
+  'RAMA',
+];
+
+export function resolveInsuranceProvider(providers = [], providerName = '') {
+  const normalizedName = String(providerName).trim().toLowerCase();
+  if (!normalizedName) return null;
+  return (
+    providers.find(
+      (provider) => String(provider.name || '').trim().toLowerCase() === normalizedName
+    ) || null
+  );
+}
+
+function isValidInsuranceDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
 
 export function validateInsuranceCapture(values = {}) {
-  if (!values.confirmed) {
-    return 'Confirm the insurance details or confirm that no insurance card was presented.';
-  }
-
   if (values.coverage_mode === 'none') {
     return null;
+  }
+
+  if (!values.confirmed) {
+    return 'Confirm the insurance details before saving.';
   }
 
   if (!['new', 'existing'].includes(values.coverage_mode)) {
@@ -48,14 +75,23 @@ export function validateInsuranceCapture(values = {}) {
   if (!String(values.insurer_id || '').trim()) {
     return 'Select an insurance provider.';
   }
-  if (String(values.card_number || '').trim().length < 2) {
-    return 'Insurance card number is required.';
+  if (!String(values.policy_number || '').trim()) {
+    return 'Insurance/policy number is required.';
   }
-  if (!String(values.plan_id || '').trim() && !String(values.scheme_name || '').trim()) {
-    return 'Select an insurance plan or enter the plan name.';
+  if (!isValidInsuranceDate(values.valid_from)) {
+    return 'Enter a valid policy start date.';
   }
-  if (!INSURANCE_RELATIONSHIPS.includes(values.relationship_to_principal)) {
-    return 'Select the relationship to the principal member.';
+  if (!isValidInsuranceDate(values.valid_to)) {
+    return 'Enter a valid policy expiry date.';
+  }
+  if (values.valid_to <= values.valid_from) {
+    return 'Policy expiry date must be later than its start date.';
+  }
+  if (
+    values.relationship_to_principal &&
+    !INSURANCE_RELATIONSHIPS.includes(values.relationship_to_principal)
+  ) {
+    return 'Select a valid relationship to the principal member.';
   }
   if (
     values.eligibility_status &&
@@ -63,10 +99,6 @@ export function validateInsuranceCapture(values = {}) {
   ) {
     return 'Select a valid insurance verification status.';
   }
-  if (values.valid_from && values.valid_to && values.valid_from > values.valid_to) {
-    return 'Coverage end date cannot be before its start date.';
-  }
-
   return null;
 }
 

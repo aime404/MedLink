@@ -257,15 +257,31 @@ describe('MEDLINK — Patient Management Unit, Validation, RBAC & Duplicate Prev
   });
 
   it('manages patient demographics updates and emergency contacts lifecycle with audit trail', async () => {
+    const storedPolicy = {
+      id: 700,
+      patient_id: 1,
+      insurer_id: 1,
+      policy_number: 'PRESERVE-700',
+      card_number: 'CARD-700',
+      eligibility_status: 'pending',
+      is_active: 1,
+    };
+    ctx.mockDb.getState().patient_insurances.push(storedPolicy);
+
     const updPat = await request(ctx.baseUrl, 'PATCH', '/api/patients/1', {
       token: adminToken,
       body: {
         phone: '+250788100111',
         allergies: 'Penicillin, Peanuts',
+        insurance_capture: { coverage_mode: 'none' },
       },
     });
     assert.equal(updPat.status, 200);
     assert.equal(updPat.json.data.patient.allergies, 'Penicillin, Peanuts');
+    assert.equal(storedPolicy.policy_number, 'PRESERVE-700');
+    assert.equal(storedPolicy.card_number, 'CARD-700');
+    assert.equal(storedPolicy.eligibility_status, 'pending');
+    assert.equal(storedPolicy.is_active, 1);
 
     const addContact = await request(ctx.baseUrl, 'POST', '/api/patients/1/contacts', {
       token: adminToken,

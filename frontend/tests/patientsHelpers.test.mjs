@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   formatPatientAddress,
   hasClinicalAlerts,
+  INSURANCE_PROVIDER_OPTIONS,
   isDemoPatient,
+  resolveInsuranceProvider,
   summarizeHistoryCounts,
   validateInsuranceCapture,
   validateEmergencyContactInput,
@@ -69,8 +71,8 @@ describe('patientsHelpers — Patient Management frontend validation and formatt
     assert.ok(validateEmergencyContactInput({ full_name: 'Claudine', relationship: '', phone: '+250788300303' }));
   });
 
-  it('requires explicit coverage confirmation and validates insured patient details', () => {
-    assert.ok(validateInsuranceCapture({ coverage_mode: 'none' }));
+  it('validates insured patient details without requiring insurance for self-pay registration', () => {
+    assert.equal(validateInsuranceCapture({ coverage_mode: 'none' }), null);
     assert.equal(validateInsuranceCapture({ coverage_mode: 'none', confirmed: true }), null);
     assert.match(
       validateInsuranceCapture({
@@ -99,12 +101,10 @@ describe('patientsHelpers — Patient Management frontend validation and formatt
         confirmed: true,
         insurer_id: '1',
         policy_id: '8',
-        plan_id: '2',
-        card_number: 'CARD-1',
-        relationship_to_principal: 'child',
-        eligibility_status: 'pending',
+        policy_number: 'POLICY-1',
         valid_from: '2026-03-01',
-        valid_to: '2026-02-01',
+        valid_to: '2026-03-01',
+        eligibility_status: 'pending',
       })
     );
     assert.equal(
@@ -112,15 +112,53 @@ describe('patientsHelpers — Patient Management frontend validation and formatt
         coverage_mode: 'new',
         confirmed: true,
         insurer_id: '1',
-        plan_id: '2',
-        card_number: 'CARD-1',
         policy_number: 'MEM-1',
         principal_member_number: 'PRIN-1',
-        relationship_to_principal: 'child',
-        dependant_number: 'BEN-1',
+        valid_from: '2026-03-01',
+        valid_to: '2027-03-01',
         eligibility_status: 'pending',
       }),
       null
+    );
+  });
+
+  it('resolves configured providers and requires policy numbers and increasing valid dates', () => {
+    assert.deepEqual(INSURANCE_PROVIDER_OPTIONS, [
+      'SanlamAllianz',
+      'Britam Rwanda',
+      'Radiant Insurance',
+      'Prime Insurance',
+      'Old Mutual Insurance Rwanda',
+      'MUA Insurance Rwanda',
+      'SONARWA',
+      'MMI',
+      'RAMA',
+    ]);
+    assert.deepEqual(
+      resolveInsuranceProvider([{ id: 4, name: 'Britam Rwanda' }], '  BRITAM RWANDA '),
+      { id: 4, name: 'Britam Rwanda' }
+    );
+    assert.equal(resolveInsuranceProvider([], 'RAMA'), null);
+    assert.match(
+      validateInsuranceCapture({
+        coverage_mode: 'new',
+        confirmed: true,
+        insurer_id: '1',
+        valid_from: '2026-03-01',
+        valid_to: '2027-03-01',
+      }),
+      /Insurance\/policy number is required/
+    );
+    assert.match(
+      validateInsuranceCapture({
+        coverage_mode: 'new',
+        confirmed: true,
+        insurer_id: '1',
+        policy_number: 'POLICY-1',
+        valid_from: '2026-02-30',
+        valid_to: '2027-03-01',
+      }),
+      /valid policy start date/
     );
   });
 

@@ -585,6 +585,16 @@ async function savePatientInsuranceRegistration({
   if (!canVerifyEligibility && eligibilityStatus && eligibilityStatus !== 'pending') {
     throw new AppError(403, 'Only an insurance verifier may set a non-pending eligibility status.', 'FORBIDDEN');
   }
+  if (!String(policyNumber || '').trim()) {
+    throw new AppError(400, 'Insurance/policy number is required.', 'VALIDATION_ERROR');
+  }
+  if (!validFrom || !validTo || validTo <= validFrom) {
+    throw new AppError(
+      400,
+      'A valid policy start date and a later expiry date are required.',
+      'VALIDATION_ERROR'
+    );
+  }
 
   const saved = await withTransaction(async (conn) => {
     const [[patient]] = await conn.execute(
@@ -636,21 +646,35 @@ async function savePatientInsuranceRegistration({
                 principal_name, principal_member_number, relationship_to_principal, dependant_number,
                 valid_from, valid_to, eligibility_status, verified_by, verified_at
          FROM patient_insurances
-         WHERE patient_id = ? AND insurer_id = ? AND card_number = ? AND is_active = 1
+         WHERE patient_id = ? AND insurer_id = ? AND policy_number = ? AND is_active = 1
          ORDER BY id DESC
          LIMIT 1
          FOR UPDATE`,
-        [patientId, insurerId, cardNumber]
+        [patientId, insurerId, policyNumber]
       );
       existing = policy;
+      if (!existing && cardNumber) {
+        const [[policyByCard]] = await conn.execute(
+          `SELECT id, patient_id, insurer_id, plan_id, scheme_name, card_number, policy_number,
+                  principal_name, principal_member_number, relationship_to_principal, dependant_number,
+                  valid_from, valid_to, eligibility_status, verified_by, verified_at
+           FROM patient_insurances
+           WHERE patient_id = ? AND insurer_id = ? AND card_number = ? AND is_active = 1
+           ORDER BY id DESC
+           LIMIT 1
+           FOR UPDATE`,
+          [patientId, insurerId, cardNumber]
+        );
+        existing = policyByCard;
+      }
     }
 
     if (existing) {
       const [conflicts] = await conn.execute(
         `SELECT id FROM patient_insurances
-         WHERE patient_id = ? AND insurer_id = ? AND card_number = ? AND is_active = 1 AND id <> ?
+         WHERE patient_id = ? AND insurer_id = ? AND policy_number = ? AND is_active = 1 AND id <> ?
          LIMIT 1 FOR UPDATE`,
-        [patientId, insurerId, cardNumber, existing.id]
+        [patientId, insurerId, policyNumber, existing.id]
       );
       if (conflicts.length > 0) {
         throw new AppError(
@@ -676,11 +700,7 @@ async function savePatientInsuranceRegistration({
         formatDateOnly(existing.valid_to) !== (validTo || null));
     let savedEligibilityStatus =
       eligibilityStatus || existing?.eligibility_status || 'pending';
-    if (
-      existing?.eligibility_status === 'verified' &&
-      registrationDetailsChanged &&
-      eligibilityStatus !== 'verified'
-    ) {
+    if (registrationDetailsChanged && !eligibilityStatus) {
       savedEligibilityStatus = 'pending';
     }
     if (

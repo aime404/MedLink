@@ -5,11 +5,13 @@ import { checkPatientDuplicates } from '../../services/patientsService';
 import { listInsuranceCatalog, listPatientInsurances } from '../../services/billingService';
 import {
   BLOOD_GROUPS,
+  INSURANCE_PROVIDER_OPTIONS,
   INSURANCE_RELATIONSHIPS,
   INSURANCE_VERIFICATION_STATUSES,
   NATIONALITY_GROUPS,
   NATIONALITY_LABELS,
   RELATIONSHIP_SUGGESTIONS,
+  resolveInsuranceProvider,
   validateInsuranceCapture,
   validatePatientFormInput,
 } from '../../utils/patientsHelpers';
@@ -43,6 +45,7 @@ const EMPTY_INSURANCE_FORM = {
   coverage_mode: 'none',
   policy_id: '',
   insurer_id: '',
+  insurer_name: '',
   plan_id: '',
   scheme_name: '',
   card_number: '',
@@ -62,6 +65,7 @@ function getInsuranceFormFromPolicy(policy) {
     coverage_mode: 'existing',
     policy_id: String(policy.id),
     insurer_id: String(policy.insurer_id),
+    insurer_name: policy.insurer_name || '',
     plan_id: policy.plan_id ? String(policy.plan_id) : '',
     scheme_name: policy.scheme_name || (policy.plan_id ? '' : policy.plan_name || ''),
     card_number: policy.card_number || '',
@@ -242,6 +246,12 @@ export default function PatientFormModal({
   if (!open) return null;
 
   const mergedMatches = duplicateMatches.length > 0 ? duplicateMatches : liveMatches;
+  const insuranceStatusLabel =
+    insuranceForm.eligibility_status === 'verified' &&
+    insuranceForm.valid_to &&
+    insuranceForm.valid_to < new Date().toISOString().slice(0, 10)
+      ? 'expired'
+      : insuranceForm.eligibility_status;
   const hasExactNationalIdMatch =
     !pendingPatient &&
     (duplicateErrorCode === 'DUPLICATE_NATIONAL_ID' ||
@@ -286,10 +296,6 @@ export default function PatientFormModal({
     setInsuranceForm({
       ...EMPTY_INSURANCE_FORM,
       coverage_mode: coverageMode,
-      insurer_id:
-        coverageMode === 'new' && insuranceCatalog[0]
-          ? String(insuranceCatalog[0].id)
-          : '',
     });
     setValidationError(null);
   };
@@ -318,8 +324,9 @@ export default function PatientFormModal({
     }
 
     if (canManageInsurance) {
+      const needsInsuranceData = isEdit || insuranceForm.coverage_mode !== 'none';
       if (
-        insuranceLoading ||
+        (insuranceLoading && needsInsuranceData) ||
         (insuranceError && (isEdit || insuranceForm.coverage_mode !== 'none'))
       ) {
         setValidationError(
@@ -682,22 +689,35 @@ export default function PatientFormModal({
             </>
           )}
 
-          {canManageInsurance && (
-            <section className="space-y-4 rounded-2xl border border-[#D8E7FD] bg-[#F7FAFF] p-4 sm:p-5">
+          <section className="space-y-4 rounded-2xl border border-[#D8E7FD] bg-[#F7FAFF] p-4 sm:p-5">
               <div className="flex items-start gap-3">
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#E4F0FF] text-[#1677F2]">
                   <ShieldCheck className="h-5 w-5" />
                 </span>
                 <div>
-                  <h3 className="text-sm font-semibold text-[#102A56]">Insurance Information</h3>
+                  <h3 className="text-sm font-semibold text-[#102A56]">Patient Insurance Information</h3>
                   <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                    Confirm an existing policy, record a new card, or confirm that no insurance card
-                    was presented. Coverage dates and eligibility remain governed by the existing
-                    billing workflow.
+                    Record a policy and its validity dates. Recording membership details does not
+                    verify eligibility.
                   </p>
                 </div>
               </div>
 
+              {canManageInsurance && insuranceForm.policy_id && (
+                <p className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700">
+                  Current status:{' '}
+                  <span className="font-semibold capitalize">{insuranceStatusLabel}</span>
+                  {!canVerifyInsurance && ' · Membership updates remain pending verification.'}
+                </p>
+              )}
+
+              {!canManageInsurance ? (
+                <p className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
+                  Insurance details are restricted to users with patient insurance registration
+                  permission. Existing policy information is not loaded or changed here.
+                </p>
+              ) : (
+                <>
               {insuranceError && (
                 <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
                   {insuranceError}
@@ -707,7 +727,7 @@ export default function PatientFormModal({
               {insuranceLoading ? (
                 <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-4 text-xs text-slate-600">
                   <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
-                  Loading insurer plans and existing patient coverage...
+                  Loading insurance providers and existing patient policies...
                 </div>
               ) : (
                 <>
@@ -745,7 +765,7 @@ export default function PatientFormModal({
                         >
                           {insurancePolicies.map((policy) => (
                             <option key={policy.id} value={policy.id}>
-                              {policy.insurer_name} · {policy.card_number} ·{' '}
+                              {policy.insurer_name} · {policy.policy_number || policy.card_number} ·{' '}
                               {policy.is_active ? 'Active' : 'Inactive'} ·{' '}
                               {policy.eligibility_status}
                             </option>
@@ -761,13 +781,21 @@ export default function PatientFormModal({
                         <label htmlFor="insurance-provider" className="block text-xs font-medium text-slate-700">
                           Insurance Provider <span className="text-red-500">*</span>
                         </label>
-                        <select
+                        <input
                           id="insurance-provider"
-                          value={insuranceForm.insurer_id}
+                          type="text"
+                          list="insurance-provider-options"
+                          value={insuranceForm.insurer_name}
                           onChange={(event) => {
+                            const insurerName = event.target.value;
+                            const selectedInsurer = resolveInsuranceProvider(
+                              insuranceCatalog,
+                              insurerName
+                            );
                             setInsuranceForm((previous) => ({
                               ...previous,
-                              insurer_id: event.target.value,
+                              insurer_name: insurerName,
+                              insurer_id: selectedInsurer ? String(selectedInsurer.id) : '',
                               plan_id: '',
                               scheme_name: '',
                               confirmed: false,
@@ -775,20 +803,32 @@ export default function PatientFormModal({
                             if (validationError) setValidationError(null);
                           }}
                           disabled={submitting}
+                          autoComplete="off"
+                          placeholder="Search insurance providers"
                           className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                        >
-                          <option value="">Select provider</option>
-                          {insuranceCatalog.map((insurer) => (
-                            <option key={insurer.id} value={insurer.id}>
-                              {insurer.name}
-                            </option>
+                        />
+                        <datalist id="insurance-provider-options">
+                          {INSURANCE_PROVIDER_OPTIONS.map((provider) => (
+                            <option key={provider} value={provider} />
                           ))}
-                        </select>
+                        </datalist>
+                        {insuranceCatalog.length === 0 && (
+                          <p role="alert" className="mt-1 text-[11px] text-amber-700">
+                            No active providers are configured in the insurer directory. Provider
+                            records must be configured before insurance can be saved.
+                          </p>
+                        )}
+                        {insuranceForm.insurer_name && !insuranceForm.insurer_id && (
+                          <p className="mt-1 text-[11px] text-amber-700">
+                            This provider is not configured in the insurer directory. Ask an
+                            administrator to configure it before saving a policy.
+                          </p>
+                        )}
                       </div>
 
                       <div>
                         <label htmlFor="insurance-plan" className="block text-xs font-medium text-slate-700">
-                          Insurance Plan <span className="text-red-500">*</span>
+                          Insurance Plan
                         </label>
                         <select
                           id="insurance-plan"
@@ -838,7 +878,7 @@ export default function PatientFormModal({
 
                       <div>
                         <label htmlFor="insurance-card-number" className="block text-xs font-medium text-slate-700">
-                          Insurance Card Number <span className="text-red-500">*</span>
+                          Membership / Card Number
                         </label>
                         <input
                           id="insurance-card-number"
@@ -854,7 +894,7 @@ export default function PatientFormModal({
 
                       <div>
                         <label htmlFor="insurance-policy-number" className="block text-xs font-medium text-slate-700">
-                          Membership / Policy Number
+                          Insurance / Policy Number <span className="text-red-500">*</span>
                         </label>
                         <input
                           id="insurance-policy-number"
@@ -886,7 +926,7 @@ export default function PatientFormModal({
 
                       <div>
                         <label htmlFor="insurance-relationship" className="block text-xs font-medium text-slate-700">
-                          Relationship to Principal Member <span className="text-red-500">*</span>
+                          Relationship to Principal Member
                         </label>
                         <select
                           id="insurance-relationship"
@@ -946,7 +986,7 @@ export default function PatientFormModal({
 
                       <div>
                         <label htmlFor="insurance-valid-from" className="block text-xs font-medium text-slate-700">
-                          Coverage Start Date
+                          Valid From <span className="text-red-500">*</span>
                         </label>
                         <input
                           id="insurance-valid-from"
@@ -960,7 +1000,7 @@ export default function PatientFormModal({
 
                       <div>
                         <label htmlFor="insurance-valid-to" className="block text-xs font-medium text-slate-700">
-                          Coverage Expiry Date
+                          Valid Until <span className="text-red-500">*</span>
                         </label>
                         <input
                           id="insurance-valid-to"
@@ -974,7 +1014,7 @@ export default function PatientFormModal({
 
                       <div>
                         <label htmlFor="insurance-verification-status" className="block text-xs font-medium text-slate-700">
-                          Verification Status <span className="text-red-500">*</span>
+                          Verification Status
                         </label>
                         <select
                           id="insurance-verification-status"
@@ -1032,13 +1072,14 @@ export default function PatientFormModal({
                       <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
                       {insuranceForm.coverage_mode === 'none'
                         ? 'I confirm that no insurance card was presented for this registration.'
-                        : 'I reviewed the insurance card and confirm the provider, plan, member identifiers, dates, and verification status above.'}
+                        : 'I reviewed the provider, membership details, and validity dates. This does not verify eligibility.'}
                     </span>
                   </label>
                 </>
               )}
+                </>
+              )}
             </section>
-          )}
 
           {!pendingPatient && (
             <>

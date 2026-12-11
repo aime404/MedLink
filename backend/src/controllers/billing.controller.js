@@ -331,9 +331,16 @@ async function savePatientInsuranceRegistration(req, res, next) {
     const patientId = parsePositiveInt(body.patient_id);
     const policyId = req.params.id ? parsePositiveInt(req.params.id) : null;
     const insurerId = parsePositiveInt(body.insurer_id);
-    const cardNumber = sanitizeString(body.card_number, { maxLength: 50 });
-    if (!patientId || !insurerId || !cardNumber || cardNumber.length < 2) {
-      throw new AppError(400, 'patient_id, insurer_id, and card_number are required.', 'VALIDATION_ERROR');
+    const cardNumber = sanitizeString(body.card_number, { maxLength: 50 }) || null;
+    const policyNumber = sanitizeString(body.policy_number, { maxLength: 80 });
+    if (!patientId || !insurerId) {
+      throw new AppError(400, 'patient_id and insurer_id are required.', 'VALIDATION_ERROR');
+    }
+    if (cardNumber && cardNumber.length < 2) {
+      throw new AppError(400, 'Membership/card number must be at least 2 characters.', 'VALIDATION_ERROR');
+    }
+    if (!policyNumber) {
+      throw new AppError(400, 'Insurance/policy number is required.', 'VALIDATION_ERROR');
     }
     if (req.params.id && !policyId) {
       throw new AppError(400, 'Invalid policy ID.', 'VALIDATION_ERROR');
@@ -343,13 +350,16 @@ async function savePatientInsuranceRegistration(req, res, next) {
     if (body.plan_id && !planId) {
       throw new AppError(400, 'Invalid plan_id.', 'VALIDATION_ERROR');
     }
-    const validFrom = body.valid_from ? validateDate(body.valid_from) : null;
-    if (body.valid_from && !validFrom) {
-      throw new AppError(400, 'valid_from must be YYYY-MM-DD.', 'VALIDATION_ERROR');
+    const validFrom = validateDate(body.valid_from);
+    if (!validFrom) {
+      throw new AppError(400, 'A valid start date (valid_from) in YYYY-MM-DD format is required.', 'VALIDATION_ERROR');
     }
-    const validTo = body.valid_to ? validateDate(body.valid_to) : null;
-    if (body.valid_to && !validTo) {
-      throw new AppError(400, 'valid_to must be YYYY-MM-DD.', 'VALIDATION_ERROR');
+    const validTo = validateDate(body.valid_to);
+    if (!validTo) {
+      throw new AppError(400, 'A valid expiry date (valid_to) in YYYY-MM-DD format is required.', 'VALIDATION_ERROR');
+    }
+    if (validTo <= validFrom) {
+      throw new AppError(400, 'valid_to must be later than valid_from.', 'VALIDATION_ERROR');
     }
     let eligibilityStatus = null;
     if (body.eligibility_status !== undefined && body.eligibility_status !== null && body.eligibility_status !== '') {
@@ -390,7 +400,7 @@ async function savePatientInsuranceRegistration(req, res, next) {
       planId,
       schemeName: body.scheme_name ? sanitizeString(body.scheme_name, { maxLength: 100 }) : null,
       cardNumber,
-      policyNumber: body.policy_number ? sanitizeString(body.policy_number, { maxLength: 80 }) : null,
+      policyNumber,
       principalName: body.principal_name ? sanitizeString(body.principal_name, { maxLength: 120 }) : null,
       principalMemberNumber: body.principal_member_number
         ? sanitizeString(body.principal_member_number, { maxLength: 80 })

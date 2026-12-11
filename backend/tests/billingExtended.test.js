@@ -166,8 +166,46 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
       principal_member_number: 'REG-PRINCIPAL-001',
       relationship_to_principal: 'self',
       dependant_number: 'REG-BENEFICIARY-001',
+      valid_from: '2026-03-01',
+      valid_to: '2027-03-01',
       eligibility_status: 'pending',
     };
+
+    const missingPolicyNumber = { ...policyPayload };
+    delete missingPolicyNumber.policy_number;
+    assert.equal(
+      (
+        await request(ctx.baseUrl, 'POST', '/api/billing/patient-insurances/registration', {
+          token: receptionToken,
+          body: missingPolicyNumber,
+        })
+      ).status,
+      400
+    );
+    const missingValidityDates = { ...policyPayload };
+    delete missingValidityDates.valid_from;
+    assert.equal(
+      (
+        await request(ctx.baseUrl, 'POST', '/api/billing/patient-insurances/registration', {
+          token: receptionToken,
+          body: missingValidityDates,
+        })
+      ).status,
+      400
+    );
+    const sameValidityDates = {
+      ...policyPayload,
+      valid_to: policyPayload.valid_from,
+    };
+    assert.equal(
+      (
+        await request(ctx.baseUrl, 'POST', '/api/billing/patient-insurances/registration', {
+          token: receptionToken,
+          body: sameValidityDates,
+        })
+      ).status,
+      400
+    );
 
     assert.equal(
       (
@@ -237,6 +275,23 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
       },
     });
     assert.equal(otherPatient.status, 201);
+    const policyWithoutCardNumber = await request(
+      ctx.baseUrl,
+      'POST',
+      '/api/billing/patient-insurances/registration',
+      {
+        token: receptionToken,
+        body: {
+          ...policyPayload,
+          patient_id: otherPatient.json.data.patient.id,
+          policy_number: 'REG-MEMBER-NO-CARD',
+          card_number: null,
+        },
+      }
+    );
+    assert.equal(policyWithoutCardNumber.status, 201);
+    assert.equal(policyWithoutCardNumber.json.data.policy.card_number, null);
+
     assert.equal(
       (
         await request(
@@ -256,7 +311,10 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
       ctx.baseUrl,
       'POST',
       '/api/billing/patient-insurances/registration',
-      { token: receptionToken, body: policyPayload }
+      {
+        token: receptionToken,
+        body: { ...policyPayload, card_number: 'REG-CARD-REISSUED' },
+      }
     );
     assert.equal(confirmed.status, 200);
     assert.equal(confirmed.json.data.policy.id, policyId);
