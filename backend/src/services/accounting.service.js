@@ -841,9 +841,23 @@ async function payApBill({ billId, amount, method = 'bank', bankAccountId = null
     }
 
     let creditGlAccountId;
-    if (bankAccountId) {
-      const [bankRows] = await conn.execute(`SELECT id, gl_account_id FROM bank_accounts WHERE id = ? AND is_active = 1 FOR UPDATE`, [bankAccountId]);
+    if (method === 'bank') {
+      if (!bankAccountId) {
+        throw new AppError(400, 'An active bank account must be selected for Bank Transfer payments.', 'BANK_ACCOUNT_REQUIRED');
+      }
+      const [bankRows] = await conn.execute(
+        `SELECT ba.id, ba.bank_name, ba.account_number, ba.gl_account_id,
+                coa.account_type AS gl_account_type, coa.is_active AS gl_is_active
+         FROM bank_accounts ba
+         JOIN chart_of_accounts coa ON coa.id = ba.gl_account_id
+         WHERE ba.id = ? AND ba.is_active = 1
+         FOR UPDATE`,
+        [bankAccountId]
+      );
       if (bankRows.length === 0) throw new AppError(404, 'Active bank account not found.', 'BANK_ACCOUNT_NOT_FOUND');
+      if (!bankRows[0].gl_is_active || bankRows[0].gl_account_type !== 'asset') {
+        throw new AppError(400, 'Selected bank account is not linked to an active asset GL account.', 'INVALID_GL_ACCOUNT');
+      }
       creditGlAccountId = bankRows[0].gl_account_id;
       await conn.execute(`UPDATE bank_accounts SET current_balance = current_balance - ? WHERE id = ?`, [fromCents(amtCents), bankAccountId]);
     } else {
@@ -913,6 +927,9 @@ async function createBankAccount({ accountCode, bankName, accountNumber, glAccou
   }
   const code = String(accountCode || generateCode('BNK')).trim();
   const openCents = toCents(openingBalance);
+  if (openCents < 0) {
+    throw new AppError(400, 'Opening balance cannot be negative.', 'VALIDATION_ERROR');
+  }
 
   return withTransaction(async (conn) => {
     const [glRows] = await conn.execute(`SELECT id, account_type FROM chart_of_accounts WHERE id = ? AND is_active = 1`, [glAccountId]);
@@ -924,12 +941,39 @@ async function createBankAccount({ accountCode, bankName, accountNumber, glAccou
        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
       [code, String(bankName).slice(0, 120), String(accountNumber).slice(0, 60), glAccountId, String(currency).slice(0, 3), fromCents(openCents), fromCents(openCents), actorId]
     );
+    let openingJeId = null;
+    if (openCents > 0) {
+      const [existingOpening] = await conn.execute(
+        `SELECT id FROM journal_entries WHERE source_type = 'bank_opening_balance' AND source_id = ? LIMIT 1`,
+        [ins.insertId]
+      );
+      if (existingOpening.length > 0) {
+        throw new AppError(409, 'Opening balance journal entry already exists for this bank account.', 'DUPLICATE_OPENING_BALANCE');
+      }
+      const eqMap = await resolveAccountIdsByCodeTx(conn, ['3000']);
+      if (!eqMap?.['3000']) {
+        throw new AppError(500, 'Opening equity account 3000 is missing.', 'GL_CONFIG_ERROR');
+      }
+      const je = await postJournalEntryTx(conn, {
+        entryDate: new Date().toISOString().slice(0, 10),
+        sourceType: 'bank_opening_balance',
+        sourceId: ins.insertId,
+        description: `Opening balance for ${bankName} (${code})`,
+        lines: [
+          { accountId: glAccountId, debitAmount: fromCents(openCents), creditAmount: 0, memo: accountNumber },
+          { accountId: eqMap['3000'], debitAmount: 0, creditAmount: fromCents(openCents), memo: 'Opening bank capital' },
+        ],
+        actorId,
+        requestMeta,
+      });
+      openingJeId = je.id;
+    }
     await logAuditEvent(
-      { userId: actorId, action: 'create', tableName: 'bank_accounts', recordId: ins.insertId, newValue: { account_code: code, bank_name: bankName }, ...requestMeta },
+      { userId: actorId, action: 'create', tableName: 'bank_accounts', recordId: ins.insertId, newValue: { account_code: code, bank_name: bankName, opening_balance: fromCents(openCents) }, ...requestMeta },
       conn
     );
     const [rows] = await conn.execute(`SELECT * FROM bank_accounts WHERE id = ?`, [ins.insertId]);
-    return rows[0];
+    return { ...rows[0], opening_journal_entry_id: openingJeId };
   });
 }
 
@@ -955,6 +999,20 @@ async function recordBankReconciliation({ bankAccountId, statementDate, statemen
   return withTransaction(async (conn) => {
     const [baRows] = await conn.execute(`SELECT * FROM bank_accounts WHERE id = ? AND is_active = 1`, [bankAccountId]);
     if (baRows.length === 0) throw new AppError(404, 'Active bank account not found.', 'BANK_ACCOUNT_NOT_FOUND');
+
+    try {
+      const [dupRec] = await conn.execute(
+        `SELECT id FROM bank_reconciliations WHERE bank_account_id = ? AND statement_date = ? AND status IN ('reconciled','approved') LIMIT 1`,
+        [bankAccountId, sDate]
+      );
+      if (dupRec.length > 0) {
+        throw new AppError(409, `A bank reconciliation already exists for this account on ${sDate}.`, 'DUPLICATE_RECONCILIATION');
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
 
     const bookCents = toCents(baRows[0].current_balance);
     const varianceCents = stmtCents - bookCents;

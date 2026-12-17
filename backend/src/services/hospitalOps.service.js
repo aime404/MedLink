@@ -126,6 +126,11 @@ async function createInpatientAdmission({
     throw new AppError(400, 'visit_id, bed_id, and admission_reason are required.', 'VALIDATION_ERROR');
   }
   const admId = await withTransaction(async (conn) => {
+    const [bRows] = await conn.execute(`SELECT id, status FROM beds WHERE id = ? FOR UPDATE`, [bedId]);
+    if (bRows.length === 0) throw new AppError(404, 'Bed not found.', 'BED_NOT_FOUND');
+    if (bRows[0].status !== 'available') {
+      throw new AppError(409, 'Selected bed is not available.', 'BED_UNAVAILABLE');
+    }
     const [vRows] = await conn.execute(
       `SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`,
       [visitId]
@@ -140,11 +145,6 @@ async function createInpatientAdmission({
     );
     if (existing.length > 0) {
       throw new AppError(409, 'Patient already has an active admission for this visit.', 'ALREADY_ADMITTED');
-    }
-    const [bRows] = await conn.execute(`SELECT id, status FROM beds WHERE id = ? FOR UPDATE`, [bedId]);
-    if (bRows.length === 0) throw new AppError(404, 'Bed not found.', 'BED_NOT_FOUND');
-    if (bRows[0].status !== 'available') {
-      throw new AppError(409, 'Selected bed is not available.', 'BED_UNAVAILABLE');
     }
     const [ins] = await conn.execute(
       `INSERT INTO admissions

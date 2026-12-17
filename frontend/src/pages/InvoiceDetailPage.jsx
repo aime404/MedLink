@@ -759,7 +759,7 @@ export default function InvoiceDetailPage() {
       <RefundRequestsPanel
         key={refundRefreshKey}
         invoiceId={Number(id)}
-        onChanged={loadInvoice}
+        onChanged={loadDetail}
       />
 
       {/* Claims & Adjustments */}

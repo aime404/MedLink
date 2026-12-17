@@ -6589,6 +6589,7 @@ describe('MEDLINK Finance Department Completion — Live MariaDB Suite', () => {
       });
       assert.equal(bankRes.status, 201);
       bankAccId = bankRes.json.data.id;
+      if (bankRes.json.data.opening_journal_entry_id) createdJeIds.push(bankRes.json.data.opening_journal_entry_id);
 
       const vndRes = await apiRequest(ctx3t.baseUrl, 'POST', '/api/finance/vendors', {
         token: acctTok,
@@ -8240,6 +8241,298 @@ describe('MEDLINK Stage 6 — Complete Hospital Workflow, Concurrency & Security
         await conn6.execute(`DELETE FROM user_roles WHERE user_id IN (${sPh})`, createdStaffIds);
         await conn6.execute(`DELETE FROM users WHERE id IN (${sPh})`, createdStaffIds);
       }
+    }
+  });
+});
+
+describe('MEDLINK Stage 7 — Finance Department Completion (Live MariaDB Suite)', () => {
+  let ctx7;
+  let conn7;
+
+  before(async () => {
+    const testEnv = loadIsolatedTestEnv();
+    conn7 = await mysql.createConnection({
+      host: testEnv.DB_HOST,
+      port: Number(testEnv.DB_PORT),
+      user: testEnv.DB_USER,
+      password: testEnv.DB_PASSWORD,
+      database: testEnv.DB_NAME,
+    });
+    await assertStrictIsolation(conn7);
+    ctx7 = await bootIsolatedApp();
+  });
+
+  after(async () => {
+    if (conn7) await conn7.end();
+    if (ctx7) await ctx7.close();
+  });
+
+  it('Stage 7A: verifies insured claims (approved/partial/rejected without patient debt), multi-method payments, two-stage MFA refund, expenses/income, AP bills, duplicate-guarded bank reconciliation, GL reversal & balanced reports', async () => {
+    const tag = `s7a_${Date.now().toString(36)}`;
+    const pw = 'Stage7Integ123!';
+    const pwHash = await bcrypt.hash(pw, 10);
+    const createdStaffIds = [];
+    const createdPatientIds = [];
+    const createdVisitIds = [];
+    const createdVendorIds = [];
+    const createdBankIds = [];
+    const createdPlanIds = [];
+    const [[maxAudit]] = await conn7.execute('SELECT COALESCE(MAX(id), 0) AS max_id FROM audit_logs');
+    const auditBaseline = Number(maxAudit.max_id);
+
+    try {
+      const [[deptRow]] = await conn7.execute(`SELECT id FROM departments WHERE is_active = 1 ORDER BY id ASC LIMIT 1`);
+      const deptId = Number(deptRow.id);
+
+      const makeUser = async (email, fullName, roleName) => {
+        const [uRes] = await conn7.execute(
+          `INSERT INTO users (full_name, email, password_hash, department_id, is_active, account_status) VALUES (?, ?, ?, ?, 1, 'active')`,
+          [fullName, email, pwHash, deptId]
+        );
+        const uid = uRes.insertId;
+        createdStaffIds.push(uid);
+        const [[rRow]] = await conn7.execute(`SELECT id FROM roles WHERE name = ? LIMIT 1`, [roleName]);
+        await conn7.execute(`INSERT INTO user_roles (user_id, role_id, is_active) VALUES (?, ?, 1)`, [uid, rRow.id]);
+        const tok = (await loginAs(ctx7.baseUrl, email, pw)).token;
+        return { id: uid, token: tok };
+      };
+
+      const adm = await makeUser(`${tag}.adm@medlink.test`, 'Admin 7A', 'admin');
+      const csh = await makeUser(`${tag}.csh@medlink.test`, 'Cashier 7A', 'cashier');
+      const fmgr = await makeUser(`${tag}.fmgr@medlink.test`, 'FinMgr 7A', 'finance_manager');
+      const acct = await makeUser(`${tag}.acct@medlink.test`, 'Acct 7A', 'accountant');
+      const fdir = await makeUser(`${tag}.fdir@medlink.test`, 'FinDir 7A', 'director_of_finance');
+      const aud = await makeUser(`${tag}.aud@medlink.test`, 'Aud 7A', 'auditor');
+
+      // Enroll Director of Finance TOTP for step-up MFA
+      const mfaSvc = require('../../src/services/mfa.service');
+      const enrollRes = await apiRequest(ctx7.baseUrl, 'POST', '/api/auth/mfa/enroll', { token: fdir.token });
+      assert.equal(enrollRes.status, 200);
+      const fdirSecret = enrollRes.json.data.manual_entry_key;
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', '/api/auth/mfa/enroll/confirm', {
+        token: fdir.token, body: { totp_code: mfaSvc.computeTotp(fdirSecret, { timeMs: Date.now() - 30000 }) },
+      })).status, 200);
+
+      // 1. Insured patient + rejected claim does NOT become patient debt
+      const [[ramaIns]] = await conn7.execute(`SELECT id FROM insurers WHERE code = 'RAMA' LIMIT 1`);
+      const planRes = await apiRequest(ctx7.baseUrl, 'POST', '/api/billing/insurance-plans', {
+        token: adm.token,
+        body: { insurer_id: ramaIns.id, plan_code: `P7A-${Date.now()}`.slice(0, 18), plan_name: '[TEMP 7A] 15% Copay Plan', default_copay_percent: 15 },
+      });
+      assert.equal(planRes.status, 201);
+      const planId = planRes.json.data.plan.id;
+      createdPlanIds.push(planId);
+
+      const pat = (await apiRequest(ctx7.baseUrl, 'POST', '/api/patients', {
+        token: adm.token, body: { full_name: '[TEMP 7A] Insured Pat', sex: 'F', date_of_birth: '1989-07-07', phone: '+250788700001' },
+      })).json.data.patient.id;
+      createdPatientIds.push(pat);
+
+      const pol = (await apiRequest(ctx7.baseUrl, 'POST', '/api/billing/patient-insurances', {
+        token: adm.token,
+        body: { patient_id: pat, insurer_id: ramaIns.id, plan_id: planId, card_number: `R7A-${Date.now()}`, valid_from: '2026-01-01', valid_to: '2027-12-31', eligibility_status: 'verified' },
+      })).json.data.policy.id;
+
+      const vis = (await apiRequest(ctx7.baseUrl, 'POST', '/api/visits', {
+        token: adm.token,
+        body: { patient_id: pat, department_id: deptId, visit_type: 'OPD', payer_type: 'shared_payment', patient_insurance_id: pol, initial_queue_status: 'waiting_triage' },
+      })).json.data.visit.id;
+      createdVisitIds.push(vis);
+
+      const inv = (await apiRequest(ctx7.baseUrl, 'POST', '/api/billing/invoices', {
+        token: acct.token,
+        body: { visit_id: vis, payer_type: 'shared_payment', patient_insurance_id: pol, issue_immediately: true, items: [{ source_type: 'manual_service', item_type: 'consultation', description: '[TEMP 7A] Consult', quantity: 1, unit_price: 10000 }] },
+      })).json.data.invoice;
+      assert.equal(Number(inv.patient_amount), 1500);
+      assert.equal(Number(inv.insurance_amount), 8500);
+
+      // Patient pays 1500 via MoMo
+      const momoPay = await apiRequest(ctx7.baseUrl, 'POST', `/api/billing/invoices/${inv.id}/payments`, {
+        token: csh.token, body: { amount: 1500, method: 'momo', payment_type: 'patient', reference_no: 'MOMO-7A-1' },
+      });
+      assert.equal(momoPay.status, 201);
+
+      // Create & reject claim -> patient_amount remains 1500 (never converted to patient debt!)
+      const clm = await apiRequest(ctx7.baseUrl, 'POST', '/api/billing/claims', {
+        token: acct.token, body: { invoice_id: inv.id, claim_reference: `CLM-7A-${Date.now()}` },
+      });
+      assert.equal(clm.status, 201);
+      const clmId = clm.json.data.claim.id;
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/billing/claims/${clmId}/adjudicate`, {
+        token: fdir.token, body: { decision: 'rejected', approved_amount: 0, decision_reason: 'Missing referral attachment' },
+      })).status, 200);
+      const invAfterRej = await apiRequest(ctx7.baseUrl, 'GET', `/api/billing/invoices/${inv.id}`, { token: adm.token });
+      assert.equal(Number(invAfterRej.json.data.invoice.patient_amount), 1500);
+
+      // 2. Two-stage refund with FinMgr review + Director TOTP step-up approval
+      const refReq = await apiRequest(ctx7.baseUrl, 'POST', '/api/billing/refund-requests', {
+        token: csh.token, body: { payment_id: momoPay.json.data.payment.id, amount: 500, reason: 'Overcharge correction 7A' },
+      });
+      assert.equal(refReq.status, 201);
+      const refId = refReq.json.data.refund_request.id;
+
+      // FinMgr reviews (200), FinMgr cannot approve (403)
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/billing/refund-requests/${refId}/review`, {
+        token: fmgr.token, body: { review_notes: 'Verified receipt' },
+      })).status, 200);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/billing/refund-requests/${refId}/approve`, {
+        token: fmgr.token, body: {},
+      })).status, 403);
+
+      const stepUp = await apiRequest(ctx7.baseUrl, 'POST', `/api/billing/refund-requests/${refId}/challenge`, {
+        token: fdir.token, body: {},
+      });
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/billing/refund-requests/${refId}/approve`, {
+        token: fdir.token,
+        body: { decision_reason: 'Approved 7A', challenge_token: stepUp.json.data.challenge_token, totp_code: mfaSvc.computeTotp(fdirSecret, { timeMs: Date.now() }) },
+      })).status, 200);
+
+      // 3. Expenses, Other Income, AP Bills & Duplicate-Guarded Bank Reconciliation
+      const [[expAcct]] = await conn7.execute(`SELECT id FROM chart_of_accounts WHERE account_type = 'expense' LIMIT 1`);
+      const [[incAcct]] = await conn7.execute(`SELECT id FROM chart_of_accounts WHERE account_type = 'revenue' LIMIT 1`);
+      const [[bankGl]] = await conn7.execute(`SELECT id FROM chart_of_accounts WHERE account_code = '1020' LIMIT 1`);
+      const [[cashGl]] = await conn7.execute(`SELECT id FROM chart_of_accounts WHERE account_code = '1010' LIMIT 1`);
+
+      const expRes = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/expenses', {
+        token: acct.token, body: { expense_account_id: expAcct.id, payment_account_id: cashGl.id, category: 'Supplies', vendor_name: 'MedSupply', description: '[TEMP 7A] Gloves', amount: 12000, payment_method: 'cash' },
+      });
+      assert.equal(expRes.status, 201);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/expenses/${expRes.json.data.id}/approve`, { token: fdir.token, body: {} })).status, 200);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/expenses/${expRes.json.data.id}/pay`, { token: acct.token, body: { reference_no: 'EXP-7A' } })).status, 200);
+
+      const oiRes = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/other-income', {
+        token: acct.token, body: { category: 'Parking', revenue_account_id: incAcct.id, deposit_account_id: cashGl.id, payer_name: '[TEMP 7A] Parking', description: 'Daily fees', amount: 3000, method: 'cash' },
+      });
+      assert.equal(oiRes.status, 201);
+
+      const vndRes = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/vendors', {
+        token: acct.token, body: { vendor_code: `V7A-${Date.now()}`.slice(0, 20), name: '[TEMP 7A] MedSupply' },
+      });
+      assert.equal(vndRes.status, 201);
+      createdVendorIds.push(vndRes.json.data.id);
+
+      const baRes = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/bank-accounts', {
+        token: fdir.token, body: { account_code: `BA7A-${Date.now()}`.slice(0, 20), bank_name: '[TEMP 7A] Bank', account_number: `ACC-${Date.now()}`, gl_account_id: bankGl.id, opening_balance: 50000 },
+      });
+      assert.equal(baRes.status, 201);
+      assert.ok(baRes.json.data.opening_journal_entry_id, 'Positive opening balance must create 1 JE');
+      createdBankIds.push(baRes.json.data.id);
+
+      const billRes = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/ap-bills', {
+        token: acct.token, body: { vendor_id: vndRes.json.data.id, expense_account_id: expAcct.id, description: '[TEMP 7A] Reagents', total_amount: 8000 },
+      });
+      assert.equal(billRes.status, 201);
+      const billId = billRes.json.data.id;
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/ap-bills/${billId}/approve`, { token: fdir.token, body: {} })).status, 200);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/ap-bills/${billId}/pay`, { token: acct.token, body: { amount: 5000, method: 'bank', reference_no: 'AP-7A-MISSING' } })).status, 400);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/ap-bills/${billId}/pay`, { token: acct.token, body: { amount: 5000, method: 'bank', bank_account_id: baRes.json.data.id, reference_no: 'AP-7A-1' } })).status, 200);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/ap-bills/${billId}/pay`, { token: acct.token, body: { amount: 3000, method: 'bank', bank_account_id: baRes.json.data.id, reference_no: 'AP-7A-2' } })).status, 200);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/ap-bills/${billId}/pay`, { token: acct.token, body: { amount: 1000, method: 'bank', bank_account_id: baRes.json.data.id } })).status, 409);
+
+      const brec = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/bank-reconciliations', {
+        token: acct.token, body: { bank_account_id: baRes.json.data.id, statement_date: '2026-12-17', statement_closing_balance: 42000 },
+      });
+      assert.equal(brec.status, 201);
+      // Duplicate statement date blocked (409); self-approval blocked (403); Director approves (200)
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/bank-reconciliations', {
+        token: acct.token, body: { bank_account_id: baRes.json.data.id, statement_date: '2026-12-17', statement_closing_balance: 50000 },
+      })).status, 409);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/bank-reconciliations/${brec.json.data.id}/approve`, { token: acct.token })).status, 403);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/bank-reconciliations/${brec.json.data.id}/approve`, { token: fdir.token })).status, 200);
+
+      // 4. Auditor read-only verification + balanced GL check
+      const tb = await apiRequest(ctx7.baseUrl, 'GET', '/api/finance/reports/trial-balance', { token: aud.token });
+      assert.equal(tb.status, 200);
+      assert.equal(tb.json.data.is_balanced, true);
+      const bs = await apiRequest(ctx7.baseUrl, 'GET', '/api/finance/reports/balance-sheet', { token: aud.token });
+      assert.equal(bs.status, 200);
+      assert.equal(bs.json.data.is_balanced, true);
+      assert.ok(Number(bs.json.data.total_assets) > 0, 'Total assets must be positive after bank opening balance JE');
+      // Stage 7C: Zero opening balance = 0 JEs, negative opening balance = 400, non-1020 bank GL credit verification, Auditor RBAC
+      const baZero = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/bank-accounts', {
+        token: fdir.token, body: { account_code: `BA7CZ-${Date.now()}`.slice(0, 20), bank_name: '[TEMP 7C] Zero Bank', account_number: `ACCZ-${Date.now()}`, gl_account_id: cashGl.id, opening_balance: 0 },
+      });
+      assert.equal(baZero.status, 201);
+      assert.equal(baZero.json.data.opening_journal_entry_id, null);
+      createdBankIds.push(baZero.json.data.id);
+
+      const baNeg = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/bank-accounts', {
+        token: fdir.token, body: { account_code: `BA7CN-${Date.now()}`.slice(0, 20), bank_name: '[TEMP 7C] Neg Bank', account_number: `ACCN-${Date.now()}`, gl_account_id: cashGl.id, opening_balance: -100 },
+      });
+      assert.equal(baNeg.status, 400);
+
+      const bill2Res = await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/ap-bills', {
+        token: acct.token, body: { vendor_id: vndRes.json.data.id, expense_account_id: expAcct.id, description: '[TEMP 7C] Custom GL Bank Pay', total_amount: 2500 },
+      });
+      assert.equal(bill2Res.status, 201);
+      const bill2Id = bill2Res.json.data.id;
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/ap-bills/${bill2Id}/approve`, { token: fdir.token, body: {} })).status, 200);
+      const bill2Pay = await apiRequest(ctx7.baseUrl, 'POST', `/api/finance/ap-bills/${bill2Id}/pay`, {
+        token: acct.token, body: { amount: 2500, method: 'bank', bank_account_id: baZero.json.data.id, reference_no: 'AP-7C-GL' },
+      });
+      assert.equal(bill2Pay.status, 200);
+      const [[bill2PayRow]] = await conn7.execute(`SELECT journal_entry_id FROM ap_bill_payments WHERE bill_id = ? LIMIT 1`, [bill2Id]);
+      const [bill2JeLines] = await conn7.execute(`SELECT account_id, credit_amount FROM journal_entry_lines WHERE journal_entry_id = ? AND credit_amount > 0`, [bill2PayRow.journal_entry_id]);
+      assert.equal(Number(bill2JeLines[0].account_id), Number(cashGl.id), 'Bank Transfer must credit selected bank account GL, not silently 1020');
+
+      assert.equal((await apiRequest(ctx7.baseUrl, 'GET', '/api/finance/reports/balance-sheet', { token: aud.token })).status, 200);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/expenses', {
+        token: aud.token, body: { expense_account_id: expAcct.id, category: 'X', description: 'X', amount: 100 },
+      })).status, 403);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/vendors', {
+        token: aud.token, body: { name: 'X' },
+      })).status, 403);
+      assert.equal((await apiRequest(ctx7.baseUrl, 'POST', '/api/finance/bank-accounts', {
+        token: aud.token, body: { bank_name: 'X', account_number: '1', gl_account_id: bankGl.id },
+      })).status, 403);
+    } finally {
+      if (createdVisitIds.length > 0) {
+        const vPh = createdVisitIds.map(() => '?').join(', ');
+        await conn7.execute(`DELETE FROM insurance_claims WHERE visit_id IN (${vPh})`, createdVisitIds);
+        await conn7.execute(`DELETE FROM refund_requests WHERE invoice_id IN (SELECT id FROM invoices WHERE visit_id IN (${vPh}))`, createdVisitIds);
+        await conn7.execute(`UPDATE payments SET refunded_payment_id = NULL, deposit_id = NULL, shift_id = NULL WHERE invoice_id IN (SELECT id FROM invoices WHERE visit_id IN (${vPh}))`, createdVisitIds);
+        await conn7.execute(`DELETE FROM payments WHERE invoice_id IN (SELECT id FROM invoices WHERE visit_id IN (${vPh}))`, createdVisitIds);
+        await conn7.execute(`DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE visit_id IN (${vPh}))`, createdVisitIds);
+        await conn7.execute(`DELETE FROM billing_events WHERE visit_id IN (${vPh})`, createdVisitIds);
+        await conn7.execute(`DELETE FROM invoices WHERE visit_id IN (${vPh})`, createdVisitIds);
+        await conn7.execute(`DELETE FROM visit_insurance_snapshots WHERE visit_id IN (${vPh})`, createdVisitIds);
+        await conn7.execute(`DELETE FROM visit_queues WHERE visit_id IN (${vPh})`, createdVisitIds);
+        await conn7.execute(`DELETE FROM visits WHERE id IN (${vPh})`, createdVisitIds);
+      }
+      if (createdPatientIds.length > 0) {
+        const pPh = createdPatientIds.map(() => '?').join(', ');
+        await conn7.execute(`DELETE FROM patient_insurances WHERE patient_id IN (${pPh})`, createdPatientIds);
+        await conn7.execute(`DELETE FROM patients WHERE id IN (${pPh})`, createdPatientIds);
+      }
+      if (createdPlanIds.length > 0) {
+        await conn7.execute(`DELETE FROM insurance_plans WHERE id IN (${createdPlanIds.map(() => '?').join(', ')})`, createdPlanIds);
+      }
+      if (createdVendorIds.length > 0) {
+        const vnPh = createdVendorIds.map(() => '?').join(', ');
+        await conn7.execute(`DELETE FROM ap_bill_payments WHERE bill_id IN (SELECT id FROM ap_bills WHERE vendor_id IN (${vnPh}))`, createdVendorIds);
+        await conn7.execute(`DELETE FROM ap_bills WHERE vendor_id IN (${vnPh})`, createdVendorIds);
+        await conn7.execute(`DELETE FROM ap_vendors WHERE id IN (${vnPh})`, createdVendorIds);
+      }
+      if (createdBankIds.length > 0) {
+        const bPh = createdBankIds.map(() => '?').join(', ');
+        await conn7.execute(`DELETE FROM bank_reconciliations WHERE bank_account_id IN (${bPh})`, createdBankIds);
+        await conn7.execute(`DELETE FROM bank_accounts WHERE id IN (${bPh})`, createdBankIds);
+      }
+      if (createdStaffIds.length > 0) {
+        const sPh = createdStaffIds.map(() => '?').join(', ');
+        await conn7.execute(`DELETE FROM finance_expenses WHERE requested_by IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM finance_other_income WHERE recorded_by IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM journal_entry_lines WHERE journal_entry_id IN (SELECT id FROM journal_entries WHERE posted_by IN (${sPh}))`, createdStaffIds);
+        await conn7.execute(`DELETE FROM journal_entries WHERE posted_by IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM mfa_challenges WHERE user_id IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM user_mfa_recovery_codes WHERE user_id IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM user_mfa_credentials WHERE user_id IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM user_sessions WHERE user_id IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM revoked_tokens WHERE user_id IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM user_roles WHERE user_id IN (${sPh})`, createdStaffIds);
+        await conn7.execute(`DELETE FROM users WHERE id IN (${sPh})`, createdStaffIds);
+      }
+      await conn7.execute(`DELETE FROM audit_logs WHERE id > ?`, [auditBaseline]);
     }
   });
 });

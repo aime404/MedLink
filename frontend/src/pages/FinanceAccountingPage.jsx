@@ -46,6 +46,7 @@ export default function FinanceAccountingPage() {
   const [expVendor, setExpVendor] = useState('');
   const [expDesc, setExpDesc] = useState('');
   const [expAmount, setExpAmount] = useState('');
+  const [expPayModal, setExpPayModal] = useState(null);
 
   const [incCategory, setIncCategory] = useState('Cafeteria / Misc');
   const [incRevAcctId, setIncRevAcctId] = useState('');
@@ -64,6 +65,7 @@ export default function FinanceAccountingPage() {
   const [billDesc, setBillDesc] = useState('');
   const [billAmount, setBillAmount] = useState('');
   const [billDueDate, setBillDueDate] = useState(new Date().toISOString().slice(0, 10));
+  const [apPayModal, setApPayModal] = useState(null);
 
   // Bank Tab
   const [bankAccounts, setBankAccounts] = useState([]);
@@ -97,6 +99,30 @@ export default function FinanceAccountingPage() {
   const [emergReason, setEmergReason] = useState('');
 
   const canApprove = hasPermission(user, 'finance.approve');
+  const canManageExpenses = hasPermission(user, 'finance.expenses.manage');
+  const canCollectPayments = hasPermission(user, 'finance.payments.collect');
+  const canManageShifts = hasPermission(user, 'finance.shifts.manage');
+  const canManageTariffs = hasPermission(user, 'billing.tariffs.manage') || hasPermission(user, 'billing.manage');
+  const canCreateJournal = canManageExpenses || canApprove;
+  const canCreateExpense = canManageExpenses;
+  const canPayExpense = canManageExpenses || canApprove;
+  const canRecordIncome = canManageExpenses || canCollectPayments || canApprove;
+  const canCreateVendor = canManageExpenses || canApprove;
+  const canCreateApBill = canManageExpenses;
+  const canPayApBill = canManageExpenses || canApprove;
+  const canCreateBankAccount = canApprove;
+  const canRecordReconciliation = canManageShifts || canManageExpenses || canApprove;
+  const canCreateTariffRequest = canManageTariffs || canManageExpenses;
+  const canAuthorizeEmergency =
+    hasPermission(user, 'consultations.create') ||
+    hasPermission(user, 'triage.record') ||
+    hasPermission(user, 'billing.clearance.approve') ||
+    canApprove;
+  const canSyncGates =
+    canCollectPayments ||
+    hasPermission(user, 'finance.invoices.create') ||
+    hasPermission(user, 'billing.clearance.approve') ||
+    canApprove;
   const isDirector = (user?.roles || []).includes('director_of_finance');
 
   const loadAccounts = useCallback(async () => {
@@ -135,9 +161,14 @@ export default function FinanceAccountingPage() {
         setExpenses(exps);
         setOtherIncome(incs);
       } else if (activeTab === 'ap') {
-        const [vList, bList] = await Promise.all([financeService.listVendors(), financeService.listApBills()]);
+        const [vList, bList, baList] = await Promise.all([
+          financeService.listVendors(),
+          financeService.listApBills(),
+          financeService.listBankAccounts().catch(() => []),
+        ]);
         setVendors(vList);
         setApBills(bList);
+        setBankAccounts(Array.isArray(baList) ? baList : []);
       } else if (activeTab === 'bank') {
         const [ba, br] = await Promise.all([financeService.listBankAccounts(), financeService.listBankReconciliations()]);
         setBankAccounts(ba);
@@ -323,6 +354,7 @@ export default function FinanceAccountingPage() {
           </div>
 
           <div className="space-y-4">
+            {canCreateJournal && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -371,6 +403,7 @@ export default function FinanceAccountingPage() {
                 Post Balanced Entry
               </button>
             </form>
+            )}
 
             <div className="bg-white rounded-xl border border-slate-200 p-4">
               <h2 className="text-base font-semibold text-slate-900 mb-2">Chart of Accounts ({accounts.length})</h2>
@@ -391,6 +424,7 @@ export default function FinanceAccountingPage() {
       {activeTab === 'expenses' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div className="space-y-4">
+            {canCreateExpense && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -428,6 +462,7 @@ export default function FinanceAccountingPage() {
               <input type="number" min="1" step="0.01" required placeholder="Amount (RWF)" value={expAmount} onChange={(e) => setExpAmount(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <button type="submit" className="w-full rounded-lg bg-sky-600 text-white py-2 text-sm font-medium">Submit Expense</button>
             </form>
+            )}
 
             <div className="bg-white rounded-xl border border-slate-200 p-4 overflow-x-auto">
               <h3 className="font-semibold text-slate-900 mb-2">Expenses Queue</h3>
@@ -446,8 +481,14 @@ export default function FinanceAccountingPage() {
                         {canApprove && ex.status === 'pending_approval' && Number(ex.requested_by) !== Number(user?.id) && (
                           <button onClick={() => handleAction(() => financeService.approveExpense(ex.id, 'Approved'), `Approved ${ex.expense_no}`)} className="text-emerald-600 hover:underline">Approve</button>
                         )}
-                        {ex.status === 'approved' && (
-                          <button onClick={() => handleAction(() => financeService.payExpense(ex.id, ''), `Paid ${ex.expense_no}`)} className="text-sky-600 hover:underline">Pay</button>
+                        {canPayExpense && ex.status === 'approved' && (
+                          <button
+                            type="button"
+                            onClick={() => setExpPayModal({ expense: ex, method: ex.payment_method || 'cash', referenceNo: '' })}
+                            className="text-sky-600 hover:underline font-medium"
+                          >
+                            Pay
+                          </button>
                         )}
                       </td>
                     </tr>
@@ -458,6 +499,7 @@ export default function FinanceAccountingPage() {
           </div>
 
           <div className="space-y-4">
+            {canRecordIncome && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -495,6 +537,7 @@ export default function FinanceAccountingPage() {
               <input type="number" min="1" step="0.01" required placeholder="Amount (RWF)" value={incAmount} onChange={(e) => setIncAmount(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <button type="submit" className="w-full rounded-lg bg-emerald-600 text-white py-2 text-sm font-medium">Record Income</button>
             </form>
+            )}
 
             <div className="bg-white rounded-xl border border-slate-200 p-4 overflow-x-auto">
               <h3 className="font-semibold text-slate-900 mb-2">Other Income Ledger</h3>
@@ -520,8 +563,10 @@ export default function FinanceAccountingPage() {
 
       {/* TAB 3: ACCOUNTS PAYABLE */}
       {activeTab === 'ap' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className={`grid grid-cols-1 ${(canCreateVendor || canCreateApBill) ? 'lg:grid-cols-3' : ''} gap-6`}>
+          {(canCreateVendor || canCreateApBill) && (
           <div className="space-y-4">
+            {canCreateVendor && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -534,7 +579,9 @@ export default function FinanceAccountingPage() {
               <input type="text" placeholder="Phone" value={vndPhone} onChange={(e) => setVndPhone(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <button type="submit" className="w-full rounded-lg bg-slate-800 text-white py-2 text-sm font-medium">Create Vendor</button>
             </form>
+            )}
 
+            {canCreateApBill && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -566,9 +613,11 @@ export default function FinanceAccountingPage() {
               <input type="number" min="1" step="0.01" required placeholder="Total Amount (RWF)" value={billAmount} onChange={(e) => setBillAmount(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <button type="submit" className="w-full rounded-lg bg-sky-600 text-white py-2 text-sm font-medium">Create AP Bill</button>
             </form>
+            )}
           </div>
+          )}
 
-          <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-4 overflow-x-auto">
+          <div className={`${(canCreateVendor || canCreateApBill) ? 'lg:col-span-2' : ''} bg-white rounded-xl border border-slate-200 p-4 overflow-x-auto`}>
             <h2 className="text-base font-semibold text-slate-900 mb-3">Accounts Payable Bills</h2>
             <table className="w-full text-sm text-left">
               <thead className="bg-slate-50 text-slate-600">
@@ -595,8 +644,23 @@ export default function FinanceAccountingPage() {
                       {canApprove && b.status === 'pending_approval' && Number(b.created_by) !== Number(user?.id) && (
                         <button onClick={() => handleAction(() => financeService.approveApBill(b.id, 'Approved'), `Approved ${b.bill_no}`)} className="text-emerald-600 hover:underline">Approve</button>
                       )}
-                      {['approved', 'partial'].includes(b.status) && (
-                        <button onClick={() => handleAction(() => financeService.payApBill(b.id, { amount: Number(b.balance_due), method: 'bank' }), `Paid ${b.bill_no}`)} className="text-sky-600 hover:underline">Pay Full</button>
+                      {canPayApBill && ['approved', 'partial'].includes(b.status) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const activeBanks = bankAccounts.filter((ba) => Number(ba.is_active) === 1 || ba.is_active === true);
+                            setApPayModal({
+                              bill: b,
+                              amount: String(Number(b.balance_due || 0)),
+                              method: 'bank',
+                              bankAccountId: activeBanks[0]?.id ? String(activeBanks[0].id) : '',
+                              referenceNo: '',
+                            });
+                          }}
+                          className="text-sky-600 hover:underline font-medium"
+                        >
+                          Pay
+                        </button>
                       )}
                     </td>
                   </tr>
@@ -609,8 +673,10 @@ export default function FinanceAccountingPage() {
 
       {/* TAB 4: BANK RECONCILIATION */}
       {activeTab === 'bank' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className={`grid grid-cols-1 ${(canCreateBankAccount || canRecordReconciliation) ? 'lg:grid-cols-3' : ''} gap-6`}>
+          {(canCreateBankAccount || canRecordReconciliation) && (
           <div className="space-y-4">
+            {canCreateBankAccount && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -628,10 +694,12 @@ export default function FinanceAccountingPage() {
                 <option value="">Linked Asset GL...</option>
                 {accounts.filter((a) => a.account_type === 'asset').map((a) => <option key={a.id} value={a.id}>{a.account_code} {a.account_name}</option>)}
               </select>
-              <input type="number" step="0.01" placeholder="Opening Balance" value={bankOpenBal} onChange={(e) => setBankOpenBal(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <input type="number" step="0.01" min="0" placeholder="Opening Balance" value={bankOpenBal} onChange={(e) => setBankOpenBal(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <button type="submit" className="w-full rounded-lg bg-slate-800 text-white py-2 text-sm font-medium">Add Bank Account</button>
             </form>
+            )}
 
+            {canRecordReconciliation && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -651,9 +719,11 @@ export default function FinanceAccountingPage() {
               <input type="text" placeholder="Notes" value={recNotes} onChange={(e) => setRecNotes(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <button type="submit" className="w-full rounded-lg bg-sky-600 text-white py-2 text-sm font-medium">Record Reconciliation</button>
             </form>
+            )}
           </div>
+          )}
 
-          <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-4 overflow-x-auto">
+          <div className={`${(canCreateBankAccount || canRecordReconciliation) ? 'lg:col-span-2' : ''} bg-white rounded-xl border border-slate-200 p-4 overflow-x-auto`}>
             <h2 className="text-base font-semibold text-slate-900 mb-3">Bank Reconciliations</h2>
             <table className="w-full text-sm text-left">
               <thead className="bg-slate-50">
@@ -811,7 +881,8 @@ export default function FinanceAccountingPage() {
 
       {/* TAB 6: TARIFF GOVERNANCE */}
       {activeTab === 'tariffs' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className={`grid grid-cols-1 ${canCreateTariffRequest ? 'lg:grid-cols-3' : ''} gap-6`}>
+          {canCreateTariffRequest && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -836,8 +907,9 @@ export default function FinanceAccountingPage() {
             <input type="text" required placeholder="Justification / Reason" value={tcrReason} onChange={(e) => setTcrReason(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             <button type="submit" className="w-full rounded-lg bg-sky-600 text-white py-2 text-sm font-medium">Submit Tariff Request</button>
           </form>
+          )}
 
-          <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-4 overflow-x-auto">
+          <div className={`${canCreateTariffRequest ? 'lg:col-span-2' : ''} bg-white rounded-xl border border-slate-200 p-4 overflow-x-auto`}>
             <h2 className="text-base font-semibold text-slate-900 mb-3">Tariff Change Requests ({tariffs.length} active tariffs)</h2>
             <table className="w-full text-sm text-left">
               <thead className="bg-slate-50">
@@ -912,7 +984,7 @@ export default function FinanceAccountingPage() {
             >
               Inspect Visit Gates
             </button>
-            {gateData?.visit && (
+            {canSyncGates && gateData?.visit && (
               <button
                 type="button"
                 onClick={() =>
@@ -939,7 +1011,7 @@ export default function FinanceAccountingPage() {
                 <div>Gate Enforced: <strong>{gateData.visit.payment_gate_enforced ? 'Yes' : 'Legacy Off'}</strong></div>
                 <div>Emergency Exception: <strong>{gateData.visit.is_emergency_exception ? 'AUTHORIZED' : 'No'}</strong></div>
 
-                {!gateData.visit.is_emergency_exception && (
+                {canAuthorizeEmergency && !gateData.visit.is_emergency_exception && (
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
@@ -1017,6 +1089,190 @@ export default function FinanceAccountingPage() {
           )}
         </div>
       )}
+
+      {/* Expense Payment Modal */}
+      {expPayModal?.expense && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const ex = expPayModal.expense;
+              const ok = await handleAction(
+                () => financeService.payExpense(ex.id, expPayModal.referenceNo.trim()),
+                `Paid ${ex.expense_no} (${fmt(ex.amount)} RWF)`
+              );
+              if (ok !== false) setExpPayModal(null);
+            }}
+            className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl space-y-4"
+          >
+            <h3 className="text-base font-bold text-slate-900">Confirm Expense Payment — {expPayModal.expense.expense_no}</h3>
+            <div className="rounded-lg bg-slate-50 p-3 text-xs space-y-1 text-slate-700">
+              <div><span className="font-semibold">Description:</span> {expPayModal.expense.description}</div>
+              <div><span className="font-semibold">Amount Due:</span> {fmt(expPayModal.expense.amount)} RWF</div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Payment Method</label>
+              <select
+                value={expPayModal.method}
+                onChange={(e) => setExpPayModal({ ...expPayModal, method: e.target.value })}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              >
+                <option value="cash">Cash</option>
+                <option value="bank">Bank Transfer</option>
+                <option value="momo">MTN MoMo</option>
+                <option value="airtel">Airtel Money</option>
+                <option value="card">Bank Card</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Transaction / Reference Number</label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. EXP-REF-001"
+                value={expPayModal.referenceNo}
+                onChange={(e) => setExpPayModal({ ...expPayModal, referenceNo: e.target.value })}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setExpPayModal(null)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm text-slate-700">Cancel</button>
+              <button type="submit" className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700">Confirm & Post Payment</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* AP Bill Payment Modal (Partial & Full) */}
+      {apPayModal?.bill && (() => {
+        const activeBankAccounts = bankAccounts.filter((ba) => Number(ba.is_active) === 1 || ba.is_active === true);
+        const isBankTransfer = apPayModal.method === 'bank';
+        const selectedBank = activeBankAccounts.find((ba) => String(ba.id) === String(apPayModal.bankAccountId));
+        return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const b = apPayModal.bill;
+              const amt = Number(apPayModal.amount);
+              const bal = Number(b.balance_due || 0);
+              if (!Number.isFinite(amt) || amt <= 0 || amt > bal) {
+                setError(`Payment amount must be between 0.01 and ${fmt(bal)} RWF.`);
+                return;
+              }
+              if (isBankTransfer && !apPayModal.bankAccountId) {
+                setError('Please select an active bank account for Bank Transfer.');
+                return;
+              }
+              const ok = await handleAction(
+                () =>
+                  financeService.payApBill(b.id, {
+                    amount: amt,
+                    method: apPayModal.method,
+                    bank_account_id: isBankTransfer ? Number(apPayModal.bankAccountId) : null,
+                    reference_no: apPayModal.referenceNo.trim() || null,
+                  }),
+                `Recorded ${fmt(amt)} RWF payment on ${b.bill_no}`
+              );
+              if (ok !== false) setApPayModal(null);
+            }}
+            className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl space-y-4"
+          >
+            <h3 className="text-base font-bold text-slate-900">Record AP Bill Payment — {apPayModal.bill.bill_no}</h3>
+            <div className="rounded-lg bg-slate-50 p-3 text-xs space-y-1 text-slate-700">
+              <div><span className="font-semibold">Vendor:</span> {apPayModal.bill.vendor_name}</div>
+              <div><span className="font-semibold">Outstanding Balance:</span> {fmt(apPayModal.bill.balance_due)} RWF</div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Payment Amount (RWF)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={Number(apPayModal.bill.balance_due || 0)}
+                  required
+                  value={apPayModal.amount}
+                  onChange={(e) => setApPayModal({ ...apPayModal, amount: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Payment Method</label>
+                <select
+                  value={apPayModal.method}
+                  onChange={(e) =>
+                    setApPayModal({
+                      ...apPayModal,
+                      method: e.target.value,
+                      bankAccountId: e.target.value === 'bank' ? (apPayModal.bankAccountId || (activeBankAccounts[0]?.id ? String(activeBankAccounts[0].id) : '')) : '',
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="bank">Bank Transfer</option>
+                  <option value="cash">Cash</option>
+                  <option value="momo">MTN MoMo</option>
+                  <option value="airtel">Airtel Money</option>
+                </select>
+              </div>
+            </div>
+            {isBankTransfer && (
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-slate-700">Bank Account (Required)</label>
+                {activeBankAccounts.length > 0 ? (
+                  <>
+                    <select
+                      required
+                      value={apPayModal.bankAccountId}
+                      onChange={(e) => setApPayModal({ ...apPayModal, bankAccountId: e.target.value })}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    >
+                      <option value="">Select active bank account...</option>
+                      {activeBankAccounts.map((ba) => (
+                        <option key={ba.id} value={ba.id}>
+                          {ba.bank_name} ({ba.account_number}) — GL {ba.gl_account_code} {ba.gl_account_name} — Bal: {fmt(ba.current_balance)}
+                        </option>
+                      ))}
+                    </select>
+                    {selectedBank && (
+                      <div className="text-[11px] text-slate-600 bg-sky-50 border border-sky-100 rounded px-2.5 py-1.5">
+                        Credits GL <span className="font-mono font-semibold">{selectedBank.gl_account_code}</span> ({selectedBank.gl_account_name}) • Available: {fmt(selectedBank.current_balance)} {selectedBank.currency || 'RWF'}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                    No active bank accounts configured. A Director of Finance must register an active bank account before posting a Bank Transfer payment.
+                  </div>
+                )}
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Transaction / Reference Number</label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. AP-EFT-001"
+                value={apPayModal.referenceNo}
+                onChange={(e) => setApPayModal({ ...apPayModal, referenceNo: e.target.value })}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setApPayModal(null)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm text-slate-700">Cancel</button>
+              <button
+                type="submit"
+                disabled={isBankTransfer && (!apPayModal.bankAccountId || activeBankAccounts.length === 0)}
+                className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                Confirm & Post Payment
+              </button>
+            </div>
+          </form>
+        </div>
+        );
+      })()}
     </div>
   );
 }
