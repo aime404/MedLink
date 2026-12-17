@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   BadgeCheck,
   Building2,
@@ -7,10 +7,17 @@ import {
   Mail,
   RefreshCw,
   Shield,
+  ShieldCheck,
   UserCircle,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { normalizeApiError } from '../services/apiClient';
+import {
+  beginMfaEnrollment,
+  confirmMfaEnrollment,
+  fetchMfaStatus,
+  regenerateRecoveryCodes,
+} from '../services/authService';
 
 /**
  * Read-only My Profile page displaying strictly verified GET /api/auth/me fields:
@@ -22,6 +29,73 @@ export default function ProfilePage() {
   const [refreshing, setRefreshing] = useState(false);
   const [refreshMessage, setRefreshMessage] = useState(null);
   const [refreshError, setRefreshError] = useState(null);
+  const [mfaStatus, setMfaStatus] = useState(null);
+  const [mfaEnrollData, setMfaEnrollData] = useState(null);
+  const [mfaCode, setMfaCode] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState(null);
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaMessage, setMfaMessage] = useState(null);
+  const [mfaError, setMfaError] = useState(null);
+  const [regenCode, setRegenCode] = useState('');
+
+  useEffect(() => {
+    fetchMfaStatus()
+      .then((d) => setMfaStatus(d))
+      .catch(() => {});
+  }, []);
+
+  const handleBeginMfa = async () => {
+    setMfaBusy(true);
+    setMfaError(null);
+    setMfaMessage(null);
+    setRecoveryCodes(null);
+    try {
+      const data = await beginMfaEnrollment();
+      setMfaEnrollData(data);
+      setMfaCode('');
+    } catch (err) {
+      setMfaError(normalizeApiError(err).message);
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleConfirmMfa = async (e) => {
+    e.preventDefault();
+    setMfaBusy(true);
+    setMfaError(null);
+    try {
+      const res = await confirmMfaEnrollment(mfaCode.trim());
+      setMfaEnrollData(null);
+      setMfaCode('');
+      setRecoveryCodes(res.recovery_codes || []);
+      setMfaStatus({ mfa_enabled: true, status: 'enabled', remaining_recovery_codes: (res.recovery_codes || []).length });
+      setMfaMessage('TOTP MFA enabled. Save your single-use recovery codes below—they will not be shown again.');
+      await refreshSession();
+    } catch (err) {
+      setMfaError(normalizeApiError(err).message);
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleRegenCodes = async (e) => {
+    e.preventDefault();
+    setMfaBusy(true);
+    setMfaError(null);
+    setMfaMessage(null);
+    try {
+      const res = await regenerateRecoveryCodes(regenCode.trim());
+      setRegenCode('');
+      setRecoveryCodes(res.recovery_codes || []);
+      setMfaStatus((prev) => ({ ...(prev || {}), remaining_recovery_codes: (res.recovery_codes || []).length }));
+      setMfaMessage('Recovery codes regenerated. Save them now—previous codes are invalidated.');
+    } catch (err) {
+      setMfaError(normalizeApiError(err).message);
+    } finally {
+      setMfaBusy(false);
+    }
+  };
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -198,6 +272,139 @@ export default function ProfilePage() {
           )}
         </section>
       </div>
+
+      {/* Two-Factor Authentication (TOTP MFA) */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-5 w-5 text-blue-600" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Two-Factor Authentication (TOTP MFA)
+              </h3>
+              <p className="text-xs text-slate-500">
+                Required for Director of Finance sign-in and every refund approval or rejection.
+              </p>
+            </div>
+          </div>
+          <span
+            className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+              mfaStatus?.mfa_enabled
+                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                : 'bg-amber-50 text-amber-800 border border-amber-200'
+            }`}
+          >
+            {mfaStatus?.mfa_enabled ? 'Enabled' : mfaStatus?.status === 'pending_enrollment' ? 'Pending Verification' : 'Not Enrolled'}
+          </span>
+        </div>
+
+        {roles.includes('director_of_finance') && !mfaStatus?.mfa_enabled && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <strong>Action Required:</strong> Director of Finance accounts must complete TOTP MFA enrollment before approving or rejecting refund requests.
+          </div>
+        )}
+
+        {mfaMessage && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
+            {mfaMessage}
+          </div>
+        )}
+        {mfaError && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700">
+            {mfaError}
+          </div>
+        )}
+
+        {!mfaStatus?.mfa_enabled && !mfaEnrollData && (
+          <button
+            type="button"
+            disabled={mfaBusy}
+            onClick={handleBeginMfa}
+            className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+          >
+            {mfaBusy ? 'Preparing...' : 'Set Up Authenticator App (TOTP)'}
+          </button>
+        )}
+
+        {mfaEnrollData && (
+          <form onSubmit={handleConfirmMfa} className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3 text-xs">
+            <p className="font-semibold text-slate-900">Step 1: Add this key or otpauth URI to your authenticator app</p>
+            <div className="space-y-1.5">
+              <p className="text-slate-600">Manual Entry Key (Base32):</p>
+              <p className="rounded bg-white border border-slate-200 px-3 py-2 font-mono font-bold text-slate-900 select-all">
+                {mfaEnrollData.manual_entry_key}
+              </p>
+              <p className="text-slate-600 mt-2">Authenticator URI:</p>
+              <p className="rounded bg-white border border-slate-200 px-3 py-2 font-mono text-[11px] text-slate-700 break-all select-all">
+                {mfaEnrollData.otpauth_uri}
+              </p>
+            </div>
+            <div className="pt-2">
+              <label className="block font-semibold text-slate-700 mb-1">
+                Step 2: Enter 6-digit code from your authenticator app *
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  required
+                  type="text"
+                  inputMode="numeric"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                  placeholder="000000"
+                  className="w-40 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-center"
+                />
+                <button
+                  type="submit"
+                  disabled={mfaBusy}
+                  className="rounded-lg bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                >
+                  {mfaBusy ? 'Verifying...' : 'Confirm & Enable MFA'}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {recoveryCodes && recoveryCodes.length > 0 && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-xs space-y-2">
+            <p className="font-bold text-amber-950">Single-Use Recovery Codes (Shown Once)</p>
+            <p className="text-amber-900">Store these securely. Each code can be used once if you lose access to your authenticator app.</p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+              {recoveryCodes.map((c) => (
+                <code key={c} className="rounded bg-white border border-amber-200 px-2.5 py-1.5 font-mono font-bold text-center text-slate-900">
+                  {c}
+                </code>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {mfaStatus?.mfa_enabled && (
+          <form onSubmit={handleRegenCodes} className="flex flex-wrap items-end gap-2 pt-2 border-t border-slate-100 text-xs">
+            <div>
+              <p className="text-slate-600 mb-1">
+                Remaining unused recovery codes: <strong>{mfaStatus.remaining_recovery_codes ?? 0}</strong>
+              </p>
+              <input
+                required
+                type="text"
+                inputMode="numeric"
+                value={regenCode}
+                onChange={(e) => setRegenCode(e.target.value)}
+                placeholder="Enter 6-digit TOTP code"
+                className="w-48 rounded-lg border border-slate-300 px-3 py-1.5 font-mono"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={mfaBusy}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Regenerate Recovery Codes
+            </button>
+          </form>
+        )}
+      </section>
     </div>
   );
 }

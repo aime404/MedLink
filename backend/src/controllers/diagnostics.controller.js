@@ -452,6 +452,20 @@ async function cancelOrder(modality, req, res, next) {
   }
 }
 
+async function acknowledgeCriticalResult(req, res, next) {
+  try {
+    const data = await diagnosticsService.acknowledgeCriticalResult({
+      reportId: Number(req.params.id),
+      escalationNotes: req.body.escalation_notes || null,
+      actorId: req.user.id,
+      requestMeta: { ip: req.ip },
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   getDashboard,
   listLabOrders: (req, res, next) => listOrders('lab', req, res, next),
@@ -471,4 +485,5 @@ module.exports = {
   enterImagingReport,
   verifyAndReleaseImagingReport,
   cancelImagingOrder: (req, res, next) => cancelOrder('imaging', req, res, next),
+  acknowledgeCriticalResult,
 };

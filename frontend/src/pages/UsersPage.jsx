@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { hasAllPermissions, hasPermission } from '../utils/permissions';
+import { createMfaResetRequest } from '../services/authService';
 import {
   assignScopedUserRole,
   createUser,
@@ -811,6 +812,24 @@ export default function UsersPage() {
                             >
                               <KeyRound className="h-3.5 w-3.5" />
                               <span>Reset</span>
+                            </button>
+                          )}
+                          {isAdmin && !isSelf && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const reason = window.prompt(`Enter documented reason to reset MFA for ${u.full_name} (5+ chars):`);
+                                if (!reason || reason.trim().length < 5) return;
+                                try {
+                                  await createMfaResetRequest(u.id, reason.trim());
+                                  setActionSuccess(`MFA reset request submitted for "${u.full_name}" (requires independent Managing Director approval).`);
+                                } catch (err) {
+                                  setActionError(normalizeApiError(err).message);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                              Reset MFA
                             </button>
                           )}
                           {canDeactivate && (

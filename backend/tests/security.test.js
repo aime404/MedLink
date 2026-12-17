@@ -265,6 +265,13 @@ describe('MEDLINK Milestone 5B — Security & Privilege Escalation Tests', () =>
         algorithm: 'HS256',
         expiresIn: '1h',
       });
+      ctx.mockDb.getState().user_sessions.push({
+        jti: 'active-trigger-jti',
+        user_id: 1,
+        status: 'active',
+        idle_expires_at: new Date(Date.now() + 30 * 60000).toISOString(),
+        absolute_expires_at: new Date(Date.now() + 8 * 3600000).toISOString(),
+      });
       const triggerPayload = jwt.verify(freshToken, TEST_JWT_SECRET);
       ctx.authService.revokeAccessToken(triggerPayload);
 
@@ -853,6 +860,54 @@ describe('MEDLINK Milestone 5B — Security & Privilege Escalation Tests', () =>
       );
       assert.notEqual(child.status, 0);
       assert.match(child.stderr, /Refusing to connect to production database "medlink"/);
+    });
+
+    it('enforces dedicated 64-hex MFA_ENCRYPTION_KEY in production and rejects missing-session JWTs', async () => {
+      const { spawnSync } = require('node:child_process');
+      const path = require('node:path');
+      const envPath = path.resolve(__dirname, '../src/config/env.js');
+      const runEnvCheck = (extraEnv) =>
+        spawnSync(
+          process.execPath,
+          ['-e', `const e = require(${JSON.stringify(envPath)}); console.log(e.mfa.encryptionKey.length);`],
+          {
+            env: {
+              ...process.env,
+              DB_NAME: 'medlink_test',
+              JWT_SECRET: 'test-secret-at-least-32-bytes-long-for-env-check',
+              ...extraEnv,
+            },
+            encoding: 'utf8',
+          }
+        );
+
+      // 1. Production without MFA_ENCRYPTION_KEY -> fails
+      const prodMissing = runEnvCheck({ NODE_ENV: 'production', MFA_ENCRYPTION_KEY: '' });
+      assert.notEqual(prodMissing.status, 0);
+      assert.match(prodMissing.stderr, /MFA_ENCRYPTION_KEY must be set to a 64-character hexadecimal string/);
+
+      // 2. Production with short key -> fails
+      const prodShort = runEnvCheck({ NODE_ENV: 'production', MFA_ENCRYPTION_KEY: 'abcd' });
+      assert.notEqual(prodShort.status, 0);
+
+      // 3. Production with non-hex key -> fails
+      const prodNonHex = runEnvCheck({ NODE_ENV: 'production', MFA_ENCRYPTION_KEY: 'z'.repeat(64) });
+      assert.notEqual(prodNonHex.status, 0);
+
+      // 4. Production with valid 64-hex key -> succeeds (32 bytes)
+      const validHex = '0123456789abcdef'.repeat(4);
+      const prodOk = runEnvCheck({ NODE_ENV: 'production', MFA_ENCRYPTION_KEY: validHex });
+      assert.equal(prodOk.status, 0);
+      assert.equal(prodOk.stdout.trim(), '32');
+
+      // 5. Missing user_sessions row for valid HS256 JWT -> 401 SESSION_NOT_FOUND
+      const orphanToken = jwt.sign({ sub: 1, jti: 'no-session-row-jti', tv: 1 }, TEST_JWT_SECRET, {
+        algorithm: 'HS256',
+        expiresIn: '1h',
+      });
+      const res = await request(ctx.baseUrl, 'GET', '/api/auth/me', { token: orphanToken });
+      assert.equal(res.status, 401);
+      assert.equal(res.json.error.code, 'SESSION_NOT_FOUND');
     });
   });
 });

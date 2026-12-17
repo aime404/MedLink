@@ -21,7 +21,7 @@ function inputClass(hasError) {
 }
 
 export default function LoginPage() {
-  const { user, isAuthenticated, hydrating, sessionNotice, clearSessionNotice, login } = useAuth();
+  const { user, isAuthenticated, hydrating, sessionNotice, clearSessionNotice, login, completeMfaLogin } = useAuth();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
@@ -30,6 +30,9 @@ export default function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState(null);
   const [fieldErrors, setFieldErrors] = useState({});
+  const [mfaChallenge, setMfaChallenge] = useState(null);
+  const [mfaCode, setMfaCode] = useState('');
+  const [useRecovery, setUseRecovery] = useState(false);
   const inFlightRef = useRef(false);
 
   useEffect(() => {
@@ -62,8 +65,49 @@ export default function LoginPage() {
     inFlightRef.current = true;
     setSubmitting(true);
     try {
-      const authenticatedUser = await login(buildLoginPayload({ email, password }));
+      const outcome = await login(buildLoginPayload({ email, password }));
       setPassword('');
+      if (outcome?.mfa_required) {
+        setMfaChallenge({
+          challenge_token: outcome.challenge_token,
+          expires_in_seconds: outcome.expires_in_seconds || 300,
+        });
+        setMfaCode('');
+        setUseRecovery(false);
+        return;
+      }
+      if (outcome?.mfa_enrollment_required) {
+        navigate('/profile', { replace: true });
+        return;
+      }
+      navigate(getDefaultLandingPath(outcome.user || outcome), { replace: true });
+    } catch (error) {
+      setFormError(mapLoginErrorMessage(normalizeApiError(error)));
+    } finally {
+      inFlightRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
+  const handleMfaSubmit = async (e) => {
+    e.preventDefault();
+    if (inFlightRef.current || !mfaChallenge) return;
+    setFormError(null);
+    const trimmed = mfaCode.trim();
+    if (!trimmed) {
+      setFormError(useRecovery ? 'Enter a single-use recovery code.' : 'Enter the 6-digit authenticator code.');
+      return;
+    }
+    inFlightRef.current = true;
+    setSubmitting(true);
+    try {
+      const authenticatedUser = await completeMfaLogin({
+        challenge_token: mfaChallenge.challenge_token,
+        totp_code: useRecovery ? undefined : trimmed,
+        recovery_code: useRecovery ? trimmed : undefined,
+      });
+      setMfaChallenge(null);
+      setMfaCode('');
       navigate(getDefaultLandingPath(authenticatedUser), { replace: true });
     } catch (error) {
       setFormError(mapLoginErrorMessage(normalizeApiError(error)));
@@ -141,6 +185,60 @@ export default function LoginPage() {
                 </div>
               )}
 
+              {mfaChallenge ? (
+                <form onSubmit={handleMfaSubmit} noValidate className="mt-6 space-y-4" aria-busy={submitting}>
+                  <div className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs text-blue-900">
+                    Director of Finance two-factor verification is required to complete sign-in.
+                  </div>
+                  <div>
+                    <label htmlFor="mfa-code" className="block text-xs font-semibold text-slate-700 mb-1">
+                      {useRecovery ? 'Single-Use Recovery Code' : '6-Digit Authenticator Code'}
+                    </label>
+                    <input
+                      id="mfa-code"
+                      type="text"
+                      inputMode={useRecovery ? 'text' : 'numeric'}
+                      autoComplete="one-time-code"
+                      value={mfaCode}
+                      onChange={(e) => setMfaCode(e.target.value)}
+                      disabled={submitting}
+                      placeholder={useRecovery ? 'XXXXX-XXXXX' : '000000'}
+                      className={`${inputClass(false)} px-4 font-mono tracking-wider text-center`}
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full rounded-xl bg-[#1677F2] px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-[#0F62D8] disabled:opacity-60"
+                  >
+                    {submitting ? 'Verifying...' : 'Verify & Sign In'}
+                  </button>
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUseRecovery((v) => !v);
+                        setMfaCode('');
+                        setFormError(null);
+                      }}
+                      className="text-[#1677F2] hover:underline font-medium"
+                    >
+                      {useRecovery ? 'Use authenticator app code' : 'Use a recovery code'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMfaChallenge(null);
+                        setMfaCode('');
+                        setFormError(null);
+                      }}
+                      className="text-slate-500 hover:underline"
+                    >
+                      Back to sign in
+                    </button>
+                  </div>
+                </form>
+              ) : (
               <form onSubmit={handleSubmit} noValidate className="mt-6 space-y-4" aria-busy={submitting}>
                 <div>
                   <label htmlFor="email" className="sr-only">
@@ -235,6 +333,7 @@ export default function LoginPage() {
                   )}
                 </button>
               </form>
+              )}
 
               <div className="my-5 border-t border-[#E2E8F0]" />
 

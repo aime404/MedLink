@@ -617,6 +617,8 @@ async function openVisit({
   serviceId = null,
   payerType = 'self_pay',
   patientInsuranceId = null,
+  tariffLevel = 1,
+  paymentGateEnforced = false,
   isNewCase = true,
   initialQueueStatus = null,
   handoffNotes = null,
@@ -785,14 +787,16 @@ async function openVisit({
       try {
         const [insVisit] = await conn.execute(
           `INSERT INTO visits
-             (visit_no, patient_id, patient_insurance_id, service_id, payer_type, visit_type, is_new_case, status, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (visit_no, patient_id, patient_insurance_id, service_id, payer_type, tariff_level, payment_gate_enforced, visit_type, is_new_case, status, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             visitNo,
             patientId,
             patientInsuranceId || null,
             serviceId || null,
             payerType || 'self_pay',
+            [1, 2, 3].includes(Number(tariffLevel)) ? Number(tariffLevel) : 1,
+            paymentGateEnforced ? 1 : 0,
             visitType || 'OPD',
             isNewCase ? 1 : 0,
             effectiveVisitStatus,

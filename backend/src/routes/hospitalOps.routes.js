@@ -1,0 +1,43 @@
+const express = require('express');
+const { authenticateUser, requireAnyPermission, requirePermission } = require('../middleware/auth.middleware');
+const ctrl = require('../controllers/hospitalOps.controller');
+
+const router = express.Router();
+
+// Wards, Beds & Inpatient Admissions
+router.get('/wards-beds', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage'), ctrl.getWardsAndBeds);
+router.get('/admissions', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage'), ctrl.listAdmissions);
+router.get('/admissions/:id', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage'), ctrl.getAdmission);
+router.post('/admissions', authenticateUser, requireAnyPermission('admissions.create', 'admissions.manage'), ctrl.createAdmission);
+router.post('/admissions/:id/transfer-bed', authenticateUser, requireAnyPermission('admissions.update', 'admissions.manage'), ctrl.transferBed);
+router.post('/admissions/:id/notes', authenticateUser, requireAnyPermission('admissions.update', 'admissions.manage', 'consultations.create', 'clinical.mar.record'), ctrl.addAdmissionNote);
+router.post('/admissions/:id/discharge', authenticateUser, requireAnyPermission('admissions.update', 'admissions.manage'), ctrl.dischargeAdmission);
+
+// Medication Administration Record (MAR) & Nursing Assessments
+router.get('/visits/:visitId/mar', authenticateUser, requireAnyPermission('clinical.mar.record', 'admissions.view', 'consultations.view', 'nursing.procedures.record'), ctrl.listMar);
+router.post('/visits/:visitId/mar', authenticateUser, requirePermission('clinical.mar.record'), ctrl.recordMar);
+router.get('/visits/:visitId/nursing-assessments', authenticateUser, requireAnyPermission('nursing.procedures.record', 'clinical.mar.record', 'admissions.view', 'consultations.view'), ctrl.listNursingAssessments);
+router.post('/visits/:visitId/nursing-assessments', authenticateUser, requireAnyPermission('nursing.procedures.record', 'clinical.mar.record'), ctrl.recordNursingAssessment);
+
+// Internal & External Referrals
+router.get('/referrals', authenticateUser, requireAnyPermission('referrals.view', 'referrals.manage'), ctrl.listReferrals);
+router.post('/referrals', authenticateUser, requirePermission('referrals.manage'), ctrl.createReferral);
+router.patch('/referrals/:id/status', authenticateUser, requirePermission('referrals.manage'), ctrl.updateReferralStatus);
+
+// Informed Consent & Documented Refusal
+router.get('/consents', authenticateUser, requireAnyPermission('patients.view', 'consents.manage'), ctrl.listConsents);
+router.post('/consents', authenticateUser, requirePermission('consents.manage'), ctrl.recordConsent);
+
+// Clinical Incidents & Restricted Investigation
+router.get('/incidents', authenticateUser, requireAnyPermission('incidents.report', 'incidents.investigate'), ctrl.listIncidents);
+router.post('/incidents', authenticateUser, requirePermission('incidents.report'), ctrl.reportIncident);
+router.post('/incidents/:id/investigate', authenticateUser, requirePermission('incidents.investigate'), ctrl.investigateIncident);
+
+// Medical Certificates
+router.get('/certificates', authenticateUser, requireAnyPermission('patients.view', 'certificates.issue'), ctrl.listCertificates);
+router.post('/certificates', authenticateUser, requirePermission('certificates.issue'), ctrl.issueCertificate);
+
+// Operational Reporting Summary
+router.get('/reports/summary', authenticateUser, requirePermission('reports.view'), ctrl.getOperationalReports);
+
+module.exports = router;

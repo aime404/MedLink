@@ -19,13 +19,14 @@ import {
   allocateDeposit,
   cancelInvoice,
   createClaim,
+  createRefundRequest,
   getInvoiceDetail,
   issueInvoice,
   listDeposits,
   recordPayment,
-  refundPayment,
   reversePayment,
 } from '../services/billingService';
+import RefundRequestsPanel from '../components/billing/RefundRequestsPanel';
 import StatusBadge from '../components/common/StatusBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
@@ -52,7 +53,7 @@ export default function InvoiceDetailPage() {
   const canIssue = hasAnyPermission(user, ['finance.invoices.create', 'billing.manage', 'finance.approve']);
   const canCollectPayment = hasPermission(user, 'finance.payments.collect');
   const canApproveFinance = hasAnyPermission(user, ['finance.approve', 'billing.manage']);
-  const canRefund = hasAnyPermission(user, ['finance.refunds.manage', 'finance.approve', 'billing.manage']);
+  const canRefund = hasAnyPermission(user, ['finance.payments.collect', 'finance.refunds.manage', 'finance.approve', 'billing.manage']);
   const canSubmitClaim = hasAnyPermission(user, ['insurance.claims.manage', 'billing.manage']);
 
   const [detail, setDetail] = useState(null);
@@ -60,7 +61,14 @@ export default function InvoiceDetailPage() {
   const [selectedDepositId, setSelectedDepositId] = useState('');
   const [depositAllocAmt, setDepositAllocAmt] = useState('');
   const [refundTarget, setRefundTarget] = useState(null);
-  const [refundForm, setRefundForm] = useState({ amount: '', method: 'cash', reason: '' });
+  const [refundForm, setRefundForm] = useState({
+    amount: '',
+    method: 'cash',
+    reason: '',
+    supporting_info: '',
+    is_exceptional: false,
+  });
+  const [refundRefreshKey, setRefundRefreshKey] = useState(0);
   const [refundError, setRefundError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -239,15 +247,23 @@ export default function InvoiceDetailPage() {
     setBusyAction('refund');
     setRefundError(null);
     try {
-      const updated = await refundPayment(refundTarget.id, {
+      const created = await createRefundRequest({
+        payment_id: refundTarget.id,
+        invoice_id: Number(id),
         amount: refundForm.amount ? Number(refundForm.amount) : undefined,
         method: refundForm.method,
         reason: refundForm.reason.trim(),
+        supporting_info: refundForm.supporting_info?.trim() || undefined,
+        is_exceptional: Boolean(refundForm.is_exceptional),
+        client_request_id: generatePaymentRequestId(),
       });
       setRefundTarget(null);
-      applyUpdated(updated, `Issued refund ${updated.refund_payment?.receipt_no || ''}.`);
+      setRefundRefreshKey((k) => k + 1);
+      setFeedback(
+        `Submitted refund request ${created?.refund_request?.request_no || ''} for Director of Finance approval.`
+      );
     } catch (err) {
-      setRefundError(getApiErrorMessage(err, 'Failed to issue refund.'));
+      setRefundError(getApiErrorMessage(err, 'Failed to submit refund request.'));
     } finally {
       setBusyAction('');
     }
@@ -701,17 +717,23 @@ export default function InvoiceDetailPage() {
                   </td>
                   {(canApproveFinance || canRefund) && (
                     <td className="px-4 py-2.5 text-right print:hidden space-x-1 whitespace-nowrap">
-                      {p.status === 'recorded' && canRefund && !isRefundOut && p.payment_type !== 'insurance' && (
+                      {p.status === 'recorded' && canRefund && !isRefundOut && p.payment_type !== 'insurance' && p.transaction_kind !== 'advance_allocation' && (
                         <button
                           type="button"
                           onClick={() => {
                             setRefundError(null);
                             setRefundTarget(p);
-                            setRefundForm({ amount: String(p.amount), method: p.method || 'cash', reason: '' });
+                            setRefundForm({
+                              amount: String(p.amount),
+                              method: p.method || 'cash',
+                              reason: '',
+                              supporting_info: '',
+                              is_exceptional: false,
+                            });
                           }}
                           className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 font-semibold text-amber-800 hover:bg-amber-100"
                         >
-                          Refund
+                          Request Refund
                         </button>
                       )}
                       {p.status === 'recorded' && canApproveFinance ? (
@@ -732,6 +754,13 @@ export default function InvoiceDetailPage() {
           </table>
         )}
       </div>
+
+      {/* Two-stage Refund Requests */}
+      <RefundRequestsPanel
+        key={refundRefreshKey}
+        invoiceId={Number(id)}
+        onChanged={loadInvoice}
+      />
 
       {/* Claims & Adjustments */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -934,11 +963,11 @@ export default function InvoiceDetailPage() {
       {refundTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl space-y-4 text-xs">
-            <h3 className="text-base font-bold text-slate-900">Issue Authorized Refund — {refundTarget.receipt_no}</h3>
-            <p className="text-slate-600">Creates a permanent outflow audit entry linked to your open shift without deleting the original payment.</p>
+            <h3 className="text-base font-bold text-slate-900">Submit Refund Request — {refundTarget.receipt_no}</h3>
+            <p className="text-slate-600">Submits a refund request for independent Director of Finance approval before any outflow is executed.</p>
             <form onSubmit={handleSubmitRefund} className="space-y-3">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Refund Amount (max {formatRwf(refundTarget.amount)})</label>
+                <label className="block font-medium text-slate-700 mb-1">Requested Amount (max {formatRwf(refundTarget.amount)})</label>
                 <input required type="number" min="1" max={refundTarget.amount} step="0.01" value={refundForm.amount} onChange={(e) => setRefundForm((p) => ({ ...p, amount: e.target.value }))} className="w-full rounded-lg border border-slate-300 px-3 py-2" />
               </div>
               <div>
@@ -955,10 +984,18 @@ export default function InvoiceDetailPage() {
                 <label className="block font-medium text-slate-700 mb-1">Mandatory Refund Reason *</label>
                 <input required minLength={3} value={refundForm.reason} onChange={(e) => setRefundForm((p) => ({ ...p, reason: e.target.value }))} placeholder="Reason for refund..." className="w-full rounded-lg border border-slate-300 px-3 py-2" />
               </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Supporting Information (optional)</label>
+                <textarea rows={2} value={refundForm.supporting_info} onChange={(e) => setRefundForm((p) => ({ ...p, supporting_info: e.target.value }))} placeholder="Receipt reference, clinical/billing context..." className="w-full rounded-lg border border-slate-300 px-3 py-2" />
+              </div>
+              <label className="flex items-center gap-2 text-slate-700">
+                <input type="checkbox" checked={refundForm.is_exceptional} onChange={(e) => setRefundForm((p) => ({ ...p, is_exceptional: e.target.checked }))} />
+                Exceptional / disputed refund case
+              </label>
               {refundError && <p className="text-red-600">{refundError}</p>}
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setRefundTarget(null)} className="rounded-lg border border-slate-300 px-3 py-1.5">Cancel</button>
-                <button type="submit" disabled={busyAction === 'refund'} className="rounded-lg bg-amber-600 px-4 py-1.5 font-semibold text-white">Issue Refund</button>
+                <button type="submit" disabled={busyAction === 'refund'} className="rounded-lg bg-amber-600 px-4 py-1.5 font-semibold text-white">Submit Request</button>
               </div>
             </form>
           </div>

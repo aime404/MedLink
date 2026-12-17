@@ -137,4 +137,11 @@ router.post(
   diagnosticsController.cancelImagingOrder
 );
 
+router.post(
+  '/reports/:id/acknowledge-critical',
+  authenticateUser,
+  requireAnyPermission('consultations.create', 'consultations.update', 'lab.release', 'imaging.verify'),
+  diagnosticsController.acknowledgeCriticalResult
+);
+
 module.exports = router;

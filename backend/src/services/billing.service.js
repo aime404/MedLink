@@ -5,6 +5,8 @@ const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const { toCents, fromCents, generateCode, formatDateOnly } = require('../utils/money');
 const { evaluateCoverageLines } = require('./insuranceEngine.service');
+const { postSystemJournalByCodesTx, postInvoiceIssuedJournalTx, computeInvoiceRevenueSplitsTx, resolvePaymentAccountCode } = require('./glPosting.service');
+const { resolveTariffGroupFromNationality, pickPriceForTariffLevel, syncVisitPaymentGatesTx } = require('./paymentGate.service');
 
 const INVOICE_STATUSES = ['draft', 'pending', 'issued', 'partial', 'partially_covered', 'paid', 'cancelled', 'refunded'];
 const PAYER_TYPES = ['self_pay', 'insurance', 'shared_payment', 'institutional_sponsor', 'approved_credit'];
@@ -1116,7 +1118,7 @@ async function getVisitChargeableEvents(visitId) {
 // ============================================================================
 // 3. Invoices CRUD, Issuing, Credit-Note Adjustments & Cancellation
 // ============================================================================
-async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGroupId) {
+async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGroupId, visitCtx = {}) {
   const sourceType = item.source_type || 'manual_service';
   const qty = Number(item.quantity || 1);
   if (!Number.isInteger(qty) || qty < 1 || qty > 10000) {
@@ -1178,6 +1180,8 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
 
   if (sourceType === 'service_order' || sourceType === 'nursing_procedure') {
     const soId = Number(item.source_id || item.service_order_id);
+    const effectiveTariffGroupId = insurerTariffGroupId || visitCtx.patientTariffGroupId || 1;
+    const tariffLevel = Number(visitCtx.tariffLevel || 1);
     const [oRows] = await conn.execute(
       `SELECT
          so.id,
@@ -1190,17 +1194,16 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
          s.name AS service_name,
          s.service_type,
          s.rhic_code,
-         COALESCE(
-           (SELECT sp1.price_level1 FROM service_prices sp1 WHERE sp1.service_id = s.id AND sp1.tariff_group_id = ? LIMIT 1),
-           (SELECT MIN(sp2.price_level1) FROM service_prices sp2 WHERE sp2.service_id = s.id),
-           NULLIF(so.unit_price, 0),
-           0.00
-         ) AS resolved_price
+         COALESCE(sp1.price_level1, sp2.price_level1, NULLIF(so.unit_price, 0), 0.00) AS price_level1,
+         COALESCE(sp1.price_level2, sp2.price_level2, NULLIF(so.unit_price, 0), 0.00) AS price_level2,
+         COALESCE(sp1.price_level3, sp2.price_level3, NULLIF(so.unit_price, 0), 0.00) AS price_level3
        FROM service_orders so
        INNER JOIN services s ON s.id = so.service_id
+       LEFT JOIN service_prices sp1 ON sp1.service_id = s.id AND sp1.tariff_group_id = ? AND COALESCE(sp1.is_active, 1) = 1
+       LEFT JOIN service_prices sp2 ON sp2.service_id = s.id AND sp2.tariff_group_id = 1 AND COALESCE(sp2.is_active, 1) = 1
        WHERE so.id = ?
        FOR UPDATE`,
-      [insurerTariffGroupId, soId]
+      [effectiveTariffGroupId, soId]
     );
     if (oRows.length === 0) throw new AppError(404, `Service order #${soId} not found.`, 'ORDER_NOT_FOUND');
     const o = oRows[0];
@@ -1210,14 +1213,14 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
     if (['cancelled', 'not_performed'].includes(o.status) || ['cancelled', 'not_performed'].includes(o.workflow_stage)) {
       throw new AppError(409, 'Cancelled or unperformed service orders cannot be billed.', 'INVALID_BILLABLE_STATE');
     }
-    if (!(o.status === 'done' || ['verified', 'released'].includes(o.workflow_stage))) {
+    if (!visitCtx.allowPrepayGated && !(o.status === 'done' || ['verified', 'released'].includes(o.workflow_stage))) {
       throw new AppError(
         409,
         `Order #${soId} (${o.service_name}) is in stage "${o.workflow_stage}" and must reach verified/released/done before billing.`,
         'ORDER_NOT_CHARGEABLE'
       );
     }
-    const resolvedCents = toCents(o.resolved_price);
+    const resolvedCents = toCents(pickPriceForTariffLevel(o, tariffLevel));
     const effectivePriceCents = unitPriceCents !== null && unitPriceCents > 0 ? unitPriceCents : resolvedCents;
     if (effectivePriceCents <= 0) {
       throw new AppError(
@@ -1348,7 +1351,15 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
 
 async function resolvePolicyForInvoice(conn, patientId, payerType, requestedPolicyId) {
   if (!['insurance', 'shared_payment'].includes(payerType)) {
-    return { policyId: null, insurerId: null, tariffGroupId: null, copayPercent: 0, remainingLimitCents: null };
+    const [patRows] = await conn.execute(
+      `SELECT tariff_group_id, nationality_group FROM patients WHERE id = ? LIMIT 1`,
+      [patientId]
+    );
+    const pat = patRows[0];
+    const derivedGroupId = pat?.tariff_group_id
+      ? Number(pat.tariff_group_id)
+      : resolveTariffGroupFromNationality(pat?.nationality_group);
+    return { policyId: null, insurerId: null, tariffGroupId: derivedGroupId, copayPercent: 0, remainingLimitCents: null };
   }
   if (!requestedPolicyId) {
     throw new AppError(
@@ -1475,7 +1486,14 @@ async function createInvoice({
 
   const invoiceId = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(
-      `SELECT id, patient_id, payer_type, patient_insurance_id, status FROM visits WHERE id = ? FOR UPDATE`,
+      `SELECT v.id, v.patient_id, v.payer_type, v.patient_insurance_id, v.status,
+              COALESCE(v.payment_gate_enforced, 0) AS payment_gate_enforced,
+              COALESCE(v.tariff_level, 1) AS tariff_level,
+              p.tariff_group_id AS patient_tariff_group_id,
+              p.nationality_group
+       FROM visits v
+       JOIN patients p ON p.id = v.patient_id
+       WHERE v.id = ? FOR UPDATE`,
       [visitId]
     );
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
@@ -1494,9 +1512,16 @@ async function createInvoice({
 
     const policyCtx = await resolvePolicyForInvoice(conn, visit.patient_id, effectivePayerType, effectivePolicyId);
 
+    const visitTariffCtx = {
+      allowPrepayGated: Number(visit.payment_gate_enforced) === 1,
+      tariffLevel: Number(visit.tariff_level || 1),
+      patientTariffGroupId: visit.patient_tariff_group_id
+        ? Number(visit.patient_tariff_group_id)
+        : resolveTariffGroupFromNationality(visit.nationality_group),
+    };
     const resolvedLines = [];
     for (const rawItem of items) {
-      const line = await resolveLineSource(conn, visitId, rawItem, actorId, policyCtx.tariffGroupId);
+      const line = await resolveLineSource(conn, visitId, rawItem, actorId, policyCtx.tariffGroupId, visitTariffCtx);
       const lineTotalCents = line.quantity * line.unit_price_cents;
       resolvedLines.push({ ...line, line_total_cents: lineTotalCents });
     }
@@ -1673,6 +1698,18 @@ async function createInvoice({
       },
       conn
     );
+
+    if (initialStatus === 'issued' && netTotalCents > 0) {
+      await postInvoiceIssuedJournalTx(conn, {
+        invoiceId: newInvoiceId,
+        invoiceNo,
+        totalCents: netTotalCents,
+        insuranceCents: split.insuranceCents,
+        patientCents: split.patientCents,
+        actorId,
+        requestMeta,
+      });
+    }
 
     return newInvoiceId;
   });
@@ -2093,6 +2130,19 @@ async function issueInvoice({ invoiceId, dueDate = null, actorId, requestMeta = 
       [dueDate, actorId, invoiceId]
     );
 
+    const invTotalCents = toCents(inv.total_amount);
+    const insShareCents = toCents(inv.insurance_amount || 0);
+    const patShareCents = Math.max(0, invTotalCents - insShareCents);
+    await postInvoiceIssuedJournalTx(conn, {
+      invoiceId,
+      invoiceNo: inv.invoice_no,
+      totalCents: invTotalCents,
+      insuranceCents: insShareCents,
+      patientCents: patShareCents,
+      actorId,
+      requestMeta,
+    });
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -2238,12 +2288,22 @@ async function createInvoiceAdjustment({
       [invoiceId]
     );
     const paidTotCents = toCents(paidAgg.paid_total);
+    const paidPatCents = toCents(paidAgg.paid_patient);
+    const paidInsCents = toCents(paidAgg.paid_insurance);
 
     const signedDeltaCents = adjustmentType === 'debit_adjustment' ? amtCents : -amtCents;
     const subtotalCents = toCents(inv.subtotal_amount) || toCents(inv.total_amount);
     const discountCents = toCents(inv.discount_amount) + (adjustmentType === 'discount' ? amtCents : 0);
     const adjCents = toCents(inv.adjustment_amount) + (adjustmentType === 'discount' ? 0 : signedDeltaCents);
     const nextTotalCents = subtotalCents - discountCents + adjCents;
+
+    if (nextTotalCents < 0) {
+      throw new AppError(
+        409,
+        `Adjustment would reduce invoice total (${fromCents(nextTotalCents)}) below 0.00.`,
+        'CREDIT_EXCEEDS_TOTAL'
+      );
+    }
 
     if (nextTotalCents < paidTotCents) {
       throw new AppError(
@@ -2258,6 +2318,14 @@ async function createInvoiceAdjustment({
       remainingLimitCents: null,
     }));
     const split = deriveInvoiceShare(nextTotalCents, inv.payer_type, policyCtx.copayPercent, policyCtx.remainingLimitCents);
+
+    if (split.patientCents < paidPatCents || split.insuranceCents < paidInsCents) {
+      throw new AppError(
+        409,
+        'Adjustment would reduce patient or insurer share below already recorded payments for that payer. Reverse or refund excess payment first.',
+        'ADJUSTMENT_BELOW_PAID'
+      );
+    }
 
     const nextStatus =
       paidTotCents >= nextTotalCents && nextTotalCents > 0
@@ -2294,6 +2362,29 @@ async function createInvoiceAdjustment({
         invoiceId,
       ]
     );
+
+    if (inv.status !== 'draft') {
+      const deltaTot = nextTotalCents - toCents(inv.total_amount);
+      const deltaPat = split.patientCents - toCents(inv.patient_amount);
+      const deltaIns = split.insuranceCents - toCents(inv.insurance_amount);
+      if (deltaTot !== 0 || deltaPat !== 0 || deltaIns !== 0) {
+        const adjLines = [];
+        if (deltaPat > 0) adjLines.push({ accountCode: '1100', debitAmount: fromCents(deltaPat), creditAmount: 0, memo: adjNo });
+        else if (deltaPat < 0) adjLines.push({ accountCode: '1100', debitAmount: 0, creditAmount: fromCents(-deltaPat), memo: adjNo });
+        if (deltaIns > 0) adjLines.push({ accountCode: '1120', debitAmount: fromCents(deltaIns), creditAmount: 0, memo: adjNo });
+        else if (deltaIns < 0) adjLines.push({ accountCode: '1120', debitAmount: 0, creditAmount: fromCents(-deltaIns), memo: adjNo });
+        if (deltaTot > 0) adjLines.push({ accountCode: '4010', debitAmount: 0, creditAmount: fromCents(deltaTot), memo: adjNo });
+        else if (deltaTot < 0) adjLines.push({ accountCode: '4010', debitAmount: fromCents(-deltaTot), creditAmount: 0, memo: adjNo });
+        await postSystemJournalByCodesTx(conn, {
+          sourceType: 'invoice_adjustment',
+          sourceId: invoiceId,
+          description: `Invoice adjustment ${adjNo} on ${inv.invoice_no}`,
+          lines: adjLines,
+          actorId,
+          requestMeta,
+        });
+      }
+    }
 
     await logAuditEvent(
       {
@@ -2418,6 +2509,29 @@ async function cancelInvoice({ invoiceId, reason, actorId, requestMeta = {} }) {
       [actorId, reason, invoiceId]
     );
 
+    if (inv.status !== 'draft' && toCents(inv.total_amount) > 0) {
+      const canTotCents = toCents(inv.total_amount);
+      const canInsCents = toCents(inv.insurance_amount || 0);
+      const canPatCents = Math.max(0, canTotCents - canInsCents);
+      const revSplits = await computeInvoiceRevenueSplitsTx(conn, invoiceId, canTotCents);
+      const cancelLines = [];
+      for (const [acctCode, cents] of Object.entries(revSplits)) {
+        if (cents > 0) cancelLines.push({ accountCode: acctCode, debitAmount: fromCents(cents), creditAmount: 0, memo: inv.invoice_no });
+      }
+      cancelLines.push(
+        { accountCode: '1100', debitAmount: 0, creditAmount: fromCents(canPatCents), memo: inv.invoice_no },
+        { accountCode: '1120', debitAmount: 0, creditAmount: fromCents(canInsCents), memo: inv.invoice_no }
+      );
+      await postSystemJournalByCodesTx(conn, {
+        sourceType: 'invoice_cancelled',
+        sourceId: invoiceId,
+        description: `Cancelled invoice ${inv.invoice_no}: ${reason}`,
+        lines: cancelLines,
+        actorId,
+        requestMeta,
+      });
+    }
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -2538,7 +2652,7 @@ async function recordPayment({
   const paymentId = await withTransaction(async (conn) => {
     if (clientRequestId) {
       const [existing] = await conn.execute(
-        `SELECT id, invoice_id FROM payments WHERE client_request_id = ? FOR UPDATE`,
+        `SELECT id, invoice_id FROM payments WHERE client_request_id = ? LIMIT 1`,
         [clientRequestId]
       );
       if (existing.length > 0) {
@@ -2634,14 +2748,6 @@ async function recordPayment({
       }
     }
 
-    const shiftId = await syncOpenShiftTotalsTx(conn, {
-      cashierId: actorId,
-      direction: 'inflow',
-      method,
-      transactionKind: 'payment',
-      amountCents: amtCents,
-    });
-
     const receiptNo = generateCode('RCP');
     let insPay;
     try {
@@ -2653,7 +2759,7 @@ async function recordPayment({
           invoiceId,
           paymentType,
           claimId || null,
-          shiftId,
+          null,
           payerName,
           fromCents(amtCents),
           method,
@@ -2667,12 +2773,29 @@ async function recordPayment({
     } catch (err) {
       if (err && err.code === 'ER_DUP_ENTRY' && clientRequestId) {
         const [[existingAfterRace]] = await conn.execute(
-          `SELECT id FROM payments WHERE client_request_id = ? LIMIT 1`,
+          `SELECT id, invoice_id FROM payments WHERE client_request_id = ? LIMIT 1 FOR UPDATE`,
           [clientRequestId]
         );
-        if (existingAfterRace) return Number(existingAfterRace.id);
+        if (existingAfterRace) {
+          if (Number(existingAfterRace.invoice_id) !== Number(invoiceId)) {
+            throw new AppError(409, 'client_request_id already used on another invoice.', 'DUPLICATE_PAYMENT');
+          }
+          effectiveInvoiceId = Number(existingAfterRace.invoice_id);
+          return Number(existingAfterRace.id);
+        }
       }
       throw err;
+    }
+
+    const shiftId = await syncOpenShiftTotalsTx(conn, {
+      cashierId: actorId,
+      direction: 'inflow',
+      method,
+      transactionKind: 'payment',
+      amountCents: amtCents,
+    });
+    if (shiftId) {
+      await conn.execute(`UPDATE payments SET shift_id = ? WHERE id = ?`, [shiftId, insPay.insertId]);
     }
 
     if (claimRow) {
@@ -2689,6 +2812,21 @@ async function recordPayment({
     const invTotalCents = toCents(inv.total_amount);
     const nextInvStatus = newPaidTotalCents >= invTotalCents ? 'paid' : 'partial';
     await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextInvStatus, invoiceId]);
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
+
+    const cashOrBankCode = resolvePaymentAccountCode(method);
+    const arCode = paymentType === 'insurance' ? '1120' : '1100';
+    await postSystemJournalByCodesTx(conn, {
+      sourceType: 'payment_received',
+      sourceId: insPay.insertId,
+      description: `Payment ${receiptNo} for ${inv.invoice_no}`,
+      lines: [
+        { accountCode: cashOrBankCode, debitAmount: fromCents(amtCents), creditAmount: 0, memo: receiptNo },
+        { accountCode: arCode, debitAmount: 0, creditAmount: fromCents(amtCents), memo: inv.invoice_no },
+      ],
+      actorId,
+      requestMeta,
+    });
 
     await logAuditEvent(
       {
@@ -2729,6 +2867,28 @@ async function reversePayment({ paymentId, reason, actorId, requestMeta = {} }) 
     const pay = pRows[0];
     if (pay.status === 'reversed') {
       throw new AppError(409, 'Payment has already been reversed.', 'ALREADY_REVERSED');
+    }
+    if (Number(pay.received_by) === Number(actorId)) {
+      throw new AppError(
+        403,
+        'Users cannot reverse a payment they collected themselves. Independent finance approval is required.',
+        'SELF_APPROVAL_FORBIDDEN'
+      );
+    }
+
+    const [[refundCheck]] = await conn.execute(
+      `SELECT COUNT(*) AS refund_cnt, COALESCE(SUM(amount), 0) AS refunded_total
+       FROM payments
+       WHERE refunded_payment_id = ? AND status = 'recorded' AND transaction_kind = 'refund'
+       FOR UPDATE`,
+      [paymentId]
+    );
+    if (Number(refundCheck?.refund_cnt || 0) > 0 || toCents(refundCheck?.refunded_total || 0) > 0) {
+      throw new AppError(
+        409,
+        'Cannot reverse a payment that already has recorded refunds. Reverse the refund record(s) first or issue an adjustment.',
+        'PAYMENT_HAS_REFUNDS'
+      );
     }
 
     const [invRows] = await conn.execute(`SELECT * FROM invoices WHERE id = ? FOR UPDATE`, [pay.invoice_id]);
@@ -2805,6 +2965,21 @@ async function reversePayment({ paymentId, reason, actorId, requestMeta = {} }) 
           ? 'partial'
           : 'issued';
     await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextStatus, pay.invoice_id]);
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
+
+    const revCashOrBankCode = resolvePaymentAccountCode(pay.method);
+    const revArCode = pay.payment_type === 'insurance' ? '1120' : '1100';
+    await postSystemJournalByCodesTx(conn, {
+      sourceType: 'payment_reversed',
+      sourceId: paymentId,
+      description: `Payment reversal ${pay.receipt_no || paymentId}: ${reason}`,
+      lines: [
+        { accountCode: revArCode, debitAmount: pay.amount, creditAmount: 0, memo: inv.invoice_no },
+        { accountCode: revCashOrBankCode, debitAmount: 0, creditAmount: pay.amount, memo: pay.receipt_no || String(paymentId) },
+      ],
+      actorId,
+      requestMeta,
+    });
 
     await logAuditEvent(
       {
@@ -3216,6 +3391,11 @@ async function adjudicateInsuranceClaim({
       [decision, fromCents(nextApprovedCents), claimReference, decisionReason, nextActiveKey, actorId, claimId]
     );
 
+    const [[invVisit]] = await conn.execute(`SELECT visit_id FROM invoices WHERE id = ? LIMIT 1`, [cl.invoice_id]);
+    if (invVisit?.visit_id) {
+      await syncVisitPaymentGatesTx(conn, invVisit.visit_id, actorId);
+    }
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -3231,6 +3411,46 @@ async function adjudicateInsuranceClaim({
   });
 
   return getClaimDetail(claimId);
+}
+
+function formatClaimRow(c) {
+  const approved = Number(c.approved_amount || 0);
+  const paid = Number(c.paid_amount || 0);
+  return {
+    id: Number(c.id),
+    claim_no: c.claim_no,
+    invoice_id: Number(c.invoice_id),
+    invoice_no: c.invoice_no,
+    invoice_total: Number(c.invoice_total || 0),
+    visit_id: Number(c.visit_id),
+    patient_id: Number(c.patient_id),
+    patient_no: c.patient_no,
+    patient_name: c.patient_name,
+    insurer_id: Number(c.insurer_id),
+    insurer_name: c.insurer_name,
+    plan_id: c.plan_id ? Number(c.plan_id) : null,
+    card_number: c.card_number || null,
+    claim_reference: c.claim_reference || null,
+    supporting_doc_ref: c.supporting_doc_ref || null,
+    preauth_reference: c.preauth_reference || null,
+    claimed_amount: Number(c.claimed_amount || 0),
+    approved_amount: approved,
+    paid_amount: paid,
+    disputed_amount: Number(c.disputed_amount || 0),
+    parent_claim_id: c.parent_claim_id ? Number(c.parent_claim_id) : null,
+    resubmission_count: Number(c.resubmission_count || 0),
+    outstanding_claim_balance: ['approved', 'partially_approved', 'partially_settled'].includes(c.status)
+      ? Math.max(0, fromCents(toCents(approved) - toCents(paid)))
+      : 0,
+    status: c.status,
+    submission_notes: c.submission_notes || null,
+    decision_reason: c.decision_reason || null,
+    submitted_by_name: c.submitted_by_name || null,
+    submitted_at: c.submitted_at || null,
+    reviewed_by_name: c.reviewed_by_name || null,
+    reviewed_at: c.reviewed_at || null,
+    created_at: c.created_at || null,
+  };
 }
 
 async function listClaims({
@@ -3310,45 +3530,7 @@ async function listClaims({
   );
 
   return {
-    claims: rows.map((c) => {
-      const approved = Number(c.approved_amount || 0);
-      const paid = Number(c.paid_amount || 0);
-      return {
-        id: Number(c.id),
-        claim_no: c.claim_no,
-        invoice_id: Number(c.invoice_id),
-        invoice_no: c.invoice_no,
-        invoice_total: Number(c.invoice_total || 0),
-        visit_id: Number(c.visit_id),
-        patient_id: Number(c.patient_id),
-        patient_no: c.patient_no,
-        patient_name: c.patient_name,
-        insurer_id: Number(c.insurer_id),
-        insurer_name: c.insurer_name,
-        plan_id: c.plan_id ? Number(c.plan_id) : null,
-        card_number: c.card_number || null,
-        claim_reference: c.claim_reference || null,
-        supporting_doc_ref: c.supporting_doc_ref || null,
-        preauth_reference: c.preauth_reference || null,
-        claimed_amount: Number(c.claimed_amount || 0),
-        approved_amount: approved,
-        paid_amount: paid,
-        disputed_amount: Number(c.disputed_amount || 0),
-        parent_claim_id: c.parent_claim_id ? Number(c.parent_claim_id) : null,
-        resubmission_count: Number(c.resubmission_count || 0),
-        outstanding_claim_balance: ['approved', 'partially_approved', 'partially_settled'].includes(c.status)
-          ? Math.max(0, fromCents(toCents(approved) - toCents(paid)))
-          : 0,
-        status: c.status,
-        submission_notes: c.submission_notes || null,
-        decision_reason: c.decision_reason || null,
-        submitted_by_name: c.submitted_by_name || null,
-        submitted_at: c.submitted_at || null,
-        reviewed_by_name: c.reviewed_by_name || null,
-        reviewed_at: c.reviewed_at || null,
-        created_at: c.created_at || null,
-      };
-    }),
+    claims: rows.map(formatClaimRow),
     pagination: {
       page,
       limit,
@@ -3358,10 +3540,67 @@ async function listClaims({
   };
 }
 
-async function getClaimDetail(claimId) {
-  const { claims } = await listClaims({ page: 1, limit: 100 });
-  const claim = claims.find((c) => c.id === Number(claimId));
-  if (!claim) throw new AppError(404, 'Insurance claim not found.', 'CLAIM_NOT_FOUND');
+async function getClaimDetail(claimId, { expectedPatientId = null, actorUser = null } = {}) {
+  const [rows] = await pool.execute(
+    `SELECT
+       ic.*,
+       i.invoice_no,
+       i.total_amount AS invoice_total,
+       p.patient_no,
+       p.full_name AS patient_name,
+       ins.name AS insurer_name,
+       pi.card_number,
+       u_sub.full_name AS submitted_by_name,
+       u_rev.full_name AS reviewed_by_name
+     FROM insurance_claims ic
+     INNER JOIN invoices i ON i.id = ic.invoice_id
+     INNER JOIN patients p ON p.id = ic.patient_id
+     INNER JOIN insurers ins ON ins.id = ic.insurer_id
+     LEFT JOIN patient_insurances pi ON pi.id = ic.patient_insurance_id
+     LEFT JOIN users u_sub ON u_sub.id = ic.submitted_by
+     LEFT JOIN users u_rev ON u_rev.id = ic.reviewed_by
+     WHERE ic.id = ?
+     LIMIT 1`,
+    [claimId]
+  );
+  if (rows.length === 0) throw new AppError(404, 'Insurance claim not found.', 'CLAIM_NOT_FOUND');
+  const claim = formatClaimRow(rows[0]);
+
+  const effectivePatientId =
+    expectedPatientId !== null && expectedPatientId !== undefined
+      ? expectedPatientId
+      : actorUser && actorUser.patient_id !== undefined && actorUser.patient_id !== null
+        ? actorUser.patient_id
+        : null;
+
+  if (effectivePatientId !== null && Number(claim.patient_id) !== Number(effectivePatientId)) {
+    throw new AppError(403, 'Insurance claim does not belong to the requested patient.', 'PATIENT_CLAIM_MISMATCH');
+  }
+
+  const actorRoles = Array.isArray(actorUser?.roles)
+    ? actorUser.roles.map((r) => String(r).toLowerCase())
+    : [];
+  const isPortalScoped =
+    effectivePatientId === null &&
+    actorUser &&
+    actorRoles.length > 0 &&
+    actorRoles.every((r) => r === 'patient' || r === 'guardian');
+
+  if (isPortalScoped) {
+    const [guardianRows] = await pool.execute(
+      `SELECT patient_id
+       FROM patient_guardians
+       WHERE guardian_user_id = ?
+         AND consent_status = 'active'
+         AND valid_from <= NOW()
+         AND (expires_at IS NULL OR expires_at > NOW())`,
+      [actorUser.id]
+    );
+    const allowedIds = new Set(guardianRows.map((g) => Number(g.patient_id)));
+    if (!allowedIds.has(Number(claim.patient_id))) {
+      throw new AppError(403, 'Insurance claim does not belong to the authenticated patient.', 'PATIENT_CLAIM_MISMATCH');
+    }
+  }
 
   const [payRows] = await pool.execute(
     `SELECT pay.*, u_rec.full_name AS received_by_name

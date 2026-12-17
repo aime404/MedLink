@@ -5,6 +5,33 @@ const path = require('node:path');
 const bcrypt = require('bcryptjs');
 const { createMockDatabase } = require('./helpers/mockDb');
 
+async function enrollDirectorAndApprove(baseUrl, dirToken, requestId, decisionReason) {
+  const mfaService = require('../src/services/mfa.service');
+  const enr = await request(baseUrl, 'POST', '/api/auth/mfa/enroll', { token: dirToken });
+  assert.equal(enr.status, 200);
+  const secret = enr.json.data.manual_entry_key;
+  const conf = await request(baseUrl, 'POST', '/api/auth/mfa/enroll/confirm', {
+    token: dirToken,
+    body: { totp_code: mfaService.computeTotp(secret, { timeMs: Date.now() - 30000 }) },
+  });
+  assert.equal(conf.status, 200);
+
+  const ch = await request(baseUrl, 'POST', `/api/billing/refund-requests/${requestId}/challenge`, {
+    token: dirToken,
+    body: { action: 'approve' },
+  });
+  assert.equal(ch.status, 200);
+
+  return request(baseUrl, 'POST', `/api/billing/refund-requests/${requestId}/approve`, {
+    token: dirToken,
+    body: {
+      decision_reason: decisionReason,
+      challenge_token: ch.json.data.challenge_token,
+      totp_code: mfaService.computeTotp(secret, { timeMs: Date.now() }),
+    },
+  });
+}
+
 const TEST_JWT_SECRET = 'test-only-medlink-jwt-secret-at-least-64-bytes-long-0123456789abcdef';
 
 function setupIsolatedApp() {
@@ -766,21 +793,39 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     const momoPayId = payRem.json.data.payment.id;
     assert.equal(payRem.json.data.invoice.patient_balance, 0);
 
-    // 4. Authorized refund: Cashier lacks finance.refunds.manage -> 403; Finance Director refunds 300 with mandatory reason!
+    // 4. Legacy direct refund disabled (403 REFUND_APPROVAL_REQUIRED); two-stage refund request -> Director approval -> execution!
+    const stateForRole = ctx.mockDb.getState();
+    const dirRoleRow = stateForRole.roles.find((r) => r.name === 'director_of_finance');
+    const fdirUserRow = stateForRole.users.find((u) => u.email === 'fdir@medlink.test');
+    if (dirRoleRow && fdirUserRow && !stateForRole.user_roles.some((ur) => ur.user_id === fdirUserRow.id && ur.role_id === dirRoleRow.id)) {
+      stateForRole.user_roles.push({ user_id: fdirUserRow.id, role_id: dirRoleRow.id, is_active: 1 });
+    }
     assert.equal((await request(ctx.baseUrl, 'POST', `/api/billing/payments/${momoPayId}/refund`, { token: cashierToken, body: { amount: 300, reason: 'Overcharge correction' } })).status, 403);
-    assert.equal((await request(ctx.baseUrl, 'POST', `/api/billing/payments/${momoPayId}/refund`, { token: financeDirToken, body: { amount: 300 } })).status, 400);
-    assert.equal((await request(ctx.baseUrl, 'POST', `/api/billing/payments/${momoPayId}/refund`, { token: financeDirToken, body: { amount: 600, reason: 'Exceeds momo payment' } })).status, 409);
+    assert.equal((await request(ctx.baseUrl, 'POST', `/api/billing/payments/${momoPayId}/refund`, { token: financeDirToken, body: { amount: 300, reason: 'Direct bypass' } })).status, 403);
+    assert.equal((await request(ctx.baseUrl, 'POST', '/api/billing/refund-requests', { token: cashierToken, body: { payment_id: momoPayId, amount: 300 } })).status, 400);
+    assert.equal((await request(ctx.baseUrl, 'POST', '/api/billing/refund-requests', { token: cashierToken, body: { payment_id: momoPayId, amount: 600, reason: 'Exceeds momo payment' } })).status, 409);
 
-    const refOk = await request(ctx.baseUrl, 'POST', `/api/billing/payments/${momoPayId}/refund`, {
-      token: financeDirToken,
-      body: { amount: 300, method: 'momo', reason: 'Partial fee adjustment' },
+    const rfr1 = await request(ctx.baseUrl, 'POST', '/api/billing/refund-requests', {
+      token: cashierToken,
+      body: { payment_id: momoPayId, amount: 300, method: 'momo', reason: 'Partial fee adjustment' },
+    });
+    assert.equal(rfr1.status, 201);
+    const app1 = await enrollDirectorAndApprove(
+      ctx.baseUrl,
+      financeDirToken,
+      rfr1.json.data.refund_request.id,
+      'Approved partial adjustment'
+    );
+    assert.equal(app1.status, 200);
+    const refOk = await request(ctx.baseUrl, 'POST', `/api/billing/refund-requests/${rfr1.json.data.refund_request.id}/execute`, {
+      token: cashierToken,
     });
     assert.equal(refOk.status, 201);
     assert.equal(refOk.json.data.refund_payment.transaction_kind, 'refund');
     assert.equal(refOk.json.data.refund_payment.payment_direction, 'outflow');
-    assert.equal(refOk.json.data.invoice.patient_balance, 300);
+    assert.equal(refOk.json.data.invoice.invoice.patient_balance, 300);
     // Original payment preserved + outflow refund recorded!
-    assert.equal(refOk.json.data.payments.length, 3);
+    assert.equal(refOk.json.data.invoice.payments.length, 3);
 
     // 5. Claim submission -> rejection -> resubmission -> partial approval -> dispute/appeal
     const clm1 = await request(ctx.baseUrl, 'POST', '/api/billing/claims', {
@@ -1082,5 +1127,432 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
       ? JSON.parse(inv1CancelAudit.new_value)
       : inv1CancelAudit.new_value;
     assert.equal(inv1CancelNewVal.recovered_billing_event_ids.length, 2);
+  });
+
+  it('R1.1–R1.4 financial integrity: credit-note sign & overpayment guard, >100 claims detail, shift idempotency, and refund/reversal conflict & self-approval guards', async () => {
+    // R1.1a: Auto-credit from voided dispensation stores negative adjustment_amount and composes cleanly with subsequent credit_note without double-charging
+    const regSrv = await request(ctx.baseUrl, 'POST', '/api/billing/services', {
+      token: adminToken,
+      body: { rhic_code: 'R1-REG', name: 'OPD Fee R1', service_type: 'procedure', billing_trigger: 'on_booking' },
+    });
+    const regSrvId = regSrv.json.data.service.id;
+    await request(ctx.baseUrl, 'PUT', '/api/billing/tariffs', {
+      token: adminToken,
+      body: { service_id: regSrvId, tariff_group_id: 1, price_level1: 5000 },
+    });
+
+    const pat = await request(ctx.baseUrl, 'POST', '/api/patients', {
+      token: adminToken,
+      body: { full_name: '[DEMO] R1 Integrity Patient', sex: 'F', date_of_birth: '1989-07-07', phone: '+250788330099' },
+    });
+    const patId = pat.json.data.patient.id;
+    const vis = await request(ctx.baseUrl, 'POST', '/api/visits', {
+      token: adminToken,
+      body: { patient_id: patId, visit_type: 'OPD', visit_source: 'walk_in', payer_type: 'self_pay', department_id: 1, service_id: regSrvId, initial_queue_status: 'waiting_triage' },
+    });
+    const visitId = vis.json.data.visit.id;
+
+    const rx = await request(ctx.baseUrl, 'POST', `/api/clinical/visits/${visitId}/prescriptions`, {
+      token: doctorToken,
+      body: { drug_id: 1, dose: '500mg', frequency: 'BID', duration_days: 2, quantity: 4 },
+    });
+    const disp = await request(ctx.baseUrl, 'POST', `/api/pharmacy/prescriptions/${rx.json.data.prescription.id}/dispense`, {
+      token: pharmToken,
+      body: { quantity_dispensed: 2 },
+    });
+    assert.equal(disp.status, 201);
+    const dispId = disp.json.data.dispensation.id;
+
+    const invRes = await request(ctx.baseUrl, 'POST', `/api/billing/visits/${visitId}/auto-invoice`, {
+      token: adminToken,
+      body: { issue_immediately: true },
+    });
+    assert.equal(invRes.status, 201);
+    const invId = invRes.json.data.invoice.id;
+    const origTotal = invRes.json.data.invoice.total_amount; // 5000 + 2*drug_price
+    const dispAmt = origTotal - 5000;
+    assert.ok(dispAmt > 0);
+
+    // Reverse dispensation while invoice is issued -> auto credit note stores negative adjustment_amount
+    assert.equal((await request(ctx.baseUrl, 'POST', `/api/pharmacy/dispensations/${dispId}/reverse`, {
+      token: adminToken,
+      body: { reason: 'Batch recall correction' },
+    })).status, 200);
+
+    const afterVoidInv = await request(ctx.baseUrl, 'GET', `/api/billing/invoices/${invId}`, { token: adminToken });
+    assert.equal(afterVoidInv.json.data.invoice.adjustment_amount, -dispAmt);
+    assert.equal(afterVoidInv.json.data.invoice.total_amount, 5000);
+
+    // Apply a subsequent 1000 RWF goodwill credit_note -> total must drop to 4000 (NOT jump up by dispAmt!)
+    const adj1 = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/adjustments`, {
+      token: financeDirToken,
+      body: { adjustment_type: 'credit_note', amount: 1000, reason: 'Partial goodwill credit' },
+    });
+    assert.equal(adj1.status, 201);
+    assert.equal(adj1.json.data.invoice.adjustment_amount, -(dispAmt + 1000));
+    assert.equal(adj1.json.data.invoice.total_amount, 4000);
+
+    // Excessive credit beyond remaining total (>4000) is blocked (409 CREDIT_EXCEEDS_TOTAL)
+    const tooBig = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/adjustments`, {
+      token: financeDirToken,
+      body: { adjustment_type: 'credit_note', amount: 4500, reason: 'Excessive credit' },
+    });
+    assert.equal(tooBig.status, 409);
+
+    // R1.3 + R1.4: Open shift, pay 2000 twice with same client_request_id -> shift increments ONCE
+    const sh = await request(ctx.baseUrl, 'POST', '/api/billing/shifts/open', {
+      token: cashierToken,
+      body: { opening_balance: 5000 },
+    });
+    assert.equal(sh.status, 201);
+    const reqKey = 'r1-idem-key-001';
+    const p1 = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/payments`, {
+      token: cashierToken,
+      body: { amount: 2000, method: 'cash', client_request_id: reqKey },
+    });
+    assert.equal(p1.status, 201);
+    const p1Dup = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/payments`, {
+      token: cashierToken,
+      body: { amount: 2000, method: 'cash', client_request_id: reqKey },
+    });
+    assert.equal(p1Dup.status, 201);
+    assert.equal(p1Dup.json.data.payment.id, p1.json.data.payment.id);
+
+    const shList = await request(ctx.baseUrl, 'GET', '/api/billing/shifts', { token: cashierToken });
+    const activeShift = shList.json.data.shifts.find((s) => s.id === sh.json.data.shift.id);
+    assert.equal(activeShift.total_cash_in, 2000);
+    assert.equal(activeShift.expected_cash_closing, 7000);
+
+    // Credit note reducing total below already-paid 2000 (e.g. 2500 -> 1500 < 2000) is blocked (409)
+    const belowPaid = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/adjustments`, {
+      token: financeDirToken,
+      body: { adjustment_type: 'credit_note', amount: 2500, reason: 'Would overpay' },
+    });
+    assert.equal(belowPaid.status, 409);
+
+    // R1.4: Legacy direct /refund blocked (403); two-stage partial refund blocks subsequent reversal (409)
+    const stR1 = ctx.mockDb.getState();
+    const dirR1 = stR1.roles.find((r) => r.name === 'director_of_finance');
+    const fdirR1 = stR1.users.find((u) => u.email === 'fdir@medlink.test');
+    if (dirR1 && fdirR1 && !stR1.user_roles.some((ur) => ur.user_id === fdirR1.id && ur.role_id === dirR1.id)) {
+      stR1.user_roles.push({ user_id: fdirR1.id, role_id: dirR1.id, is_active: 1 });
+    }
+    const payId = p1.json.data.payment.id;
+    const selfRef = await request(ctx.baseUrl, 'POST', `/api/billing/payments/${payId}/refund`, {
+      token: cashierToken,
+      body: { amount: 500, reason: 'Cashier self refund' },
+    });
+    assert.equal(selfRef.status, 403);
+    assert.equal(selfRef.json.error.code, 'REFUND_APPROVAL_REQUIRED');
+
+    const fdirDirect = await request(ctx.baseUrl, 'POST', `/api/billing/payments/${payId}/refund`, {
+      token: financeDirToken,
+      body: { amount: 500, method: 'cash', reason: 'Direct bypass' },
+    });
+    assert.equal(fdirDirect.status, 403);
+    assert.equal(fdirDirect.json.error.code, 'REFUND_APPROVAL_REQUIRED');
+
+    const rfrR1 = await request(ctx.baseUrl, 'POST', '/api/billing/refund-requests', {
+      token: cashierToken,
+      body: { payment_id: payId, amount: 500, method: 'cash', reason: 'Independent partial refund' },
+    });
+    assert.equal(rfrR1.status, 201);
+    assert.equal(
+      (await enrollDirectorAndApprove(
+        ctx.baseUrl,
+        financeDirToken,
+        rfrR1.json.data.refund_request.id,
+        'Approved partial refund'
+      )).status,
+      200
+    );
+    const fdirRef = await request(ctx.baseUrl, 'POST', `/api/billing/refund-requests/${rfrR1.json.data.refund_request.id}/execute`, {
+      token: cashierToken,
+    });
+    assert.equal(fdirRef.status, 201);
+
+    const revAfterRef = await request(ctx.baseUrl, 'POST', `/api/billing/payments/${payId}/reverse`, {
+      token: financeDirToken,
+      body: { reason: 'Attempt conflicting reversal after refund' },
+    });
+    assert.equal(revAfterRef.status, 409);
+
+    // R1.2: Seed >105 claims in mockDb and confirm getClaimDetail retrieves claims beyond index 100
+    const state = ctx.mockDb.getState();
+    const ins = await request(ctx.baseUrl, 'POST', '/api/billing/insurers', {
+      token: adminToken,
+      body: { code: 'R1-INS', name: 'R1 Insurer', scheme_type: 'private', tariff_group_id: 1, copay_percent: 20 },
+    });
+    const insurerId = ins.json.data.insurer.id;
+    const baseClaimId = state.nextIds.insurance_claims;
+    for (let i = 0; i < 105; i += 1) {
+      const cid = state.nextIds.insurance_claims++;
+      state.insurance_claims.push({
+        id: cid,
+        claim_no: `CLM-R1-${cid}`,
+        invoice_id: invId,
+        visit_id: visitId,
+        patient_id: patId,
+        insurer_id: insurerId,
+        patient_insurance_id: null,
+        plan_id: null,
+        claim_reference: null,
+        supporting_doc_ref: null,
+        preauth_reference: null,
+        claimed_amount: 1000,
+        approved_amount: 1000,
+        paid_amount: 0,
+        disputed_amount: 0,
+        parent_claim_id: null,
+        resubmission_count: 0,
+        status: 'approved',
+        active_claim_key: null,
+        submission_notes: null,
+        decision_reason: null,
+        submitted_by: 1,
+        submitted_at: new Date(Date.now() - i * 1000).toISOString(),
+        reviewed_by: null,
+        reviewed_at: null,
+        created_at: new Date(Date.now() - i * 1000).toISOString(),
+      });
+    }
+    const oldestClaimRes = await request(ctx.baseUrl, 'GET', `/api/billing/claims/${baseClaimId + 104}`, { token: financeDirToken });
+    assert.equal(oldestClaimRes.status, 200);
+    assert.equal(oldestClaimRes.json.data.claim.id, baseClaimId + 104);
+  });
+
+  it('R1 follow-up: ER_DUP_ENTRY payment fallback skips shift increment, getClaimDetail enforces server-side patient/guardian ownership, and advance_allocation blocks cash refund', async () => {
+    const pat1 = await request(ctx.baseUrl, 'POST', '/api/patients', {
+      token: adminToken,
+      body: { full_name: '[DEMO] R1F Patient 1', sex: 'F', date_of_birth: '1991-01-01', phone: '+250788110001' },
+    });
+    const pat2 = await request(ctx.baseUrl, 'POST', '/api/patients', {
+      token: adminToken,
+      body: { full_name: '[DEMO] R1F Patient 2', sex: 'M', date_of_birth: '1992-02-02', phone: '+250788110002' },
+    });
+    const pat1Id = pat1.json.data.patient.id;
+    const pat2Id = pat2.json.data.patient.id;
+
+    const vis1 = await request(ctx.baseUrl, 'POST', '/api/visits', {
+      token: adminToken,
+      body: { patient_id: pat1Id, visit_type: 'OPD', visit_source: 'walk_in', payer_type: 'self_pay', department_id: 1, initial_queue_status: 'waiting_triage' },
+    });
+    const inv1 = await request(ctx.baseUrl, 'POST', '/api/billing/invoices', {
+      token: adminToken,
+      body: {
+        visit_id: vis1.json.data.visit.id,
+        payer_type: 'self_pay',
+        issue_immediately: true,
+        items: [{ source_type: 'manual_service', item_type: 'consultation', description: 'R1F Consult', quantity: 1, unit_price: 5000 }],
+      },
+    });
+    assert.equal(inv1.status, 201);
+    const inv1Id = inv1.json.data.invoice.id;
+
+    // 1. Open cashier shift and exercise the ACTUAL ER_DUP_ENTRY fallback in recordPayment
+    const sh = await request(ctx.baseUrl, 'POST', '/api/billing/shifts/open', {
+      token: cashierToken,
+      body: { opening_balance: 3000 },
+    });
+    assert.equal(sh.status, 201);
+
+    const state = ctx.mockDb.getState();
+    const raceKey = 'r1f-race-fallback-key';
+    const prePayId = state.nextIds.payments++;
+    // Inject racing payment ONLY when INSERT INTO payments is reached (after line 2558 check passed)
+    const origTx = ctx.mockDb.withTransaction;
+    ctx.mockDb.withTransaction = async (cb) =>
+      origTx(async (conn) => {
+        const origExec = conn.execute.bind(conn);
+        conn.execute = async (sql, params) => {
+          if (typeof sql === 'string' && sql.trim().startsWith('INSERT INTO payments')) {
+            if (!state.payments.some((p) => p.client_request_id === raceKey)) {
+              state.payments.push({
+                id: prePayId,
+                invoice_id: inv1Id,
+                payment_type: 'patient',
+                transaction_kind: 'payment',
+                payment_direction: 'inflow',
+                claim_id: null,
+                shift_id: null,
+                deposit_id: null,
+                refunded_payment_id: null,
+                payer_name: null,
+                amount: 1500,
+                method: 'cash',
+                payment_reference: null,
+                notes: null,
+                client_request_id: raceKey,
+                received_by: 9,
+                receipt_no: 'RCP-RACE1',
+                status: 'recorded',
+                paid_at: new Date().toISOString(),
+                reversed_by: null,
+                reversed_at: null,
+                reversal_reason: null,
+              });
+            }
+          }
+          return origExec(sql, params);
+        };
+        return cb(conn);
+      });
+
+    delete require.cache[require.resolve('../src/services/billing.service')];
+    const billingService = require('../src/services/billing.service');
+    const raceRes = await billingService.recordPayment({
+      invoiceId: inv1Id,
+      amount: 1500,
+      method: 'cash',
+      clientRequestId: raceKey,
+      actorId: 9,
+    });
+    ctx.mockDb.withTransaction = origTx;
+    assert.equal(raceRes.payment.id, prePayId);
+    const activeShift = state.cashier_shifts.find((s) => s.id === sh.json.data.shift.id);
+    assert.equal(activeShift.total_cash_in, 0, 'Duplicate ER_DUP_ENTRY fallback must not increment shift totals');
+
+    // Cross-invoice client_request_id collision throws 409 DUPLICATE_PAYMENT
+    const vis2 = await request(ctx.baseUrl, 'POST', '/api/visits', {
+      token: adminToken,
+      body: { patient_id: pat2Id, visit_type: 'OPD', visit_source: 'walk_in', payer_type: 'self_pay', department_id: 1, initial_queue_status: 'waiting_triage' },
+    });
+    const inv2 = await request(ctx.baseUrl, 'POST', '/api/billing/invoices', {
+      token: adminToken,
+      body: {
+        visit_id: vis2.json.data.visit.id,
+        payer_type: 'self_pay',
+        issue_immediately: true,
+        items: [{ source_type: 'manual_service', item_type: 'consultation', description: 'R1F Consult 2', quantity: 1, unit_price: 4000 }],
+      },
+    });
+    const inv2Id = inv2.json.data.invoice.id;
+    await assert.rejects(
+      () => billingService.recordPayment({ invoiceId: inv2Id, amount: 1500, method: 'cash', clientRequestId: raceKey, actorId: 9 }),
+      (err) => err && err.statusCode === 409 && err.code === 'DUPLICATE_PAYMENT'
+    );
+
+    // 2. Deposit advance_allocation cannot be refunded as cash (409), while normal payment refund works (201)
+    const dep = await request(ctx.baseUrl, 'POST', '/api/billing/deposits', {
+      token: cashierToken,
+      body: { patient_id: pat1Id, visit_id: vis1.json.data.visit.id, amount: 1000, method: 'cash' },
+    });
+    assert.equal(dep.status, 201);
+    const alloc = await request(ctx.baseUrl, 'POST', `/api/billing/deposits/${dep.json.data.deposit.id}/allocate`, {
+      token: cashierToken,
+      body: { invoice_id: inv1Id, amount: 1000 },
+    });
+    assert.equal(alloc.status, 200);
+    const allocPayId = alloc.json.data.payment.id;
+
+    const stR1f = ctx.mockDb.getState();
+    const dirR1f = stR1f.roles.find((r) => r.name === 'director_of_finance');
+    const fdirR1f = stR1f.users.find((u) => u.email === 'fdir@medlink.test');
+    if (dirR1f && fdirR1f && !stR1f.user_roles.some((ur) => ur.user_id === fdirR1f.id && ur.role_id === dirR1f.id)) {
+      stR1f.user_roles.push({ user_id: fdirR1f.id, role_id: dirR1f.id, is_active: 1 });
+    }
+    const allocRefund = await request(ctx.baseUrl, 'POST', '/api/billing/refund-requests', {
+      token: cashierToken,
+      body: { payment_id: allocPayId, amount: 500, method: 'cash', reason: 'Should not cash-refund deposit allocation' },
+    });
+    assert.equal(allocRefund.status, 409);
+    assert.equal(allocRefund.json.error.code, 'DEPOSIT_ALLOCATION_REFUND_UNSUPPORTED');
+
+    const allocReverse = await request(ctx.baseUrl, 'POST', `/api/billing/payments/${allocPayId}/reverse`, {
+      token: financeDirToken,
+      body: { reason: 'Proper allocation reversal restores deposit' },
+    });
+    assert.equal(allocReverse.status, 200);
+
+    // Normal cash payment refund works via two-stage workflow
+    const cashPay = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv1Id}/payments`, {
+      token: cashierToken,
+      body: { amount: 1000, method: 'cash' },
+    });
+    assert.equal(cashPay.status, 201);
+    const rfrNormal = await request(ctx.baseUrl, 'POST', '/api/billing/refund-requests', {
+      token: cashierToken,
+      body: { payment_id: cashPay.json.data.payment.id, amount: 400, method: 'cash', reason: 'Valid normal payment refund' },
+    });
+    assert.equal(rfrNormal.status, 201);
+    assert.equal(
+      (await enrollDirectorAndApprove(
+        ctx.baseUrl,
+        financeDirToken,
+        rfrNormal.json.data.refund_request.id,
+        'Approved normal refund'
+      )).status,
+      200
+    );
+    const cashRefund = await request(ctx.baseUrl, 'POST', `/api/billing/refund-requests/${rfrNormal.json.data.refund_request.id}/execute`, {
+      token: cashierToken,
+    });
+    assert.equal(cashRefund.status, 201);
+
+    // 3. Claim ownership validation via billingController.getClaimDetail
+    const ins = await request(ctx.baseUrl, 'POST', '/api/billing/insurers', {
+      token: adminToken,
+      body: { code: 'R1F-INS', name: 'R1F Insurer', scheme_type: 'private', tariff_group_id: 1, copay_percent: 20 },
+    });
+    const latestState = ctx.mockDb.getState();
+    const claimId = latestState.nextIds.insurance_claims++;
+    latestState.insurance_claims.push({
+      id: claimId,
+      claim_no: `CLM-R1F-${claimId}`,
+      invoice_id: inv1Id,
+      visit_id: vis1.json.data.visit.id,
+      patient_id: pat1Id,
+      insurer_id: ins.json.data.insurer.id,
+      patient_insurance_id: null,
+      plan_id: null,
+      claim_reference: null,
+      supporting_doc_ref: null,
+      preauth_reference: null,
+      claimed_amount: 1000,
+      approved_amount: 1000,
+      paid_amount: 0,
+      disputed_amount: 0,
+      parent_claim_id: null,
+      resubmission_count: 0,
+      status: 'approved',
+      active_claim_key: null,
+      submission_notes: null,
+      decision_reason: null,
+      submitted_by: 1,
+      submitted_at: new Date().toISOString(),
+      reviewed_by: null,
+      reviewed_at: null,
+      created_at: new Date().toISOString(),
+    });
+    latestState.patient_guardians = [{ guardian_user_id: 888, patient_id: pat1Id, consent_status: 'active' }];
+
+    const billingController = require('../src/controllers/billing.controller');
+    const callClaimCtrl = (user, query = {}) =>
+      new Promise((resolve) => {
+        const req = { params: { id: String(claimId) }, query, user };
+        const res = {
+          status: (code) => ({ json: (body) => resolve({ status: code, body }) }),
+        };
+        billingController.getClaimDetail(req, res, (err) => resolve({ err }));
+      });
+
+    // Staff with spoofed ?patient_id=999 still succeeds (user-supplied param ignored; staff access preserved)
+    const staffOut = await callClaimCtrl({ id: 10, roles: ['director_of_finance'] }, { patient_id: String(pat2Id) });
+    assert.equal(staffOut.status, 200);
+    assert.equal(staffOut.body.data.claim.id, claimId);
+
+    // Patient user owning pat1 succeeds even if ?patient_id=pat2Id is spoofed; patient owning pat2 gets 403
+    const ownPatOut = await callClaimCtrl({ id: 777, roles: ['patient'], patient_id: pat1Id }, { patient_id: String(pat2Id) });
+    assert.equal(ownPatOut.status, 200);
+    const otherPatOut = await callClaimCtrl({ id: 778, roles: ['patient'], patient_id: pat2Id }, { patient_id: String(pat1Id) });
+    assert.equal(otherPatOut.err.statusCode, 403);
+    assert.equal(otherPatOut.err.code, 'PATIENT_CLAIM_MISMATCH');
+
+    // Guardian linked to pat1 succeeds; unlinked guardian gets 403
+    const guardOk = await callClaimCtrl({ id: 888, roles: ['guardian'] }, { patient_id: String(pat2Id) });
+    assert.equal(guardOk.status, 200);
+    const guardDenied = await callClaimCtrl({ id: 889, roles: ['guardian'] }, { patient_id: String(pat1Id) });
+    assert.equal(guardDenied.err.statusCode, 403);
+    assert.equal(guardDenied.err.code, 'PATIENT_CLAIM_MISMATCH');
   });
 });

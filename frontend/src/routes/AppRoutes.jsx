@@ -35,6 +35,11 @@ const BillingPage = lazy(() => import('../pages/BillingPage'));
 const InvoiceDetailPage = lazy(() => import('../pages/InvoiceDetailPage'));
 const InsurancePage = lazy(() => import('../pages/InsurancePage'));
 const FinancialReconciliationPage = lazy(() => import('../pages/FinancialReconciliationPage'));
+const FinanceAccountingPage = lazy(() => import('../pages/FinanceAccountingPage'));
+const AdmissionsPage = lazy(() => import('../pages/AdmissionsPage'));
+const ClinicalOperationsPage = lazy(() => import('../pages/ClinicalOperationsPage'));
+const OperationsReportsPage = lazy(() => import('../pages/OperationsReportsPage'));
+const FacilityConfigPage = lazy(() => import('../pages/FacilityConfigPage'));
 
 function PageFallback({ fullScreen = false }) {
   return (
@@ -302,6 +307,16 @@ export default function AppRoutes() {
             </ProtectedRoute>
           }
         />
+        <Route
+          path="/finance-accounting"
+          element={
+            <ProtectedRoute anyPermissions={['finance.invoices.view', 'finance.expenses.manage', 'finance.approve', 'reports.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <FinanceAccountingPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
 
         {/* Phase 4C Dashboard Analytics (live verified APIs) */}
         <Route
@@ -398,6 +413,48 @@ export default function AppRoutes() {
             <ProtectedRoute requiredPermissions={['audit.view']}>
               <Suspense fallback={<PageFallback />}>
                 <AuditLogsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Stage 4 Hospital Operations & Workflow Integration */}
+        <Route
+          path="/admissions"
+          element={
+            <ProtectedRoute anyPermissions={['admissions.view', 'admissions.create', 'admissions.update', 'admissions.manage']}>
+              <Suspense fallback={<PageFallback />}>
+                <AdmissionsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/clinical-ops"
+          element={
+            <ProtectedRoute anyPermissions={['referrals.view', 'referrals.manage', 'consents.manage', 'incidents.report', 'incidents.investigate', 'certificates.issue']}>
+              <Suspense fallback={<PageFallback />}>
+                <ClinicalOperationsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/operations-reports"
+          element={
+            <ProtectedRoute requiredPermissions={['reports.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <OperationsReportsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/facility-config"
+          element={
+            <ProtectedRoute anyPermissions={['facility.manage', 'admissions.manage', 'pharmacy.stock.manage']}>
+              <Suspense fallback={<PageFallback />}>
+                <FacilityConfigPage />
               </Suspense>
             </ProtectedRoute>
           }

@@ -4,6 +4,7 @@ const { AppError } = require('../middleware/error.middleware');
 const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const { emitBillingEventTx, voidOrReverseBillingEventTx } = require('./billingEngine.service');
+const { assertOrderClearedForServiceTx } = require('./paymentGate.service');
 
 async function maybeEmitOrderBillingTx(conn, orderId, stageTrigger, actorId) {
   const [rows] = await conn.execute(
@@ -612,6 +613,8 @@ async function registerSpecimen({
       throw new AppError(409, 'Cannot collect specimen after results are verified or released.', 'RESULT_LOCKED');
     }
 
+    await assertOrderClearedForServiceTx(conn, { orderType: 'service_order', orderId });
+
     const [activeSpec] = await conn.execute(
       `SELECT id, accession_no, collection_status
        FROM lab_specimens
@@ -778,6 +781,8 @@ async function upsertLabResult({
       throw new AppError(409, 'Cannot enter results for a cancelled order or visit.', 'ORDER_NOT_ACTIVE');
     }
 
+    await assertOrderClearedForServiceTx(conn, { orderType: 'service_order', orderId });
+
     const [specRows] = await conn.execute(
       `SELECT id, accession_no
        FROM lab_specimens
@@ -897,6 +902,8 @@ async function verifyLabResult({
       throw new AppError(409, 'Verification via lab route requires a lab order.', 'ORDER_MODALITY_MISMATCH');
     }
 
+    await assertOrderClearedForServiceTx(conn, { orderType: 'service_order', orderId });
+
     const [repRows] = await conn.execute(
       `SELECT * FROM diagnostic_reports WHERE service_order_id = ? FOR UPDATE`,
       [orderId]
@@ -966,6 +973,8 @@ async function releaseLabResult({
       throw new AppError(409, 'Release via lab route requires a lab order.', 'ORDER_MODALITY_MISMATCH');
     }
 
+    await assertOrderClearedForServiceTx(conn, { orderType: 'service_order', orderId });
+
     const [repRows] = await conn.execute(
       `SELECT * FROM diagnostic_reports WHERE service_order_id = ? FOR UPDATE`,
       [orderId]
@@ -988,7 +997,8 @@ async function releaseLabResult({
       `UPDATE diagnostic_reports
        SET result_status = 'released',
            released_by = ?,
-           released_at = NOW()
+           released_at = NOW(),
+           critical_notified_at = CASE WHEN abnormal_flag = 'critical' THEN COALESCE(critical_notified_at, NOW()) ELSE critical_notified_at END
        WHERE id = ?`,
       [actorId, rep.id]
     );
@@ -1050,6 +1060,8 @@ async function scheduleImagingOrder({
     if (ord.status === 'cancelled' || ord.visit_status === 'cancelled' || ['verified', 'released'].includes(ord.workflow_stage)) {
       throw new AppError(409, 'Cannot schedule a cancelled or finalized imaging order.', 'ORDER_LOCKED');
     }
+
+    await assertOrderClearedForServiceTx(conn, { orderType: 'service_order', orderId });
 
     const [repRows] = await conn.execute(
       `SELECT * FROM diagnostic_reports WHERE service_order_id = ? FOR UPDATE`,
@@ -1125,6 +1137,8 @@ async function upsertImagingReport({
     if (ord.status === 'cancelled' || ord.visit_status === 'cancelled') {
       throw new AppError(409, 'Cannot enter imaging report on a cancelled order or visit.', 'ORDER_NOT_ACTIVE');
     }
+
+    await assertOrderClearedForServiceTx(conn, { orderType: 'service_order', orderId });
 
     const [repRows] = await conn.execute(
       `SELECT * FROM diagnostic_reports WHERE service_order_id = ? FOR UPDATE`,
@@ -1212,6 +1226,8 @@ async function verifyAndReleaseImagingReport({
       throw new AppError(409, 'Only imaging reports can be verified/released here.', 'ORDER_MODALITY_MISMATCH');
     }
 
+    await assertOrderClearedForServiceTx(conn, { orderType: 'service_order', orderId });
+
     const [repRows] = await conn.execute(
       `SELECT * FROM diagnostic_reports WHERE service_order_id = ? FOR UPDATE`,
       [orderId]
@@ -1236,7 +1252,8 @@ async function verifyAndReleaseImagingReport({
              verified_at = COALESCE(verified_at, NOW()),
              verification_notes = COALESCE(?, verification_notes),
              released_by = ?,
-             released_at = NOW()
+             released_at = NOW(),
+             critical_notified_at = CASE WHEN abnormal_flag = 'critical' THEN COALESCE(critical_notified_at, NOW()) ELSE critical_notified_at END
          WHERE id = ?`,
         [actorId, verificationNotes, actorId, rep.id]
       );
@@ -1315,6 +1332,8 @@ async function startImagingExam({
         'INVALID_STATUS_TRANSITION'
       );
     }
+
+    await assertOrderClearedForServiceTx(conn, { orderType: 'service_order', orderId });
 
     await conn.execute(`UPDATE service_orders SET workflow_stage = 'in_progress' WHERE id = ?`, [orderId]);
 
@@ -1443,6 +1462,42 @@ async function cancelDiagnosticOrder({
   return getDiagnosticOrderDetail(orderId, { expectedModality });
 }
 
+async function acknowledgeCriticalResult({ reportId, escalationNotes = null, actorId, requestMeta = {} }) {
+  return withTransaction(async (conn) => {
+    const [rows] = await conn.execute(
+      `SELECT id, service_order_id, abnormal_flag, result_status, critical_acknowledged_at
+       FROM diagnostic_reports WHERE id = ? FOR UPDATE`,
+      [reportId]
+    );
+    if (rows.length === 0) throw new AppError(404, 'Diagnostic report not found.', 'REPORT_NOT_FOUND');
+    const rep = rows[0];
+    if (rep.result_status !== 'released') {
+      throw new AppError(409, 'Only released diagnostic reports can be acknowledged.', 'INVALID_STATUS_TRANSITION');
+    }
+    await conn.execute(
+      `UPDATE diagnostic_reports
+       SET critical_notified_at = COALESCE(critical_notified_at, NOW()),
+           critical_acknowledged_by = ?,
+           critical_acknowledged_at = NOW(),
+           critical_escalation_notes = ?
+       WHERE id = ?`,
+      [actorId, escalationNotes || null, reportId]
+    );
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'diagnostic_reports',
+        recordId: reportId,
+        newValue: { critical_acknowledged_by: actorId, critical_escalation_notes: escalationNotes, ...requestMeta },
+        reason: 'Critical diagnostic result acknowledged by clinician',
+      },
+      conn
+    );
+    return { report_id: Number(reportId), acknowledged_by: actorId, critical_escalation_notes: escalationNotes || null };
+  });
+}
+
 module.exports = {
   ORDER_PRIORITIES,
   WORKFLOW_STAGES,
@@ -1462,4 +1517,5 @@ module.exports = {
   upsertImagingReport,
   verifyAndReleaseImagingReport,
   cancelDiagnosticOrder,
+  acknowledgeCriticalResult,
 };

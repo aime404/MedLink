@@ -31,7 +31,22 @@ const apiRateLimiter = rateLimit({
   },
 });
 
+const mfaVerifyRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 15, // Max 15 MFA verification attempts per IP per window
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: {
+      code: 'TOO_MANY_REQUESTS',
+      message: 'Too many MFA verification attempts. Please try again later.',
+    },
+  },
+});
+
 module.exports = {
   loginRateLimiter,
   apiRateLimiter,
+  mfaVerifyRateLimiter,
 };

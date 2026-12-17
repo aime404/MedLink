@@ -3,6 +3,7 @@ const {
   verifyAccessToken,
   loadAuthenticatedUser,
   isTokenRevokedInDb,
+  validateAndTouchSession,
   evaluateUserScope,
 } = require('../services/auth.service');
 const { logAuditEvent, extractRequestMeta } = require('../services/audit.service');
@@ -62,7 +63,17 @@ async function authenticateUser(req, res, next) {
       );
     }
 
-    req.user = user;
+    const fullRoutePath = `${req.baseUrl || ''}${req.path || ''}`;
+    const isBackgroundPoll =
+      fullRoutePath === '/api/auth/me' ||
+      req.headers['x-medlink-background-poll'] === 'true' ||
+      req.query?.poll === '1';
+    const sessionMeta = await validateAndTouchSession(payload.jti, userId, {
+      isBackgroundPoll,
+      requestMeta: extractRequestMeta(req),
+    });
+
+    req.user = { ...user, idle_timeout_minutes: sessionMeta.idle_timeout_minutes };
     req.tokenPayload = payload;
     return next();
   } catch (err) {

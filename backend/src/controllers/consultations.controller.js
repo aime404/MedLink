@@ -536,6 +536,7 @@ async function createServiceOrder(req, res, next) {
       expectedPatientId,
       consultationId,
       serviceId,
+      departmentId: req.body?.department_id ? Number(req.body.department_id) : null,
       quantity,
       priority,
       clinicalNotes,

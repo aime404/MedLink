@@ -1,10 +1,11 @@
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { pool } = require('../config/db');
+const { pool, withTransaction } = require('../config/db');
 const env = require('../config/env');
 const { AppError } = require('../middleware/error.middleware');
 const { logAuditEvent } = require('./audit.service');
+const mfaService = require('./mfa.service');
 
 /**
  * Hybrid token revocation:
@@ -72,8 +73,98 @@ async function persistRevokedAccessToken(payload, userId = null) {
        ON DUPLICATE KEY UPDATE expires_at = VALUES(expires_at)`,
       [jti, subjectId, expUnix]
     );
+    await pool.execute(
+      `UPDATE user_sessions SET status = 'revoked', revoked_at = NOW() WHERE jti = ?`,
+      [jti]
+    );
   }
   return true;
+}
+
+function isAccountEligible(userRow) {
+  if (!userRow || Number(userRow.is_active) !== 1) {
+    return { ok: false, reason: 'inactive' };
+  }
+  const acctStatus = userRow.account_status ? String(userRow.account_status).toLowerCase() : null;
+  if (acctStatus && acctStatus !== 'active') {
+    return { ok: false, reason: acctStatus };
+  }
+  if (userRow.access_expires_at) {
+    const expMs = new Date(userRow.access_expires_at).getTime();
+    if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+      return { ok: false, reason: 'expired' };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+async function createUserSession(jti, userId) {
+  if (!jti || !userId) return;
+  const idleMins = env.auth.idleTimeoutMinutes;
+  await pool.execute(
+    `INSERT INTO user_sessions (jti, user_id, last_activity_at, idle_expires_at, absolute_expires_at, status)
+     VALUES (?, ?, NOW(), DATE_ADD(NOW(), INTERVAL ? MINUTE), DATE_ADD(NOW(), INTERVAL 8 HOUR), 'active')`,
+    [jti, userId, idleMins]
+  );
+}
+
+async function validateAndTouchSession(jti, userId, { isBackgroundPoll = false, requestMeta = {} } = {}) {
+  if (!jti) {
+    throw new AppError(401, 'Session record not found or expired. Please sign in again.', 'SESSION_NOT_FOUND');
+  }
+  const [rows] = await pool.execute(
+    `SELECT jti, user_id, status, idle_expires_at, (idle_expires_at <= NOW()) AS is_idle_expired,
+            (absolute_expires_at <= NOW()) AS is_abs_expired
+     FROM user_sessions
+     WHERE jti = ?
+     LIMIT 1`,
+    [jti]
+  );
+  if (rows.length === 0) {
+    throw new AppError(401, 'Session record not found or expired. Please sign in again.', 'SESSION_NOT_FOUND');
+  }
+  const sess = rows[0];
+  if (Number(sess.user_id) !== Number(userId)) {
+    throw new AppError(401, 'Session ownership mismatch.', 'SESSION_NOT_FOUND');
+  }
+  if (sess.status !== 'active') {
+    throw new AppError(401, 'Session is no longer active. Please sign in again.', 'SESSION_IDLE_EXPIRED');
+  }
+  if (Number(sess.is_idle_expired) === 1 || Number(sess.is_abs_expired) === 1) {
+    await pool.execute(
+      `UPDATE user_sessions SET status = 'expired_idle', revoked_at = NOW() WHERE jti = ? AND status = 'active'`,
+      [jti]
+    );
+    await pool.execute(
+      `INSERT INTO revoked_tokens (jti, user_id, expires_at)
+       VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 8 HOUR))
+       ON DUPLICATE KEY UPDATE expires_at = VALUES(expires_at)`,
+      [jti, userId]
+    );
+    await logAuditEvent({
+      userId,
+      action: 'login',
+      tableName: 'user_sessions',
+      recordId: userId,
+      newValue: { outcome: 'session_idle_expired', jti, ...requestMeta },
+      reason: 'Session expired due to idle inactivity timeout',
+    });
+    throw new AppError(401, 'Your session expired due to inactivity. Please sign in again.', 'SESSION_IDLE_EXPIRED');
+  }
+
+  const idleMins = env.auth.idleTimeoutMinutes;
+  if (!isBackgroundPoll) {
+    const [upd] = await pool.execute(
+      `UPDATE user_sessions
+       SET last_activity_at = NOW(), idle_expires_at = DATE_ADD(NOW(), INTERVAL ? MINUTE)
+       WHERE jti = ? AND status = 'active' AND idle_expires_at > NOW() AND absolute_expires_at > NOW()`,
+      [idleMins, jti]
+    );
+    if (upd.affectedRows === 0) {
+      throw new AppError(401, 'Your session expired due to inactivity. Please sign in again.', 'SESSION_IDLE_EXPIRED');
+    }
+  }
+  return { idle_timeout_minutes: idleMins, idle_expires_at: sess.idle_expires_at };
 }
 
 async function isTokenRevokedInDb(jti) {
@@ -213,7 +304,8 @@ function evaluateUserScope(user, permissionCode, targetScope = {}) {
 async function loadAuthenticatedUser(userId, { minTokenVersion = null } = {}) {
   const [userRows] = await pool.execute(
     `SELECT u.id, u.full_name, u.email, u.department_id, d.name AS department_name,
-            u.license_no, u.is_active, u.token_version, u.created_at
+            u.license_no, u.is_active, u.account_status, u.access_expires_at, u.mfa_enabled,
+            u.token_version, u.created_at
      FROM users u
      LEFT JOIN departments d ON d.id = u.department_id
      WHERE u.id = ?
@@ -231,7 +323,8 @@ async function loadAuthenticatedUser(userId, { minTokenVersion = null } = {}) {
     throw new AppError(401, 'Authentication token has been revoked.', 'TOKEN_REVOKED');
   }
 
-  if (Number(user.is_active) !== 1) {
+  const eligibility = isAccountEligible(user);
+  if (!eligibility.ok) {
     return null;
   }
 
@@ -307,6 +400,14 @@ async function loadAuthenticatedUser(userId, { minTokenVersion = null } = {}) {
     permissions: permsByRoleId.get(Number(r.id)) || [...distinctPermCodes],
   }));
 
+  const [mfaRows] = await pool.execute(
+    `SELECT status FROM user_mfa_credentials WHERE user_id = ? LIMIT 1`,
+    [user.id]
+  );
+  const mfaEnabled = Boolean(
+    (mfaRows[0] && mfaRows[0].status === 'enabled') || Number(user.mfa_enabled) === 1
+  );
+
   return {
     id: user.id,
     full_name: user.full_name,
@@ -315,6 +416,9 @@ async function loadAuthenticatedUser(userId, { minTokenVersion = null } = {}) {
     department_name: user.department_name || null,
     license_no: user.license_no || null,
     is_active: Boolean(user.is_active),
+    account_status: user.account_status || 'active',
+    access_expires_at: user.access_expires_at || null,
+    mfa_enabled: mfaEnabled,
     token_version: Number.isInteger(Number(user.token_version)) ? Number(user.token_version) : 1,
     created_at: user.created_at,
     roles: distinctRoles.map((r) => r.name),
@@ -399,7 +503,7 @@ function verifyAccessToken(token) {
 
 async function loginWithEmailPassword({ email, password, requestMeta = {} }) {
   const [rows] = await pool.execute(
-    `SELECT id, email, password_hash, is_active
+    `SELECT id, email, password_hash, is_active, account_status, access_expires_at, mfa_enabled
      FROM users
      WHERE LOWER(email) = ?
      LIMIT 1`,
@@ -409,12 +513,13 @@ async function loginWithEmailPassword({ email, password, requestMeta = {} }) {
   const userRow = rows[0] || null;
   const hashToCompare = userRow ? userRow.password_hash : DUMMY_BCRYPT_HASH;
   const passwordMatches = await bcrypt.compare(password, hashToCompare);
+  const eligibility = isAccountEligible(userRow);
 
-  if (!userRow || !passwordMatches || Number(userRow.is_active) !== 1) {
+  if (!userRow || !passwordMatches || !eligibility.ok) {
     const reason = !userRow
       ? 'Failed login: unknown email'
-      : Number(userRow.is_active) !== 1
-        ? 'Failed login: inactive account'
+      : !eligibility.ok
+        ? `Failed login: account ${eligibility.reason}`
         : 'Failed login: invalid password';
 
     await logAuditEvent({
@@ -438,7 +543,36 @@ async function loginWithEmailPassword({ email, password, requestMeta = {} }) {
     throw new AppError(401, GENERIC_LOGIN_ERROR, 'INVALID_CREDENTIALS');
   }
 
+  const isDirector = (authenticatedUser.roles || []).some(
+    (r) => String(r).toLowerCase() === 'director_of_finance'
+  );
+  if (isDirector && authenticatedUser.mfa_enabled) {
+    const challenge = await mfaService.createChallenge({
+      userId: authenticatedUser.id,
+      purpose: 'login',
+      intendedAction: 'login',
+    });
+    await logAuditEvent({
+      userId: authenticatedUser.id,
+      action: 'login',
+      tableName: 'users',
+      recordId: authenticatedUser.id,
+      newValue: { outcome: 'mfa_challenge_issued', email: authenticatedUser.email, ...requestMeta },
+      reason: 'Director of Finance password verified; TOTP MFA challenge required',
+    });
+    return {
+      mfa_required: true,
+      mfa_method: 'totp',
+      challenge_token: challenge.challenge_token,
+      expires_in_seconds: challenge.expires_in_seconds,
+    };
+  }
+
   const token = signAccessToken(authenticatedUser.id, authenticatedUser.token_version);
+  const decoded = jwt.decode(token);
+  if (decoded && decoded.jti) {
+    await createUserSession(decoded.jti, authenticatedUser.id);
+  }
 
   await logAuditEvent({
     userId: authenticatedUser.id,
@@ -448,6 +582,7 @@ async function loginWithEmailPassword({ email, password, requestMeta = {} }) {
     newValue: {
       outcome: 'success',
       email: authenticatedUser.email,
+      mfa_enrollment_required: isDirector && !authenticatedUser.mfa_enabled,
       ...requestMeta,
     },
     reason: 'User logged in',
@@ -457,6 +592,57 @@ async function loginWithEmailPassword({ email, password, requestMeta = {} }) {
     token,
     token_type: 'Bearer',
     expires_in: env.jwt.expiresIn,
+    idle_timeout_minutes: env.auth.idleTimeoutMinutes,
+    mfa_enrollment_required: isDirector && !authenticatedUser.mfa_enabled,
+    user: authenticatedUser,
+  };
+}
+
+async function completeMfaLogin({ challengeToken, totpCode = null, recoveryCode = null, requestMeta = {} }) {
+  let verifiedUserId;
+  try {
+    verifiedUserId = await withTransaction(async (conn) => {
+      const res = await mfaService.verifyAndConsumeChallengeTx(conn, {
+        challengeToken,
+        totpCode,
+        recoveryCode,
+        purpose: 'login',
+        intendedAction: 'login',
+        requestMeta,
+      });
+      return res.userId;
+    });
+  } catch (err) {
+    await mfaService.persistPostRollbackChallengeOutcome(err);
+    throw err;
+  }
+
+  const authenticatedUser = await loadAuthenticatedUser(verifiedUserId);
+  if (!authenticatedUser) {
+    throw new AppError(401, 'Account is inactive, suspended, or expired.', 'ACCOUNT_INACTIVE');
+  }
+
+  const token = signAccessToken(authenticatedUser.id, authenticatedUser.token_version);
+  const decoded = jwt.decode(token);
+  if (decoded && decoded.jti) {
+    await createUserSession(decoded.jti, authenticatedUser.id);
+  }
+
+  await logAuditEvent({
+    userId: authenticatedUser.id,
+    action: 'login',
+    tableName: 'users',
+    recordId: authenticatedUser.id,
+    newValue: { outcome: 'mfa_login_success', email: authenticatedUser.email, ...requestMeta },
+    reason: 'User completed MFA login',
+  });
+
+  return {
+    token,
+    token_type: 'Bearer',
+    expires_in: env.jwt.expiresIn,
+    idle_timeout_minutes: env.auth.idleTimeoutMinutes,
+    mfa_enrollment_required: false,
     user: authenticatedUser,
   };
 }
@@ -496,6 +682,8 @@ module.exports = {
   verifyAccessToken,
   isTokenRevokedInDb,
   loginWithEmailPassword,
+  completeMfaLogin,
+  validateAndTouchSession,
   recordLogout,
   invalidateUserTokens,
   revokeAccessToken,

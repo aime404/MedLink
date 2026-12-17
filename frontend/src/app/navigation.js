@@ -19,6 +19,8 @@ import {
   ScanLine,
   Receipt,
   Scale,
+  GitFork,
+  BarChart3,
 } from 'lucide-react';
 import { canAccessGuard } from '../utils/permissions.js';
 
@@ -108,6 +110,26 @@ export const NAVIGATION_ITEMS = [
     guard: { requiredPermissions: ['imaging.view'] },
   },
   {
+    key: 'admissions',
+    label: 'Inpatient & Wards',
+    path: '/admissions',
+    icon: BedDouble,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Stage 4',
+    guard: { anyPermissions: ['admissions.view', 'admissions.create', 'admissions.update', 'admissions.manage'] },
+  },
+  {
+    key: 'clinical-ops',
+    label: 'Referrals, Consent & Incidents',
+    path: '/clinical-ops',
+    icon: GitFork,
+    section: 'Clinical Operations',
+    implemented: true,
+    scheduledPhase: 'Stage 4',
+    guard: { anyPermissions: ['referrals.view', 'referrals.manage', 'consents.manage', 'incidents.report', 'incidents.investigate', 'certificates.issue'] },
+  },
+  {
     key: 'billing',
     label: 'Billing & Cashier',
     path: '/billing',
@@ -136,6 +158,16 @@ export const NAVIGATION_ITEMS = [
     implemented: true,
     scheduledPhase: 'Milestone 6H',
     guard: { anyPermissions: ['reports.view', 'finance.approve', 'billing.manage'] },
+  },
+  {
+    key: 'finance-accounting',
+    label: 'General Ledger & AP',
+    path: '/finance-accounting',
+    icon: Wallet,
+    section: 'Finance & Insurance',
+    implemented: true,
+    scheduledPhase: 'Finance Completion',
+    guard: { anyPermissions: ['finance.invoices.view', 'finance.expenses.manage', 'finance.approve', 'reports.view'] },
   },
   {
     key: 'overview',
@@ -178,6 +210,16 @@ export const NAVIGATION_ITEMS = [
     guard: { anyPermissions: ['reports.view', 'admissions.manage'] },
   },
   {
+    key: 'operations-reports',
+    label: 'Operations Reports',
+    path: '/operations-reports',
+    icon: BarChart3,
+    section: 'Analytics',
+    implemented: true,
+    scheduledPhase: 'Stage 4',
+    guard: { requiredPermissions: ['reports.view'] },
+  },
+  {
     key: 'departments',
     label: 'Departments',
     path: '/admin/departments',
@@ -186,6 +228,16 @@ export const NAVIGATION_ITEMS = [
     implemented: true,
     scheduledPhase: 'Phase 4D',
     guard: { requireAdminOrAnyPermission: ['users.view'] },
+  },
+  {
+    key: 'facility-config',
+    label: 'Facility & Ward Setup',
+    path: '/facility-config',
+    icon: Building2,
+    section: 'Administration',
+    implemented: true,
+    scheduledPhase: 'Stage 5',
+    guard: { anyPermissions: ['facility.manage', 'admissions.manage', 'pharmacy.stock.manage'] },
   },
   {
     key: 'users',

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { hasAnyPermission, hasPermission } from '../utils/permissions';
+import RefundRequestsPanel from '../components/billing/RefundRequestsPanel';
 import {
   autoGenerateVisitInvoice,
   createInvoice,
@@ -33,7 +34,7 @@ import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import Pagination from '../components/common/Pagination';
 import { formatDateTime, formatNumber, formatRwf } from '../utils/formatters';
-import { PAYER_TYPE_LABELS, PAYMENT_METHOD_OPTIONS, getInvoiceStatusBadgeProps } from '../utils/billingHelpers';
+import { PAYER_TYPE_LABELS, PAYMENT_METHOD_OPTIONS, getInvoiceStatusBadgeProps, extractPaginationProps } from '../utils/billingHelpers';
 
 function getApiErrorMessage(err, fallback) {
   return err?.response?.data?.error?.message || err?.message || fallback;
@@ -104,7 +105,7 @@ export default function BillingPage() {
           limit: 20,
         });
         setInvData(res);
-      } else {
+      } else if (tab === 'payments') {
         const res = await listPayments({
           search,
           method: payMethodFilter,
@@ -398,6 +399,15 @@ export default function BillingPage() {
             >
               Inpatient &amp; Beds
             </button>
+            <button
+              type="button"
+              onClick={() => setTab('refunds')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold ${
+                tab === 'refunds' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              Refund Requests
+            </button>
           </div>
         </div>
 
@@ -489,6 +499,8 @@ export default function BillingPage() {
           canReviewShifts={hasAnyPermission(user, ['finance.approve', 'billing.manage'])}
           onFeedback={setFeedback}
         />
+      ) : tab === 'refunds' ? (
+        <RefundRequestsPanel />
       ) : tab === 'inpatient' ? (
         <InpatientBedsPanel
           canManageTariffs={canManageTariffs}
@@ -564,9 +576,7 @@ export default function BillingPage() {
               </table>
             </div>
           )}
-          <div className="border-t border-slate-200 px-4 py-3">
-            <Pagination pagination={invData.pagination} onPageChange={setPage} />
-          </div>
+          <Pagination {...extractPaginationProps(invData.pagination)} onPageChange={setPage} />
         </div>
       ) : (
         <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden">
@@ -618,9 +628,7 @@ export default function BillingPage() {
               </table>
             </div>
           )}
-          <div className="border-t border-slate-200 px-4 py-3">
-            <Pagination pagination={payData.pagination} onPageChange={setPage} />
-          </div>
+          <Pagination {...extractPaginationProps(payData.pagination)} onPageChange={setPage} />
         </div>
       )}
 

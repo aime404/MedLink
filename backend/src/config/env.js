@@ -1,4 +1,5 @@
 const path = require('path');
+const crypto = require('crypto');
 const dotenv = require('dotenv');
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
@@ -35,6 +36,27 @@ if (nodeEnv !== 'production' && dbName.trim().toLowerCase() === 'medlink') {
   );
 }
 
+function resolveMfaEncryptionKey(nodeEnvVal, jwtSecretVal) {
+  const raw = process.env.MFA_ENCRYPTION_KEY;
+  if (nodeEnvVal === 'production') {
+    if (!raw || !/^[0-9a-fA-F]{64}$/.test(raw)) {
+      throw new Error(
+        'FATAL: MFA_ENCRYPTION_KEY must be set to a 64-character hexadecimal string (32 bytes) in production.'
+      );
+    }
+    return Buffer.from(raw, 'hex');
+  }
+  if (raw !== undefined && raw !== '') {
+    if (!/^[0-9a-fA-F]{64}$/.test(raw)) {
+      throw new Error(
+        'FATAL: MFA_ENCRYPTION_KEY must be a 64-character hexadecimal string (32 bytes) when provided.'
+      );
+    }
+    return Buffer.from(raw, 'hex');
+  }
+  return crypto.scryptSync(jwtSecretVal, 'medlink-mfa-totp-v1', 32);
+}
+
 const env = {
   nodeEnv,
   port: Number(process.env.PORT) || 5000,
@@ -52,6 +74,15 @@ const env = {
     secret: jwtSecret,
     expiresIn: process.env.JWT_EXPIRES_IN || '8h',
     algorithm: 'HS256',
+  },
+  mfa: {
+    encryptionKey: resolveMfaEncryptionKey(nodeEnv, jwtSecret),
+    issuer: 'MEDLINK',
+    totpWindow: 1,
+    challengeTtlSeconds: 300,
+  },
+  auth: {
+    idleTimeoutMinutes: Math.max(1, Number(process.env.IDLE_TIMEOUT_MINUTES) || 30),
   },
 };
 

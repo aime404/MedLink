@@ -4,6 +4,9 @@ const { logAuditEvent } = require('./audit.service');
 const { toCents, fromCents, generateCode, formatDateOnly } = require('../utils/money');
 const { getInvoiceDetail, getReconciliationReport, syncOpenShiftTotalsTx, PAYMENT_METHODS } = require('./billing.service');
 const { emitBillingEventTx } = require('./billingEngine.service');
+const mfaService = require('./mfa.service');
+const { postSystemJournalByCodesTx, resolvePaymentAccountCode } = require('./glPosting.service');
+const { syncVisitPaymentGatesTx } = require('./paymentGate.service');
 
 const DEPOSIT_METHODS = PAYMENT_METHODS.filter((m) => m !== 'insurance');
 
@@ -57,6 +60,18 @@ async function recordPatientDeposit({
        VALUES (?, ?, ?, ?, ?, 0.00, 0.00, ?, ?, ?, 'active', ?, ?, NOW())`,
       [depositNo, patientId, visitId || null, admissionId || null, fromCents(amtCents), method, paymentReference, shiftId, notes, actorId]
     );
+
+    await postSystemJournalByCodesTx(conn, {
+      sourceType: 'patient_deposit',
+      sourceId: ins.insertId,
+      description: `Patient deposit ${depositNo}`,
+      lines: [
+        { accountCode: resolvePaymentAccountCode(method), debitAmount: fromCents(amtCents), creditAmount: 0, memo: depositNo },
+        { accountCode: '2100', debitAmount: 0, creditAmount: fromCents(amtCents), memo: depositNo },
+      ],
+      actorId,
+      requestMeta,
+    });
 
     await logAuditEvent(
       {
@@ -254,6 +269,19 @@ async function allocateDepositToInvoice({
       `UPDATE invoices SET status = ?, deposit_applied = ? WHERE id = ?`,
       [nextInvStatus, fromCents(nextDepositAppliedCents), invoiceId]
     );
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
+
+    await postSystemJournalByCodesTx(conn, {
+      sourceType: 'deposit_allocation',
+      sourceId: insPay.insertId,
+      description: `Deposit ${dep.deposit_no} allocated to ${inv.invoice_no}`,
+      lines: [
+        { accountCode: '2100', debitAmount: fromCents(reqCents), creditAmount: 0, memo: dep.deposit_no },
+        { accountCode: '1100', debitAmount: 0, creditAmount: fromCents(reqCents), memo: inv.invoice_no },
+      ],
+      actorId,
+      requestMeta,
+    });
 
     await logAuditEvent(
       {
@@ -285,63 +313,770 @@ async function allocateDepositToInvoice({
 }
 
 /**
- * Authorized payment refund (creates compensating outflow row; never deletes payment history).
+ * Legacy direct refund path — disabled to enforce two-stage Director-of-Finance-only approval.
  */
-async function refundPatientPayment({
+async function refundPatientPayment() {
+  throw new AppError(
+    403,
+    'Direct unapproved refunds are disabled. Submit a refund request, obtain independent Director of Finance approval, and execute via the approved refund-request workflow.',
+    'REFUND_APPROVAL_REQUIRED'
+  );
+}
+
+/**
+ * Verifies an active Director of Finance account with `finance.approve` exists in the system
+ * and that `actorId` actively holds `director_of_finance` + `finance.approve` (fail-closed).
+ */
+async function assertDirectorOfFinanceTx(conn, actorId) {
+  const [activeDirectors] = await conn.execute(
+    `SELECT DISTINCT u.id
+     FROM users u
+     INNER JOIN user_roles ur ON ur.user_id = u.id AND ur.is_active = 1
+       AND (ur.starts_at IS NULL OR ur.starts_at <= NOW())
+       AND (ur.expires_at IS NULL OR ur.expires_at >= NOW())
+     INNER JOIN roles r ON r.id = ur.role_id AND r.name = 'director_of_finance'
+     INNER JOIN role_permissions rp ON rp.role_id = r.id
+     INNER JOIN permissions p ON p.id = rp.permission_id AND p.permission_code = 'finance.approve'
+     LEFT JOIN user_permission_denies upd ON upd.user_id = u.id AND upd.permission_id = p.id AND upd.is_active = 1
+       AND (upd.valid_until IS NULL OR upd.valid_until >= NOW())
+     WHERE u.is_active = 1 AND upd.id IS NULL
+     LIMIT 1`
+  );
+  if (activeDirectors.length === 0) {
+    throw new AppError(
+      409,
+      'No active Director of Finance account with finance.approve permission is configured. Refund approval cannot proceed.',
+      'DIRECTOR_OF_FINANCE_UNAVAILABLE'
+    );
+  }
+
+  const [actorRows] = await conn.execute(
+    `SELECT u.id
+     FROM users u
+     INNER JOIN user_roles ur ON ur.user_id = u.id AND ur.is_active = 1
+       AND (ur.starts_at IS NULL OR ur.starts_at <= NOW())
+       AND (ur.expires_at IS NULL OR ur.expires_at >= NOW())
+     INNER JOIN roles r ON r.id = ur.role_id AND r.name = 'director_of_finance'
+     INNER JOIN role_permissions rp ON rp.role_id = r.id
+     INNER JOIN permissions p ON p.id = rp.permission_id AND p.permission_code = 'finance.approve'
+     LEFT JOIN user_permission_denies upd ON upd.user_id = u.id AND upd.permission_id = p.id AND upd.is_active = 1
+       AND (upd.valid_until IS NULL OR upd.valid_until >= NOW())
+     WHERE u.id = ? AND u.is_active = 1 AND upd.id IS NULL
+     LIMIT 1`,
+    [actorId]
+  );
+  if (actorRows.length === 0) {
+    throw new AppError(
+      403,
+      'Only an authorized Director of Finance with finance.approve permission may approve or reject refund requests.',
+      'DIRECTOR_APPROVAL_REQUIRED'
+    );
+  }
+
+  const [mfaRows] = await conn.execute(
+    `SELECT status FROM user_mfa_credentials WHERE user_id = ? LIMIT 1`,
+    [actorId]
+  );
+  if (mfaRows.length === 0 || mfaRows[0].status !== 'enabled') {
+    throw new AppError(
+      403,
+      'Director of Finance must complete TOTP MFA enrollment before approving or rejecting refund requests.',
+      'MFA_ENROLLMENT_REQUIRED'
+    );
+  }
+}
+
+/**
+ * Locks and validates an original payment's refund eligibility and remaining refundable balance.
+ */
+async function assertPaymentRefundEligibleTx(
+  conn,
   paymentId,
+  requestedAmountCents = null,
+  { includePendingReserve = false, excludeRequestId = null } = {}
+) {
+  const [pRows] = await conn.execute(`SELECT * FROM payments WHERE id = ? FOR UPDATE`, [paymentId]);
+  if (pRows.length === 0) throw new AppError(404, 'Original payment record not found.', 'PAYMENT_NOT_FOUND');
+  const orig = pRows[0];
+  if (orig.status !== 'recorded') {
+    throw new AppError(409, `Cannot refund a "${orig.status}" payment.`, 'INVALID_STATUS_TRANSITION');
+  }
+  if ((orig.payment_direction || 'inflow') === 'outflow' || orig.transaction_kind === 'refund') {
+    throw new AppError(409, 'Cannot refund a refund outflow record.', 'INVALID_REFUND_TARGET');
+  }
+  if (orig.transaction_kind === 'advance_allocation') {
+    throw new AppError(
+      409,
+      'Deposit allocations cannot be refunded directly as cash. Reverse the allocation to restore the patient deposit balance.',
+      'DEPOSIT_ALLOCATION_REFUND_UNSUPPORTED'
+    );
+  }
+  if (orig.payment_type === 'insurance' || orig.method === 'insurance') {
+    throw new AppError(409, 'Insurance claim settlements must use authorized reversal/adjustment workflows.', 'INSURANCE_REFUND_UNSUPPORTED');
+  }
+
+  const [[alreadyRow]] = await conn.execute(
+    `SELECT COALESCE(SUM(amount), 0) AS already_refunded
+     FROM payments
+     WHERE refunded_payment_id = ? AND status = 'recorded' AND transaction_kind = 'refund'
+     FOR UPDATE`,
+    [paymentId]
+  );
+  let pendingReservedCents = 0;
+  if (includePendingReserve) {
+    const excludeSql = excludeRequestId ? 'AND id <> ?' : '';
+    const params = excludeRequestId ? [paymentId, excludeRequestId] : [paymentId];
+    const [[pendingRow]] = await conn.execute(
+      `SELECT COALESCE(SUM(requested_amount), 0) AS reserved_amount
+       FROM refund_requests
+       WHERE payment_id = ? AND status IN ('pending_approval', 'approved') ${excludeSql}
+       FOR UPDATE`,
+      params
+    );
+    pendingReservedCents = toCents(pendingRow?.reserved_amount || 0);
+  }
+
+  const remainingRefundableCents = Math.max(
+    0,
+    toCents(orig.amount) - toCents(alreadyRow?.already_refunded || 0) - pendingReservedCents
+  );
+  const reqCents =
+    requestedAmountCents !== null && requestedAmountCents !== undefined
+      ? Number(requestedAmountCents)
+      : remainingRefundableCents;
+
+  if (reqCents <= 0 || reqCents > remainingRefundableCents) {
+    throw new AppError(
+      409,
+      `Refund (${fromCents(reqCents)}) exceeds remaining refundable payment balance (${fromCents(remainingRefundableCents)}).`,
+      'EXCESS_REFUND'
+    );
+  }
+
+  const [invRows] = await conn.execute(`SELECT * FROM invoices WHERE id = ? FOR UPDATE`, [orig.invoice_id]);
+  if (invRows.length === 0) throw new AppError(404, 'Invoice not found.', 'INVOICE_NOT_FOUND');
+
+  return { orig, inv: invRows[0], remainingRefundableCents, reqCents };
+}
+
+function mapRefundRequestRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    request_no: row.request_no,
+    payment_id: Number(row.payment_id),
+    payment_receipt_no: row.payment_receipt_no || null,
+    payment_amount: row.payment_amount !== undefined ? Number(row.payment_amount) : null,
+    payment_method: row.payment_method || null,
+    payment_status: row.payment_status || null,
+    invoice_id: Number(row.invoice_id),
+    invoice_no: row.invoice_no || null,
+    patient_id: Number(row.patient_id),
+    patient_no: row.patient_no || null,
+    patient_name: row.patient_name || null,
+    facility_id: row.facility_id !== null && row.facility_id !== undefined ? Number(row.facility_id) : null,
+    requested_amount: Number(row.requested_amount),
+    refund_method: row.refund_method,
+    reason: row.reason,
+    supporting_info: row.supporting_info || null,
+    is_exceptional: Boolean(row.is_exceptional),
+    client_request_id: row.client_request_id || null,
+    status: row.status,
+    requested_by: Number(row.requested_by),
+    requester_name: row.requester_name || null,
+    requested_at: row.requested_at,
+    reviewed_by: row.reviewed_by ? Number(row.reviewed_by) : null,
+    reviewer_name: row.reviewer_name || null,
+    reviewed_at: row.reviewed_at || null,
+    review_notes: row.review_notes || null,
+    approved_by: row.approved_by ? Number(row.approved_by) : null,
+    approver_name: row.approver_name || null,
+    approved_at: row.approved_at || null,
+    decision_reason: row.decision_reason || null,
+    executed_by: row.executed_by ? Number(row.executed_by) : null,
+    executor_name: row.executor_name || null,
+    executed_at: row.executed_at || null,
+    executed_payment_id: row.executed_payment_id ? Number(row.executed_payment_id) : null,
+    executed_receipt_no: row.executed_receipt_no || null,
+    cancelled_by: row.cancelled_by ? Number(row.cancelled_by) : null,
+    cancelled_at: row.cancelled_at || null,
+    cancellation_reason: row.cancellation_reason || null,
+  };
+}
+
+async function getRefundRequestDetail(requestId, externalConn = null) {
+  const exec = externalConn || pool;
+  const [rows] = await exec.execute(
+    `SELECT rr.*,
+            p.receipt_no AS payment_receipt_no, p.amount AS payment_amount, p.method AS payment_method, p.status AS payment_status,
+            i.invoice_no,
+            pt.patient_no, pt.full_name AS patient_name,
+            req_u.full_name AS requester_name,
+            rev_u.full_name AS reviewer_name,
+            app_u.full_name AS approver_name,
+            exe_u.full_name AS executor_name,
+            ep.receipt_no AS executed_receipt_no
+     FROM refund_requests rr
+     INNER JOIN payments p ON p.id = rr.payment_id
+     INNER JOIN invoices i ON i.id = rr.invoice_id
+     INNER JOIN patients pt ON pt.id = rr.patient_id
+     INNER JOIN users req_u ON req_u.id = rr.requested_by
+     LEFT JOIN users rev_u ON rev_u.id = rr.reviewed_by
+     LEFT JOIN users app_u ON app_u.id = rr.approved_by
+     LEFT JOIN users exe_u ON exe_u.id = rr.executed_by
+     LEFT JOIN payments ep ON ep.id = rr.executed_payment_id
+     WHERE rr.id = ?
+     LIMIT 1`,
+    [requestId]
+  );
+  if (rows.length === 0) throw new AppError(404, 'Refund request not found.', 'REFUND_REQUEST_NOT_FOUND');
+  return mapRefundRequestRow(rows[0]);
+}
+
+async function listRefundRequests({
+  status = null,
+  paymentId = null,
+  invoiceId = null,
+  patientId = null,
+  limit = 50,
+  offset = 0,
+} = {}) {
+  const where = ['1=1'];
+  const params = [];
+  if (status) {
+    where.push('rr.status = ?');
+    params.push(status);
+  }
+  if (paymentId) {
+    where.push('rr.payment_id = ?');
+    params.push(paymentId);
+  }
+  if (invoiceId) {
+    where.push('rr.invoice_id = ?');
+    params.push(invoiceId);
+  }
+  if (patientId) {
+    where.push('rr.patient_id = ?');
+    params.push(patientId);
+  }
+  const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
+  const safeOffset = Math.max(Number(offset) || 0, 0);
+
+  const [[countRow]] = await pool.execute(
+    `SELECT COUNT(*) AS total FROM refund_requests rr WHERE ${where.join(' AND ')}`,
+    params
+  );
+
+  const [rows] = await pool.execute(
+    `SELECT rr.*,
+            p.receipt_no AS payment_receipt_no, p.amount AS payment_amount, p.method AS payment_method, p.status AS payment_status,
+            i.invoice_no,
+            pt.patient_no, pt.full_name AS patient_name,
+            req_u.full_name AS requester_name,
+            rev_u.full_name AS reviewer_name,
+            app_u.full_name AS approver_name,
+            exe_u.full_name AS executor_name,
+            ep.receipt_no AS executed_receipt_no
+     FROM refund_requests rr
+     INNER JOIN payments p ON p.id = rr.payment_id
+     INNER JOIN invoices i ON i.id = rr.invoice_id
+     INNER JOIN patients pt ON pt.id = rr.patient_id
+     INNER JOIN users req_u ON req_u.id = rr.requested_by
+     LEFT JOIN users rev_u ON rev_u.id = rr.reviewed_by
+     LEFT JOIN users app_u ON app_u.id = rr.approved_by
+     LEFT JOIN users exe_u ON exe_u.id = rr.executed_by
+     LEFT JOIN payments ep ON ep.id = rr.executed_payment_id
+     WHERE ${where.join(' AND ')}
+     ORDER BY rr.id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, safeLimit, safeOffset]
+  );
+
+  return {
+    refund_requests: rows.map(mapRefundRequestRow),
+    total: Number(countRow?.total || 0),
+    limit: safeLimit,
+    offset: safeOffset,
+  };
+}
+
+/**
+ * Stage A: Submit a refund request (does NOT approve or execute cash outflow).
+ */
+async function createRefundRequest({
+  paymentId,
+  invoiceId = null,
+  patientId = null,
   amount = null,
   method = null,
   reason,
+  supportingInfo = null,
+  isExceptional = false,
+  clientRequestId = null,
   actorId,
   requestMeta = {},
 }) {
   if (!reason || String(reason).trim().length < 3) {
     throw new AppError(400, 'A mandatory refund reason (3+ characters) is required.', 'VALIDATION_ERROR');
   }
+  const cleanClientReqId = clientRequestId ? String(clientRequestId).trim().slice(0, 64) : null;
 
-  const { invoiceId, refundPaymentId } = await withTransaction(async (conn) => {
-    const [pRows] = await conn.execute(`SELECT * FROM payments WHERE id = ? FOR UPDATE`, [paymentId]);
-    if (pRows.length === 0) throw new AppError(404, 'Original payment record not found.', 'PAYMENT_NOT_FOUND');
-    const orig = pRows[0];
-    if (orig.status !== 'recorded') {
-      throw new AppError(409, `Cannot refund a "${orig.status}" payment.`, 'INVALID_STATUS_TRANSITION');
-    }
-    if ((orig.payment_direction || 'inflow') === 'outflow' || orig.transaction_kind === 'refund') {
-      throw new AppError(409, 'Cannot refund a refund outflow record.', 'INVALID_REFUND_TARGET');
-    }
-    if (orig.payment_type === 'insurance' || orig.method === 'insurance') {
-      throw new AppError(409, 'Insurance claim settlements must use authorized reversal/adjustment workflows.', 'INSURANCE_REFUND_UNSUPPORTED');
-    }
-
-    const [[alreadyRow]] = await conn.execute(
-      `SELECT COALESCE(SUM(amount), 0) AS already_refunded
-       FROM payments
-       WHERE refunded_payment_id = ? AND status = 'recorded' AND transaction_kind = 'refund'
-       FOR UPDATE`,
-      [paymentId]
-    );
-    const remainingRefundableCents = Math.max(0, toCents(orig.amount) - toCents(alreadyRow?.already_refunded || 0));
-    const reqRefundCents =
-      amount !== null && amount !== undefined && amount !== ''
-        ? toCents(amount)
-        : remainingRefundableCents;
-
-    if (reqRefundCents <= 0 || reqRefundCents > remainingRefundableCents) {
-      throw new AppError(
-        409,
-        `Refund (${fromCents(reqRefundCents)}) exceeds remaining refundable payment balance (${fromCents(remainingRefundableCents)}).`,
-        'EXCESS_REFUND'
+  const requestId = await withTransaction(async (conn) => {
+    if (cleanClientReqId) {
+      const [existing] = await conn.execute(
+        `SELECT id, payment_id FROM refund_requests WHERE client_request_id = ? LIMIT 1`,
+        [cleanClientReqId]
       );
+      if (existing.length > 0) {
+        if (Number(existing[0].payment_id) !== Number(paymentId)) {
+          throw new AppError(409, 'client_request_id already used on another payment refund request.', 'DUPLICATE_REFUND_REQUEST');
+        }
+        return Number(existing[0].id);
+      }
+    }
+
+    const requestedCents =
+      amount !== null && amount !== undefined && amount !== '' ? toCents(amount) : null;
+    const { orig, inv, reqCents } = await assertPaymentRefundEligibleTx(conn, paymentId, requestedCents, {
+      includePendingReserve: true,
+    });
+
+    if (invoiceId && Number(orig.invoice_id) !== Number(invoiceId)) {
+      throw new AppError(409, 'Payment does not belong to the specified invoice.', 'INVOICE_PAYMENT_MISMATCH');
+    }
+    if (patientId && Number(inv.patient_id) !== Number(patientId)) {
+      throw new AppError(403, 'Payment invoice does not belong to the specified patient.', 'PATIENT_INVOICE_MISMATCH');
     }
 
     const refundMethod = method && DEPOSIT_METHODS.includes(method) ? method : (orig.method || 'cash');
-    const [invRows] = await conn.execute(`SELECT * FROM invoices WHERE id = ? FOR UPDATE`, [orig.invoice_id]);
-    const inv = invRows[0];
+    const requestNo = generateCode('RFR');
+
+    let insId;
+    try {
+      const [ins] = await conn.execute(
+        `INSERT INTO refund_requests
+           (request_no, payment_id, invoice_id, patient_id, facility_id, requested_amount, refund_method,
+            reason, supporting_info, is_exceptional, client_request_id, status, requested_by, requested_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, NOW())`,
+        [
+          requestNo,
+          paymentId,
+          orig.invoice_id,
+          inv.patient_id,
+          orig.facility_id || null,
+          fromCents(reqCents),
+          refundMethod,
+          String(reason).trim().slice(0, 255),
+          supportingInfo ? String(supportingInfo).trim() : null,
+          isExceptional ? 1 : 0,
+          cleanClientReqId,
+          actorId,
+        ]
+      );
+      insId = ins.insertId;
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY' && cleanClientReqId) {
+        const [dupRows] = await conn.execute(
+          `SELECT id, payment_id FROM refund_requests WHERE client_request_id = ? LIMIT 1 FOR UPDATE`,
+          [cleanClientReqId]
+        );
+        if (dupRows.length > 0) {
+          if (Number(dupRows[0].payment_id) !== Number(paymentId)) {
+            throw new AppError(409, 'client_request_id already used on another payment refund request.', 'DUPLICATE_REFUND_REQUEST');
+          }
+          return Number(dupRows[0].id);
+        }
+      }
+      throw err;
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'create',
+        tableName: 'refund_requests',
+        recordId: insId,
+        oldValue: null,
+        newValue: {
+          request_no: requestNo,
+          payment_id: paymentId,
+          invoice_id: Number(orig.invoice_id),
+          patient_id: Number(inv.patient_id),
+          requested_amount: fromCents(reqCents),
+          refund_method: refundMethod,
+          is_exceptional: Boolean(isExceptional),
+          status: 'pending_approval',
+          ...requestMeta,
+        },
+        reason: `Submitted refund request ${requestNo} for payment ${orig.receipt_no || `#${paymentId}`}: ${String(reason).trim()}`,
+      },
+      conn
+    );
+
+    return insId;
+  });
+
+  return getRefundRequestDetail(requestId);
+}
+
+/**
+ * Finance Manager review/preparation (records recommendation without approving or executing).
+ */
+async function reviewRefundRequest({ requestId, reviewNotes, actorId, requestMeta = {} }) {
+  if (!reviewNotes || String(reviewNotes).trim().length < 3) {
+    throw new AppError(400, 'Review notes (3+ characters) are required.', 'VALIDATION_ERROR');
+  }
+
+  await withTransaction(async (conn) => {
+    const [reviewerRoles] = await conn.execute(
+      `SELECT r.name
+       FROM user_roles ur
+       INNER JOIN roles r ON r.id = ur.role_id
+       WHERE ur.user_id = ? AND ur.is_active = 1
+         AND (ur.starts_at IS NULL OR ur.starts_at <= NOW())
+         AND (ur.expires_at IS NULL OR ur.expires_at >= NOW())
+         AND r.name IN ('finance_manager', 'director_of_finance', 'admin')
+       LIMIT 1`,
+      [actorId]
+    );
+    if (reviewerRoles.length === 0) {
+      throw new AppError(
+        403,
+        'Only Finance Manager, Director of Finance, or System Administrator may record a refund review.',
+        'FINANCE_MANAGER_REVIEW_REQUIRED'
+      );
+    }
+
+    const [rows] = await conn.execute(`SELECT * FROM refund_requests WHERE id = ? FOR UPDATE`, [requestId]);
+    if (rows.length === 0) throw new AppError(404, 'Refund request not found.', 'REFUND_REQUEST_NOT_FOUND');
+    const reqRow = rows[0];
+    if (reqRow.status !== 'pending_approval') {
+      throw new AppError(409, `Cannot review a "${reqRow.status}" refund request.`, 'INVALID_STATUS_TRANSITION');
+    }
+
+    await conn.execute(
+      `UPDATE refund_requests SET reviewed_by = ?, reviewed_at = NOW(), review_notes = ? WHERE id = ?`,
+      [actorId, String(reviewNotes).trim().slice(0, 500), requestId]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'refund_requests',
+        recordId: requestId,
+        oldValue: { reviewed_by: reqRow.reviewed_by, review_notes: reqRow.review_notes },
+        newValue: { reviewed_by: actorId, review_notes: String(reviewNotes).trim().slice(0, 500), ...requestMeta },
+        reason: `Recorded finance review on refund request ${reqRow.request_no}`,
+      },
+      conn
+    );
+  });
+
+  return getRefundRequestDetail(requestId);
+}
+
+/**
+ * Stage B (Challenge): Issues a short-lived, single-use MFA step-up challenge bound to
+ * the authenticated Director of Finance, specific refund_request, and intended action.
+ */
+async function requestRefundDecisionChallenge({ requestId, action = 'approve', actorId }) {
+  const normalizedAction = action === 'reject' ? 'reject' : 'approve';
+  const purpose = normalizedAction === 'reject' ? 'refund_reject' : 'refund_approve';
+
+  await withTransaction(async (conn) => {
+    await assertDirectorOfFinanceTx(conn, actorId);
+    const [rows] = await conn.execute(`SELECT id, status, requested_by FROM refund_requests WHERE id = ? LIMIT 1`, [requestId]);
+    if (rows.length === 0) throw new AppError(404, 'Refund request not found.', 'REFUND_REQUEST_NOT_FOUND');
+    const reqRow = rows[0];
+    if (reqRow.status !== 'pending_approval') {
+      throw new AppError(409, `Cannot ${normalizedAction} a "${reqRow.status}" refund request.`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (Number(reqRow.requested_by) === Number(actorId)) {
+      throw new AppError(403, 'Users cannot decide their own refund request.', 'SELF_APPROVAL_FORBIDDEN');
+    }
+  });
+
+  return mfaService.createChallenge({
+    userId: actorId,
+    purpose,
+    entityTable: 'refund_requests',
+    entityId: requestId,
+    intendedAction: normalizedAction,
+  });
+}
+
+/**
+ * Stage B (Approve): Director-of-Finance-only independent approval with mandatory TOTP step-up.
+ */
+async function approveRefundRequest({
+  requestId,
+  decisionReason = null,
+  isExceptional = null,
+  challengeToken = null,
+  totpCode = null,
+  recoveryCode = null,
+  actorId,
+  requestMeta = {},
+}) {
+  try {
+  await withTransaction(async (conn) => {
+    await assertDirectorOfFinanceTx(conn, actorId);
+
+    const [rows] = await conn.execute(`SELECT * FROM refund_requests WHERE id = ? FOR UPDATE`, [requestId]);
+    if (rows.length === 0) throw new AppError(404, 'Refund request not found.', 'REFUND_REQUEST_NOT_FOUND');
+    const reqRow = rows[0];
+    if (reqRow.status !== 'pending_approval') {
+      throw new AppError(409, `Cannot approve a "${reqRow.status}" refund request.`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (Number(reqRow.requested_by) === Number(actorId)) {
+      throw new AppError(
+        403,
+        'Users cannot approve their own refund request. Independent Director of Finance approval is required.',
+        'SELF_APPROVAL_FORBIDDEN'
+      );
+    }
+
+    const { orig } = await assertPaymentRefundEligibleTx(
+      conn,
+      reqRow.payment_id,
+      toCents(reqRow.requested_amount),
+      { includePendingReserve: false, excludeRequestId: requestId }
+    );
+    if (Number(orig.received_by) === Number(actorId)) {
+      throw new AppError(
+        403,
+        'Users cannot approve a refund for a payment they collected themselves.',
+        'SELF_APPROVAL_FORBIDDEN'
+      );
+    }
+
+    const exceptionalFlag = isExceptional !== null && isExceptional !== undefined
+      ? Boolean(isExceptional)
+      : Boolean(reqRow.is_exceptional);
+    const cleanDecisionReason = decisionReason ? String(decisionReason).trim().slice(0, 500) : null;
+    if (exceptionalFlag && (!cleanDecisionReason || cleanDecisionReason.length < 5)) {
+      throw new AppError(
+        400,
+        'Exceptional or disputed refund approvals require a documented decision reason (5+ characters).',
+        'VALIDATION_ERROR'
+      );
+    }
+
+    const mfaRes = await mfaService.verifyAndConsumeChallengeTx(conn, {
+      challengeToken,
+      totpCode,
+      recoveryCode,
+      userId: actorId,
+      purpose: 'refund_approve',
+      entityTable: 'refund_requests',
+      entityId: requestId,
+      intendedAction: 'approve',
+      requestMeta,
+    });
+
+    await conn.execute(
+      `UPDATE refund_requests
+       SET status = 'approved',
+           is_exceptional = ?,
+           approved_by = ?,
+           approved_at = NOW(),
+           decision_reason = ?
+       WHERE id = ?`,
+      [exceptionalFlag ? 1 : 0, actorId, cleanDecisionReason || 'Approved by Director of Finance', requestId]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'refund_requests',
+        recordId: requestId,
+        oldValue: { status: reqRow.status },
+        newValue: {
+          status: 'approved',
+          approved_by: actorId,
+          is_exceptional: exceptionalFlag,
+          decision_reason: cleanDecisionReason || 'Approved by Director of Finance',
+          mfa_verified_via: mfaRes.verifiedVia,
+          ...requestMeta,
+        },
+        reason: `Director of Finance approved refund request ${reqRow.request_no}`,
+      },
+      conn
+    );
+  });
+  } catch (err) {
+    await mfaService.persistPostRollbackChallengeOutcome(err);
+    throw err;
+  }
+
+  return getRefundRequestDetail(requestId);
+}
+
+/**
+ * Stage B (Reject): Director-of-Finance-only rejection with mandatory TOTP step-up.
+ */
+async function rejectRefundRequest({
+  requestId,
+  decisionReason,
+  challengeToken = null,
+  totpCode = null,
+  recoveryCode = null,
+  actorId,
+  requestMeta = {},
+}) {
+  if (!decisionReason || String(decisionReason).trim().length < 3) {
+    throw new AppError(400, 'A mandatory rejection reason (3+ characters) is required.', 'VALIDATION_ERROR');
+  }
+
+  try {
+  await withTransaction(async (conn) => {
+    await assertDirectorOfFinanceTx(conn, actorId);
+
+    const [rows] = await conn.execute(`SELECT * FROM refund_requests WHERE id = ? FOR UPDATE`, [requestId]);
+    if (rows.length === 0) throw new AppError(404, 'Refund request not found.', 'REFUND_REQUEST_NOT_FOUND');
+    const reqRow = rows[0];
+    if (reqRow.status !== 'pending_approval') {
+      throw new AppError(409, `Cannot reject a "${reqRow.status}" refund request.`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (Number(reqRow.requested_by) === Number(actorId)) {
+      throw new AppError(403, 'Users cannot decide their own refund request.', 'SELF_APPROVAL_FORBIDDEN');
+    }
+
+    const mfaRes = await mfaService.verifyAndConsumeChallengeTx(conn, {
+      challengeToken,
+      totpCode,
+      recoveryCode,
+      userId: actorId,
+      purpose: 'refund_reject',
+      entityTable: 'refund_requests',
+      entityId: requestId,
+      intendedAction: 'reject',
+      requestMeta,
+    });
+
+    const cleanReason = String(decisionReason).trim().slice(0, 500);
+    await conn.execute(
+      `UPDATE refund_requests
+       SET status = 'rejected',
+           approved_by = ?,
+           approved_at = NOW(),
+           decision_reason = ?
+       WHERE id = ?`,
+      [actorId, cleanReason, requestId]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'refund_requests',
+        recordId: requestId,
+        oldValue: { status: reqRow.status },
+        newValue: {
+          status: 'rejected',
+          approved_by: actorId,
+          decision_reason: cleanReason,
+          mfa_verified_via: mfaRes.verifiedVia,
+          ...requestMeta,
+        },
+        reason: `Director of Finance rejected refund request ${reqRow.request_no}: ${cleanReason}`,
+      },
+      conn
+    );
+  });
+  } catch (err) {
+    await mfaService.persistPostRollbackChallengeOutcome(err);
+    throw err;
+  }
+
+  return getRefundRequestDetail(requestId);
+}
+
+/**
+ * Cancel a pending refund request (by requester, Director of Finance, or Admin).
+ */
+async function cancelRefundRequest({ requestId, reason, actorId, actorRoles = [], requestMeta = {} }) {
+  if (!reason || String(reason).trim().length < 3) {
+    throw new AppError(400, 'A mandatory cancellation reason (3+ characters) is required.', 'VALIDATION_ERROR');
+  }
+
+  await withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM refund_requests WHERE id = ? FOR UPDATE`, [requestId]);
+    if (rows.length === 0) throw new AppError(404, 'Refund request not found.', 'REFUND_REQUEST_NOT_FOUND');
+    const reqRow = rows[0];
+    if (reqRow.status !== 'pending_approval') {
+      throw new AppError(409, `Cannot cancel a "${reqRow.status}" refund request.`, 'INVALID_STATUS_TRANSITION');
+    }
+
+    const normalizedRoles = new Set((actorRoles || []).map((r) => String(r).toLowerCase()));
+    const isPrivileged = normalizedRoles.has('director_of_finance') || normalizedRoles.has('admin');
+    if (Number(reqRow.requested_by) !== Number(actorId) && !isPrivileged) {
+      throw new AppError(403, 'Only the requester or Director of Finance may cancel this refund request.', 'FORBIDDEN');
+    }
+
+    const cleanReason = String(reason).trim().slice(0, 255);
+    await conn.execute(
+      `UPDATE refund_requests
+       SET status = 'cancelled',
+           cancelled_by = ?,
+           cancelled_at = NOW(),
+           cancellation_reason = ?
+       WHERE id = ?`,
+      [actorId, cleanReason, requestId]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'refund_requests',
+        recordId: requestId,
+        oldValue: { status: reqRow.status },
+        newValue: { status: 'cancelled', cancelled_by: actorId, cancellation_reason: cleanReason, ...requestMeta },
+        reason: `Cancelled refund request ${reqRow.request_no}: ${cleanReason}`,
+      },
+      conn
+    );
+  });
+
+  return getRefundRequestDetail(requestId);
+}
+
+/**
+ * Stage C: Execute an approved refund request atomically under row locks.
+ */
+async function executeApprovedRefundRequest({ requestId, actorId, requestMeta = {} }) {
+  const { invoiceId, refundPaymentId } = await withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM refund_requests WHERE id = ? FOR UPDATE`, [requestId]);
+    if (rows.length === 0) throw new AppError(404, 'Refund request not found.', 'REFUND_REQUEST_NOT_FOUND');
+    const reqRow = rows[0];
+    if (reqRow.status === 'executed' || reqRow.executed_payment_id) {
+      throw new AppError(409, 'Refund request has already been executed.', 'REFUND_ALREADY_EXECUTED');
+    }
+    if (reqRow.status !== 'approved') {
+      throw new AppError(
+        409,
+        `Refund request must be approved by the Director of Finance before execution (current status: "${reqRow.status}").`,
+        'REFUND_APPROVAL_REQUIRED'
+      );
+    }
+    if (!reqRow.approved_by || Number(reqRow.approved_by) === Number(reqRow.requested_by)) {
+      throw new AppError(403, 'Invalid independent Director approval metadata.', 'SELF_APPROVAL_FORBIDDEN');
+    }
+    await assertDirectorOfFinanceTx(conn, reqRow.approved_by);
+
+    const reqRefundCents = toCents(reqRow.requested_amount);
+    const { orig, inv } = await assertPaymentRefundEligibleTx(conn, reqRow.payment_id, reqRefundCents, {
+      includePendingReserve: false,
+      excludeRequestId: requestId,
+    });
 
     const shiftId = await syncOpenShiftTotalsTx(conn, {
       cashierId: actorId,
       direction: 'outflow',
-      method: refundMethod,
+      method: reqRow.refund_method,
       transactionKind: 'refund',
       amountCents: reqRefundCents,
     });
@@ -352,20 +1087,21 @@ async function refundPatientPayment({
          (invoice_id, payment_type, transaction_kind, payment_direction, shift_id, refunded_payment_id,
           payer_name, amount, method, payment_reference, notes, received_by, receipt_no, status,
           paid_at, reversal_reason, facility_id)
-       VALUES (?, ?, 'refund', 'outflow', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', NOW(), ?, NULL)`,
+       VALUES (?, ?, 'refund', 'outflow', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', NOW(), ?, ?)`,
       [
         orig.invoice_id,
         orig.payment_type || 'patient',
         shiftId,
-        paymentId,
+        reqRow.payment_id,
         orig.payer_name || 'Patient Refund',
         fromCents(reqRefundCents),
-        refundMethod,
-        orig.receipt_no || null,
-        String(reason).trim().slice(0, 255),
+        reqRow.refund_method,
+        reqRow.request_no,
+        reqRow.reason,
         actorId,
         refundReceiptNo,
-        String(reason).trim().slice(0, 255),
+        reqRow.reason,
+        reqRow.facility_id || null,
       ]
     );
 
@@ -384,22 +1120,59 @@ async function refundPatientPayment({
           : 'paid';
     await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextInvStatus, orig.invoice_id]);
 
+    await conn.execute(
+      `UPDATE refund_requests
+       SET status = 'executed',
+           executed_by = ?,
+           executed_at = NOW(),
+           executed_payment_id = ?
+       WHERE id = ?`,
+      [actorId, insRef.insertId, requestId]
+    );
+
+    await postSystemJournalByCodesTx(conn, {
+      sourceType: 'refund_executed',
+      sourceId: insRef.insertId,
+      description: `Refund ${refundReceiptNo} (${reqRow.request_no})`,
+      lines: [
+        { accountCode: orig.payment_type === 'insurance' ? '1120' : '1100', debitAmount: fromCents(reqRefundCents), creditAmount: 0, memo: reqRow.request_no },
+        { accountCode: resolvePaymentAccountCode(reqRow.refund_method), debitAmount: 0, creditAmount: fromCents(reqRefundCents), memo: refundReceiptNo },
+      ],
+      actorId,
+      requestMeta,
+    });
+
     await logAuditEvent(
       {
         userId: actorId,
         action: 'create',
         tableName: 'payments',
         recordId: insRef.insertId,
-        oldValue: { original_payment_id: paymentId, original_amount: Number(orig.amount), invoice_status: inv.status },
+        oldValue: { original_payment_id: reqRow.payment_id, original_amount: Number(orig.amount), invoice_status: inv.status },
         newValue: {
+          refund_request_id: requestId,
+          request_no: reqRow.request_no,
           refund_receipt: refundReceiptNo,
           refund_amount: fromCents(reqRefundCents),
-          method: refundMethod,
-          reason: String(reason).trim(),
+          method: reqRow.refund_method,
+          approved_by: Number(reqRow.approved_by),
           invoice_status: nextInvStatus,
           ...requestMeta,
         },
-        reason: `Issued authorized refund ${refundReceiptNo} against ${orig.receipt_no || `#${paymentId}`}: ${String(reason).trim()}`,
+        reason: `Executed approved refund ${refundReceiptNo} (${reqRow.request_no}) against ${orig.receipt_no || `#${reqRow.payment_id}`}`,
+      },
+      conn
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'refund_requests',
+        recordId: requestId,
+        oldValue: { status: 'approved' },
+        newValue: { status: 'executed', executed_by: actorId, executed_payment_id: insRef.insertId, ...requestMeta },
+        reason: `Marked refund request ${reqRow.request_no} executed (${refundReceiptNo})`,
       },
       conn
     );
@@ -407,10 +1180,14 @@ async function refundPatientPayment({
     return { invoiceId: Number(orig.invoice_id), refundPaymentId: insRef.insertId };
   });
 
-  const detail = await getInvoiceDetail(invoiceId);
+  const [requestDetail, invoiceDetail] = await Promise.all([
+    getRefundRequestDetail(requestId),
+    getInvoiceDetail(invoiceId),
+  ]);
   return {
-    ...detail,
-    refund_payment: detail.payments.find((p) => p.id === Number(refundPaymentId)) || null,
+    refund_request: requestDetail,
+    invoice: invoiceDetail,
+    refund_payment: invoiceDetail.payments.find((p) => p.id === Number(refundPaymentId)) || null,
   };
 }
 
@@ -1125,10 +1902,20 @@ async function getExtendedReconciliationReport({ from = null, to = null, method 
 
 module.exports = {
   DEPOSIT_METHODS,
+  assertDirectorOfFinanceTx,
   recordPatientDeposit,
   listPatientDeposits,
   allocateDepositToInvoice,
   refundPatientPayment,
+  listRefundRequests,
+  getRefundRequestDetail,
+  createRefundRequest,
+  reviewRefundRequest,
+  requestRefundDecisionChallenge,
+  approveRefundRequest,
+  rejectRefundRequest,
+  cancelRefundRequest,
+  executeApprovedRefundRequest,
   openCashierShift,
   listCashierShifts,
   closeCashierShift,

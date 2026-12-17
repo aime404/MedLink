@@ -3,6 +3,7 @@ const { AppError } = require('../middleware/error.middleware');
 const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const { toCents, fromCents, generateCode, formatDateOnly } = require('../utils/money');
+const { pickPriceForTariffLevel, resolveTariffGroupFromNationality } = require('./paymentGate.service');
 
 const SERVICE_TYPES = [
   'consultation',
@@ -261,11 +262,14 @@ async function resolveEffectiveUnitPriceTx(conn, {
 }) {
   let tariffGroupId = null;
   let planId = null;
+  let tariffLevel = 1;
 
   if (visitId) {
     const [vRows] = await conn.execute(
-      `SELECT v.patient_insurance_id, vis.plan_id, ins.tariff_group_id
+      `SELECT v.patient_insurance_id, v.tariff_level, vis.plan_id, ins.tariff_group_id,
+              p.tariff_group_id AS patient_tariff_group_id, p.nationality_group
        FROM visits v
+       JOIN patients p ON p.id = v.patient_id
        LEFT JOIN visit_insurance_snapshots vis ON vis.visit_id = v.id
        LEFT JOIN patient_insurances pi ON pi.id = v.patient_insurance_id
        LEFT JOIN insurers ins ON ins.id = COALESCE(vis.insurer_id, pi.insurer_id)
@@ -274,7 +278,12 @@ async function resolveEffectiveUnitPriceTx(conn, {
       [visitId]
     );
     if (vRows.length > 0) {
-      tariffGroupId = vRows[0].tariff_group_id ? Number(vRows[0].tariff_group_id) : null;
+      tariffLevel = Number(vRows[0].tariff_level || 1);
+      tariffGroupId = vRows[0].tariff_group_id
+        ? Number(vRows[0].tariff_group_id)
+        : (vRows[0].patient_tariff_group_id
+          ? Number(vRows[0].patient_tariff_group_id)
+          : resolveTariffGroupFromNationality(vRows[0].nationality_group));
       planId = vRows[0].plan_id ? Number(vRows[0].plan_id) : null;
     }
   }
@@ -311,7 +320,7 @@ async function resolveEffectiveUnitPriceTx(conn, {
     const today = new Date().toISOString().slice(0, 10);
     if (tariffGroupId) {
       const [tgPrice] = await conn.execute(
-        `SELECT price_level1, tariff_group_id
+        `SELECT price_level1, price_level2, price_level3, tariff_group_id
          FROM service_prices
          WHERE service_id = ?
            AND tariff_group_id = ?
@@ -321,18 +330,21 @@ async function resolveEffectiveUnitPriceTx(conn, {
          LIMIT 1`,
         [serviceId, tariffGroupId, today, today]
       );
-      if (tgPrice.length > 0 && Number(tgPrice[0].price_level1) > 0) {
-        return {
-          unitPriceCents: toCents(tgPrice[0].price_level1),
-          tariffGroupId: Number(tgPrice[0].tariff_group_id),
-          ruleId: null,
-          source: 'service_tariff_group',
-        };
+      if (tgPrice.length > 0) {
+        const picked = pickPriceForTariffLevel(tgPrice[0], tariffLevel);
+        if (picked > 0) {
+          return {
+            unitPriceCents: toCents(picked),
+            tariffGroupId: Number(tgPrice[0].tariff_group_id),
+            ruleId: null,
+            source: 'service_tariff_group',
+          };
+        }
       }
     }
 
     const [anyPrice] = await conn.execute(
-      `SELECT price_level1, tariff_group_id
+      `SELECT price_level1, price_level2, price_level3, tariff_group_id
        FROM service_prices
        WHERE service_id = ?
          AND COALESCE(is_active, 1) = 1
@@ -345,7 +357,7 @@ async function resolveEffectiveUnitPriceTx(conn, {
     );
     if (anyPrice.length > 0) {
       return {
-        unitPriceCents: toCents(anyPrice[0].price_level1),
+        unitPriceCents: toCents(pickPriceForTariffLevel(anyPrice[0], tariffLevel)),
         tariffGroupId: Number(anyPrice[0].tariff_group_id),
         ruleId: null,
         source: 'service_tariff_default',
@@ -532,13 +544,7 @@ async function voidOrReverseBillingEventTx(
     const applyCreditCents = Math.min(creditCents, curTotalCents);
 
     if (applyCreditCents > 0) {
-      const adjNo = generateCode('ADJ');
-      await conn.execute(
-        `INSERT INTO invoice_adjustments (adjustment_no, invoice_id, adjustment_type, amount, reason, created_by)
-         VALUES (?, ?, 'credit_note', ?, ?, ?)`,
-        [adjNo, inv.id, fromCents(applyCreditCents), `Auto credit for ${ev.description}: ${reason}`, actorId]
-      );
-      const nextAdjCents = toCents(inv.adjustment_amount) + applyCreditCents;
+      const nextAdjCents = toCents(inv.adjustment_amount) - applyCreditCents;
       const nextTotalCents = Math.max(0, curTotalCents - applyCreditCents);
       // Scale insurer/patient portions proportionally if shared/insured
       const origTot = Math.max(1, curTotalCents);
@@ -547,10 +553,25 @@ async function voidOrReverseBillingEventTx(
 
       const [payAggRows] = await conn.execute(
         `SELECT COALESCE(SUM(CASE WHEN COALESCE(payment_direction,'inflow') = 'inflow' THEN amount ELSE -amount END), 0) AS paid_net
-         FROM payments WHERE invoice_id = ? AND COALESCE(status, 'recorded') = 'recorded'`,
+         FROM payments WHERE invoice_id = ? AND COALESCE(status, 'recorded') = 'recorded' FOR UPDATE`,
         [inv.id]
       );
       const paidCents = toCents(payAggRows[0]?.paid_net || 0);
+      if (paidCents > nextTotalCents) {
+        throw new AppError(
+          409,
+          `Cannot credit invoiced item because recorded payments (${fromCents(paidCents)}) exceed the adjusted invoice total (${fromCents(nextTotalCents)}). Reverse or refund excess payment first.`,
+          'ADJUSTMENT_BELOW_PAID'
+        );
+      }
+
+      const adjNo = generateCode('ADJ');
+      await conn.execute(
+        `INSERT INTO invoice_adjustments (adjustment_no, invoice_id, adjustment_type, amount, reason, created_by)
+         VALUES (?, ?, 'credit_note', ?, ?, ?)`,
+        [adjNo, inv.id, fromCents(applyCreditCents), `Auto credit for ${ev.description}: ${reason}`, actorId]
+      );
+
       const nextInvStatus =
         inv.status === 'draft'
           ? 'draft'
@@ -565,6 +586,32 @@ async function voidOrReverseBillingEventTx(
          SET adjustment_amount = ?, total_amount = ?, insurance_amount = ?, patient_amount = ?, status = ?
          WHERE id = ?`,
         [fromCents(nextAdjCents), fromCents(nextTotalCents), fromCents(nextInsCents), fromCents(nextPatCents), nextInvStatus, inv.id]
+      );
+
+      await logAuditEvent(
+        {
+          userId: actorId,
+          action: 'update',
+          tableName: 'invoices',
+          recordId: inv.id,
+          oldValue: {
+            total_amount: Number(inv.total_amount),
+            adjustment_amount: Number(inv.adjustment_amount || 0),
+            status: inv.status,
+          },
+          newValue: {
+            adjustment_no: adjNo,
+            adjustment_type: 'credit_note',
+            credited_amount: fromCents(applyCreditCents),
+            adjustment_amount: fromCents(nextAdjCents),
+            total_amount: fromCents(nextTotalCents),
+            status: nextInvStatus,
+            billing_event_id: Number(ev.id),
+            ...requestMeta,
+          },
+          reason: `Auto credit note ${adjNo} for ${ev.description}: ${reason}`,
+        },
+        conn
       );
     }
 
@@ -667,7 +714,7 @@ async function recordNursingProcedure({
 }) {
   const result = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(
-      `SELECT v.id, v.patient_id, v.status, vq.department_id
+      `SELECT v.id, v.patient_id, v.status, v.payer_type, v.patient_insurance_id, v.payment_gate_enforced, v.is_emergency_exception, vq.department_id
        FROM visits v
        LEFT JOIN visit_queues vq ON vq.visit_id = v.id
        WHERE v.id = ?
@@ -678,6 +725,31 @@ async function recordNursingProcedure({
     const visit = vRows[0];
     if (visit.status === 'cancelled') {
       throw new AppError(409, 'Cannot record nursing procedure on a cancelled visit.', 'VISIT_NOT_ACTIVE');
+    }
+    if (Number(visit.payment_gate_enforced || 0) === 1 && Number(visit.is_emergency_exception || 0) !== 1 && visit.payer_type !== 'approved_credit') {
+      if (['insurance', 'shared_payment'].includes(visit.payer_type)) {
+        const [polRows] = await conn.execute(
+          `SELECT eligibility_status, preauth_status, is_active FROM patient_insurances WHERE id = ? LIMIT 1`,
+          [visit.patient_insurance_id]
+        );
+        const pol = polRows[0];
+        if (!pol || Number(pol.is_active) !== 1 || pol.eligibility_status !== 'verified' || ['pending', 'rejected'].includes(pol.preauth_status)) {
+          throw new AppError(402, 'Insurance eligibility and authorization required before nursing procedure.', 'INSURANCE_AUTH_REQUIRED');
+        }
+      } else {
+        const [[depRow]] = await conn.execute(
+          `SELECT COALESCE(SUM(GREATEST(0, amount - allocated_amount - refunded_amount)), 0) AS avail
+           FROM patient_deposits WHERE patient_id = ? AND status = 'active'`,
+          [visit.patient_id]
+        );
+        const [[paidInv]] = await conn.execute(
+          `SELECT COUNT(*) AS cnt FROM invoices WHERE visit_id = ? AND status = 'paid'`,
+          [visitId]
+        );
+        if (toCents(depRow?.avail || 0) <= 0 && Number(paidInv?.cnt || 0) === 0) {
+          throw new AppError(402, 'Payment clearance or active deposit required before billable nursing procedure.', 'PAYMENT_CLEARANCE_REQUIRED');
+        }
+      }
     }
 
     const [sRows] = await conn.execute(

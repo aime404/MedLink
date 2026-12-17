@@ -156,6 +156,10 @@ function createMockDatabase() {
       visit_insurance_snapshots: 1,
       cashier_shifts: 1,
       patient_deposits: 1,
+      refund_requests: 1,
+      user_mfa_credentials: 1,
+      user_mfa_recovery_codes: 1,
+      mfa_challenges: 1,
       wards: 1,
       beds: 1,
       admissions: 1,
@@ -365,6 +369,11 @@ function createMockDatabase() {
     billing_events: [],
     cashier_shifts: [],
     patient_deposits: [],
+    refund_requests: [],
+    user_mfa_credentials: [],
+    user_mfa_recovery_codes: [],
+    mfa_challenges: [],
+    user_sessions: [],
     wards: [],
     beds: [],
     admissions: [],
@@ -2123,16 +2132,18 @@ function createMockDatabase() {
         patient_insurance_id: params[2] ?? null,
         service_id: params[3] ?? null,
         payer_type: params[4] || 'self_pay',
-        visit_type: params[5],
-        is_new_case: Number(params[6]),
-        status: params[7],
+        tariff_level: Number(params[5] || 1),
+        payment_gate_enforced: Number(params[6] || 0),
+        visit_type: params[7],
+        is_new_case: Number(params[8]),
+        status: params[9],
         admitted_by: null,
         admitted_at: null,
         bed_no: null,
         discharge_status: null,
         discharged_at: null,
         reopened_count: 0,
-        created_by: Number(params[8]),
+        created_by: Number(params[10]),
         created_at: new Date().toISOString(),
         facility_id: null,
       });
@@ -3687,7 +3698,7 @@ function createMockDatabase() {
       return [list.slice().sort((a, b) => b.id - a.id).slice(offset, offset + limit).map(enrichOrder)];
     }
 
-    if (sql.includes('FROM service_orders so INNER JOIN services s') && sql.includes('FOR UPDATE') && !sql.includes('AS resolved_price')) {
+    if (sql.includes('FROM service_orders so INNER JOIN services s') && sql.includes('FOR UPDATE') && !sql.includes('AS resolved_price') && !sql.includes('AS price_level1')) {
       const rows = targetState.service_orders
         .filter((so) => so.id === Number(params[0]))
         .map((so) => {
@@ -4717,8 +4728,24 @@ function createMockDatabase() {
     }
 
     // Line source locks during createInvoice / addDraftInvoiceItem
-    if (sql.includes('SELECT id, patient_id, payer_type, patient_insurance_id, status FROM visits WHERE id = ? FOR UPDATE')) {
-      return [targetState.visits.filter((v) => v.id === Number(params[0]))];
+    if (
+      sql.includes('SELECT id, patient_id, payer_type, patient_insurance_id, status FROM visits WHERE id = ? FOR UPDATE') ||
+      (sql.includes('COALESCE(v.payment_gate_enforced, 0) AS payment_gate_enforced') && sql.includes('FROM visits v') && sql.includes('WHERE v.id = ? FOR UPDATE'))
+    ) {
+      return [
+        targetState.visits
+          .filter((v) => v.id === Number(params[0]))
+          .map((v) => {
+            const p = targetState.patients.find((x) => x.id === v.patient_id) || {};
+            return {
+              ...v,
+              payment_gate_enforced: v.payment_gate_enforced ?? 0,
+              tariff_level: v.tariff_level ?? 1,
+              patient_tariff_group_id: p.tariff_group_id ?? null,
+              nationality_group: p.nationality_group ?? 'RWANDAN',
+            };
+          }),
+      ];
     }
     if (sql.includes('FROM prescription_dispensations pd INNER JOIN prescriptions pr') && sql.includes('WHERE pd.id = ? FOR UPDATE')) {
       const pd = targetState.prescription_dispensations.find((x) => x.id === Number(params[0]));
@@ -4727,16 +4754,23 @@ function createMockDatabase() {
       const dr = targetState.drugs.find((d) => d.id === pd.drug_id) || {};
       return [[{ ...pd, visit_id: pr.visit_id, unit_price: pr.unit_price, drug_name: dr.name, drug_unit: dr.unit }]];
     }
-    if (sql.includes('AS resolved_price FROM service_orders so INNER JOIN services s')) {
+    if (
+      sql.includes('AS resolved_price FROM service_orders so INNER JOIN services s') ||
+      (sql.includes('AS price_level1') && sql.includes('FROM service_orders so') && sql.includes('INNER JOIN services s'))
+    ) {
       const tgId = params[0] ? Number(params[0]) : null;
       const so = targetState.service_orders.find((x) => x.id === Number(params[1]));
       if (!so) return [[]];
       const s = targetState.services.find((x) => x.id === so.service_id) || {};
       const matchedSp = tgId ? targetState.service_prices.find((sp) => sp.service_id === s.id && sp.tariff_group_id === tgId) : null;
+      const defaultSp = targetState.service_prices.find((sp) => sp.service_id === s.id && sp.tariff_group_id === 1);
       const anySps = targetState.service_prices.filter((sp) => sp.service_id === s.id);
       const minSp = anySps.length > 0 ? Math.min(...anySps.map((x) => Number(x.price_level1))) : 0;
-      const resolved = matchedSp ? Number(matchedSp.price_level1) : minSp || Number(so.unit_price || 0);
-      return [[{ ...so, service_name: s.name, service_type: s.service_type, rhic_code: s.rhic_code, resolved_price: resolved }]];
+      const sp = matchedSp || defaultSp;
+      const p1 = sp ? Number(sp.price_level1) : minSp || Number(so.unit_price || 0);
+      const p2 = sp ? Number(sp.price_level2 || p1) : p1;
+      const p3 = sp ? Number(sp.price_level3 || p1) : p1;
+      return [[{ ...so, service_name: s.name, service_type: s.service_type, rhic_code: s.rhic_code, resolved_price: p1, price_level1: p1, price_level2: p2, price_level3: p3 }]];
     }
     if (sql.includes('SELECT id, visit_id, status FROM consultations WHERE id = ? FOR UPDATE')) {
       return [targetState.consultations.filter((c) => c.id === Number(params[0]))];
@@ -5039,9 +5073,13 @@ function createMockDatabase() {
       const rec = targetState.payments.filter((p) => p.invoice_id === Number(params[0]) && p.status !== 'reversed');
       return [[{ paid_total: rec.reduce((s, p) => s + (p.payment_direction === 'outflow' ? -Number(p.amount || 0) : Number(p.amount || 0)), 0) }]];
     }
-    if (sql.includes('AS already_refunded FROM payments WHERE refunded_payment_id = ?')) {
+    if (sql.includes('AS already_refunded') && sql.includes('FROM payments WHERE refunded_payment_id = ?')) {
       const refs = targetState.payments.filter((p) => p.refunded_payment_id === Number(params[0]) && p.status === 'recorded' && p.transaction_kind === 'refund');
       return [[{ already_refunded: refs.reduce((s, p) => s + Number(p.amount || 0), 0) }]];
+    }
+    if (sql.includes('AS refund_cnt') && sql.includes('refunded_payment_id = ?')) {
+      const refs = targetState.payments.filter((p) => p.refunded_payment_id === Number(params[0]) && p.status === 'recorded' && p.transaction_kind === 'refund');
+      return [[{ refund_cnt: refs.length, refunded_total: refs.reduce((s, p) => s + Number(p.amount || 0), 0) }]];
     }
     if (sql.includes('SELECT COUNT(*) AS cnt FROM payments WHERE invoice_id = ?')) {
       return [[{ cnt: targetState.payments.filter((p) => p.invoice_id === Number(params[0]) && p.status !== 'reversed').length }]];
@@ -5135,6 +5173,11 @@ function createMockDatabase() {
     }
     if (sql.includes('SELECT * FROM payments WHERE id = ? FOR UPDATE')) {
       return [targetState.payments.filter((p) => p.id === Number(params[0]))];
+    }
+    if (sql.startsWith('UPDATE payments SET shift_id = ? WHERE id = ?')) {
+      const p = targetState.payments.find((x) => x.id === Number(params[1]));
+      if (p) p.shift_id = Number(params[0]);
+      return [{ affectedRows: p ? 1 : 0 }];
     }
     if (sql.startsWith("UPDATE payments SET status = 'reversed'")) {
       const p = targetState.payments.find((x) => x.id === Number(params[2]));
@@ -5284,7 +5327,35 @@ function createMockDatabase() {
     if (sql.includes('SELECT COUNT(*) AS total FROM insurance_claims ic')) {
       return [[{ total: targetState.insurance_claims.length }]];
     }
+    if (sql.includes('FROM patient_guardians') && sql.includes('WHERE guardian_user_id = ?')) {
+      const gid = Number(params[0]);
+      const rows = (targetState.patient_guardians || []).filter(
+        (g) => Number(g.guardian_user_id) === gid && g.consent_status === 'active'
+      );
+      return [rows.map((g) => ({ patient_id: g.patient_id }))];
+    }
+
     if (sql.includes('FROM insurance_claims ic INNER JOIN invoices i ON i.id = ic.invoice_id')) {
+      const enrichClaim = (c) => {
+        const i = targetState.invoices.find((x) => x.id === c.invoice_id) || {};
+        const p = targetState.patients.find((x) => x.id === c.patient_id) || {};
+        const ins = targetState.insurers.find((x) => x.id === c.insurer_id) || {};
+        const pi = c.patient_insurance_id ? targetState.patient_insurances.find((x) => x.id === c.patient_insurance_id) : null;
+        return {
+          ...c,
+          invoice_no: i.invoice_no,
+          invoice_total: i.total_amount,
+          patient_no: p.patient_no,
+          patient_name: p.full_name,
+          insurer_name: ins.name,
+          card_number: pi ? pi.card_number : null,
+          submitted_by_name: targetState.users.find((u) => u.id === c.submitted_by)?.full_name || null,
+          reviewed_by_name: c.reviewed_by ? targetState.users.find((u) => u.id === c.reviewed_by)?.full_name || null : null,
+        };
+      };
+      if (sql.includes('WHERE ic.id = ?')) {
+        return [targetState.insurance_claims.filter((c) => c.id === Number(params[0])).map(enrichClaim)];
+      }
       let list = [...targetState.insurance_claims];
       let idx = 0;
       if (sql.includes('ic.status = ?')) list = list.filter((c) => c.status === params[idx++]);
@@ -5293,23 +5364,7 @@ function createMockDatabase() {
       const limit = Number(params[idx++] || 100);
       const offset = Number(params[idx++] || 0);
       return [
-        list.slice().sort((a, b) => b.id - a.id).slice(offset, offset + limit).map((c) => {
-          const i = targetState.invoices.find((x) => x.id === c.invoice_id) || {};
-          const p = targetState.patients.find((x) => x.id === c.patient_id) || {};
-          const ins = targetState.insurers.find((x) => x.id === c.insurer_id) || {};
-          const pi = c.patient_insurance_id ? targetState.patient_insurances.find((x) => x.id === c.patient_insurance_id) : null;
-          return {
-            ...c,
-            invoice_no: i.invoice_no,
-            invoice_total: i.total_amount,
-            patient_no: p.patient_no,
-            patient_name: p.full_name,
-            insurer_name: ins.name,
-            card_number: pi ? pi.card_number : null,
-            submitted_by_name: targetState.users.find((u) => u.id === c.submitted_by)?.full_name || null,
-            reviewed_by_name: c.reviewed_by ? targetState.users.find((u) => u.id === c.reviewed_by)?.full_name || null : null,
-          };
-        }),
+        list.slice().sort((a, b) => b.id - a.id).slice(offset, offset + limit).map(enrichClaim),
       ];
     }
 
@@ -5611,11 +5666,11 @@ function createMockDatabase() {
       })];
     }
 
-    if (sql.includes('v.status, vq.department_id FROM visits v') && sql.includes('WHERE v.id = ?')) {
+    if (sql.includes('vq.department_id FROM visits v') && sql.includes('WHERE v.id = ?')) {
       const v = targetState.visits.find((x) => x.id === Number(params[0]));
       if (!v) return [[]];
       const vq = targetState.visit_queues.find((q) => q.visit_id === v.id);
-      return [[{ id: v.id, patient_id: v.patient_id, status: v.status, department_id: vq?.department_id || null }]];
+      return [[{ id: v.id, patient_id: v.patient_id, status: v.status, payment_gate_enforced: 0, department_id: vq?.department_id || null }]];
     }
     if (sql.includes('FROM services') && sql.includes('WHERE id = ? AND COALESCE(is_active, 1) = 1')) {
       const srv = targetState.services.find((s) => s.id === Number(params[0]) && (s.is_active ?? 1) === 1);
@@ -5877,6 +5932,276 @@ function createMockDatabase() {
     if (sql.includes('SELECT id, full_name FROM patients WHERE id = ? LIMIT 1')) {
       return [targetState.patients.filter((p) => p.id === Number(params[0]))];
     }
+
+    // Two-stage refund_requests + assertDirectorOfFinanceTx handlers
+    if (sql.includes("r.name = 'director_of_finance'") && sql.includes("p.permission_code = 'finance.approve'")) {
+      const hasActorFilter = sql.includes('WHERE u.id = ?');
+      const dirRoles = targetState.roles.filter((r) => r.name === 'director_of_finance').map((r) => r.id);
+      const approvePerm = targetState.permissions.find((p) => p.permission_code === 'finance.approve');
+      const matches = targetState.users
+        .filter((u) => Number(u.is_active) === 1 && (!hasActorFilter || Number(u.id) === Number(params[0])))
+        .filter((u) => {
+          const uRoles = targetState.user_roles.filter((ur) => ur.user_id === u.id && (ur.is_active === undefined || Number(ur.is_active) === 1));
+          const hasDirRole = uRoles.some((ur) => dirRoles.includes(ur.role_id));
+          if (!hasDirRole || !approvePerm) return false;
+          return uRoles.some((ur) => targetState.role_permissions.some((rp) => rp.role_id === ur.role_id && rp.permission_id === approvePerm.id));
+        })
+        .map((u) => ({ id: u.id }));
+      return [matches.slice(0, 1)];
+    }
+    if (sql.includes('SELECT COALESCE(SUM(requested_amount), 0) AS reserved_amount') && sql.includes('FROM refund_requests')) {
+      const payId = Number(params[0]);
+      const exclId = params.length > 1 ? Number(params[1]) : null;
+      const sum = targetState.refund_requests
+        .filter((r) => r.payment_id === payId && ['pending_approval', 'approved'].includes(r.status) && (!exclId || r.id !== exclId))
+        .reduce((acc, r) => acc + Number(r.requested_amount || 0), 0);
+      return [[{ reserved_amount: sum }]];
+    }
+    if (sql.includes('SELECT id, payment_id FROM refund_requests WHERE client_request_id = ?')) {
+      return [targetState.refund_requests.filter((r) => r.client_request_id && r.client_request_id === params[0]).map((r) => ({ id: r.id, payment_id: r.payment_id }))];
+    }
+    if (sql.startsWith('INSERT INTO refund_requests')) {
+      const id = targetState.nextIds.refund_requests++;
+      targetState.refund_requests.push({
+        id,
+        request_no: params[0],
+        payment_id: Number(params[1]),
+        invoice_id: Number(params[2]),
+        patient_id: Number(params[3]),
+        facility_id: params[4] || null,
+        requested_amount: Number(params[5]),
+        refund_method: params[6],
+        reason: params[7],
+        supporting_info: params[8] || null,
+        is_exceptional: Number(params[9] || 0),
+        client_request_id: params[10] || null,
+        status: 'pending_approval',
+        requested_by: Number(params[11]),
+        requested_at: new Date().toISOString(),
+        reviewed_by: null,
+        reviewed_at: null,
+        review_notes: null,
+        approved_by: null,
+        approved_at: null,
+        decision_reason: null,
+        executed_by: null,
+        executed_at: null,
+        executed_payment_id: null,
+        cancelled_by: null,
+        cancelled_at: null,
+        cancellation_reason: null,
+      });
+      return [{ insertId: id, affectedRows: 1 }];
+    }
+    if (sql.includes('FROM refund_requests WHERE id = ?')) {
+      return [targetState.refund_requests.filter((r) => r.id === Number(params[0]))];
+    }
+    // MFA & Idle Session mock handlers
+    if (sql.includes('FROM user_mfa_credentials WHERE user_id = ?')) {
+      return [targetState.user_mfa_credentials.filter((c) => Number(c.user_id) === Number(params[0]))];
+    }
+    if (sql.startsWith('INSERT INTO user_mfa_credentials')) {
+      const id = targetState.nextIds.user_mfa_credentials++;
+      targetState.user_mfa_credentials.push({
+        id,
+        user_id: Number(params[0]),
+        method: 'totp',
+        secret_ciphertext: params[1],
+        secret_iv: params[2],
+        secret_auth_tag: params[3],
+        key_version: 1,
+        status: 'pending_enrollment',
+        last_verified_step: null,
+        enrolled_at: null,
+      });
+      return [{ insertId: id, affectedRows: 1 }];
+    }
+    if (sql.startsWith('UPDATE user_mfa_credentials') && sql.includes("status = 'pending_enrollment'")) {
+      const c = targetState.user_mfa_credentials.find((x) => Number(x.user_id) === Number(params[3]));
+      if (c) {
+        c.secret_ciphertext = params[0];
+        c.secret_iv = params[1];
+        c.secret_auth_tag = params[2];
+        c.status = 'pending_enrollment';
+        c.last_verified_step = null;
+        c.enrolled_at = null;
+      }
+      return [{ affectedRows: c ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE user_mfa_credentials') && sql.includes("status = 'enabled'")) {
+      const c = targetState.user_mfa_credentials.find((x) => Number(x.user_id) === Number(params[1]));
+      if (c) {
+        c.status = 'enabled';
+        c.last_verified_step = Number(params[0]);
+        c.enrolled_at = new Date().toISOString();
+      }
+      return [{ affectedRows: c ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE user_mfa_credentials') && sql.includes('SET last_verified_step = ?')) {
+      const c = targetState.user_mfa_credentials.find((x) => Number(x.user_id) === Number(params[1]));
+      if (c) c.last_verified_step = Number(params[0]);
+      return [{ affectedRows: c ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE user_mfa_credentials') && sql.includes("status = 'disabled'")) {
+      const c = targetState.user_mfa_credentials.find((x) => Number(x.user_id) === Number(params[2]));
+      if (c) {
+        c.status = 'disabled';
+        c.disabled_by = Number(params[0]);
+        c.reset_reason = params[1];
+        c.last_verified_step = null;
+      }
+      return [{ affectedRows: c ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE users SET mfa_enabled =')) {
+      const val = sql.includes('mfa_enabled = 1') ? 1 : 0;
+      const uid = Number(params[params.length - 1]);
+      const u = targetState.users.find((x) => Number(x.id) === uid);
+      if (u) {
+        u.mfa_enabled = val;
+        if (sql.includes('token_version = token_version + 1')) u.token_version = Number(u.token_version || 1) + 1;
+      }
+      return [{ affectedRows: u ? 1 : 0 }];
+    }
+    if (sql.startsWith('DELETE FROM user_mfa_recovery_codes')) {
+      targetState.user_mfa_recovery_codes = targetState.user_mfa_recovery_codes.filter((r) => Number(r.user_id) !== Number(params[0]));
+      return [{ affectedRows: 1 }];
+    }
+    if (sql.startsWith('INSERT INTO user_mfa_recovery_codes')) {
+      const id = targetState.nextIds.user_mfa_recovery_codes++;
+      targetState.user_mfa_recovery_codes.push({ id, user_id: Number(params[0]), code_hash: params[1], used_at: null });
+      return [{ insertId: id, affectedRows: 1 }];
+    }
+    if (sql.includes('FROM user_mfa_recovery_codes') && sql.includes('COUNT(*)')) {
+      const cnt = targetState.user_mfa_recovery_codes.filter((r) => Number(r.user_id) === Number(params[0]) && !r.used_at).length;
+      return [[{ remaining_recovery_codes: cnt }]];
+    }
+    if (sql.includes('FROM user_mfa_recovery_codes WHERE user_id = ? AND code_hash = ?')) {
+      return [targetState.user_mfa_recovery_codes.filter((r) => Number(r.user_id) === Number(params[0]) && r.code_hash === params[1] && !r.used_at)];
+    }
+    if (sql.startsWith('UPDATE user_mfa_recovery_codes SET used_at = NOW()')) {
+      const r = targetState.user_mfa_recovery_codes.find((x) => x.id === Number(params[1]) && !x.used_at);
+      if (r) r.used_at = new Date().toISOString();
+      return [{ affectedRows: r ? 1 : 0 }];
+    }
+    if (sql.startsWith('INSERT INTO mfa_challenges')) {
+      const id = targetState.nextIds.mfa_challenges++;
+      const ttl = Number(params[6] || 300);
+      targetState.mfa_challenges.push({
+        id,
+        challenge_token: params[0],
+        user_id: Number(params[1]),
+        purpose: params[2],
+        entity_table: params[3] || null,
+        entity_id: params[4] !== null ? Number(params[4]) : null,
+        intended_action: params[5] || null,
+        status: 'pending',
+        attempts: 0,
+        expires_at: new Date(Date.now() + ttl * 1000).toISOString(),
+      });
+      return [{ insertId: id, affectedRows: 1 }];
+    }
+    if (sql.includes('FROM mfa_challenges WHERE challenge_token = ?')) {
+      return [targetState.mfa_challenges.filter((c) => c.challenge_token === params[0]).map((c) => ({
+        ...c,
+        is_expired: new Date(c.expires_at).getTime() <= Date.now() ? 1 : 0,
+      }))];
+    }
+    if (sql.startsWith('UPDATE mfa_challenges SET attempts =')) {
+      const c = targetState.mfa_challenges.find((x) => x.id === Number(params[2]));
+      if (c) { c.attempts = Number(params[0]); c.status = params[1]; }
+      return [{ affectedRows: c ? 1 : 0 }];
+    }
+    if (sql.startsWith("UPDATE mfa_challenges SET status = 'expired'")) {
+      const c = targetState.mfa_challenges.find((x) => x.id === Number(params[0]));
+      if (c) c.status = 'expired';
+      return [{ affectedRows: c ? 1 : 0 }];
+    }
+    if (sql.startsWith("UPDATE mfa_challenges SET status = 'consumed'")) {
+      const c = targetState.mfa_challenges.find((x) => x.id === Number(params[0]));
+      if (c) c.status = 'consumed';
+      return [{ affectedRows: c ? 1 : 0 }];
+    }
+    if (sql.startsWith('INSERT INTO user_sessions')) {
+      const idleMins = Number(params[2] || 30);
+      targetState.user_sessions.push({
+        jti: params[0],
+        user_id: Number(params[1]),
+        status: 'active',
+        idle_expires_at: new Date(Date.now() + idleMins * 60000).toISOString(),
+        absolute_expires_at: new Date(Date.now() + 8 * 3600000).toISOString(),
+      });
+      return [{ affectedRows: 1 }];
+    }
+    if (sql.includes('FROM user_sessions') && sql.includes('WHERE jti = ?')) {
+      return [targetState.user_sessions.filter((s) => s.jti === params[0]).map((s) => ({
+        ...s,
+        is_idle_expired: new Date(s.idle_expires_at).getTime() <= Date.now() ? 1 : 0,
+        is_abs_expired: new Date(s.absolute_expires_at).getTime() <= Date.now() ? 1 : 0,
+      }))];
+    }
+    if (sql.startsWith('UPDATE user_sessions') && sql.includes('SET last_activity_at = NOW()')) {
+      const s = targetState.user_sessions.find((x) => x.jti === params[1] && x.status === 'active');
+      if (s) s.idle_expires_at = new Date(Date.now() + Number(params[0] || 30) * 60000).toISOString();
+      return [{ affectedRows: s ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE user_sessions')) {
+      const key = params[0];
+      targetState.user_sessions.forEach((s) => {
+        if (s.jti === key || Number(s.user_id) === Number(key)) {
+          s.status = sql.includes('expired_idle') ? 'expired_idle' : 'revoked';
+        }
+      });
+      return [{ affectedRows: 1 }];
+    }
+
+    if (sql.includes('FROM refund_requests rr') && sql.includes('WHERE rr.id = ?')) {
+      const r = targetState.refund_requests.find((x) => x.id === Number(params[0]));
+      if (!r) return [[]];
+      const pay = targetState.payments.find((p) => p.id === r.payment_id) || {};
+      const inv = targetState.invoices.find((i) => i.id === r.invoice_id) || {};
+      const pat = targetState.patients.find((pt) => pt.id === r.patient_id) || {};
+      const reqU = targetState.users.find((u) => u.id === r.requested_by) || {};
+      const revU = targetState.users.find((u) => u.id === r.reviewed_by) || {};
+      const appU = targetState.users.find((u) => u.id === r.approved_by) || {};
+      const exeU = targetState.users.find((u) => u.id === r.executed_by) || {};
+      const ep = targetState.payments.find((p) => p.id === r.executed_payment_id) || {};
+      return [[{
+        ...r,
+        payment_receipt_no: pay.receipt_no || null,
+        payment_amount: pay.amount,
+        payment_method: pay.method || null,
+        payment_status: pay.status || null,
+        invoice_no: inv.invoice_no || null,
+        patient_no: pat.patient_no || null,
+        patient_name: pat.full_name || null,
+        requester_name: reqU.full_name || null,
+        reviewer_name: revU.full_name || null,
+        approver_name: appU.full_name || null,
+        executor_name: exeU.full_name || null,
+        executed_receipt_no: ep.receipt_no || null,
+      }]];
+    }
+    if (sql.startsWith('UPDATE refund_requests') && sql.includes("status = 'approved'")) {
+      const r = targetState.refund_requests.find((x) => x.id === Number(params[3]));
+      if (r) {
+        r.status = 'approved';
+        r.is_exceptional = Number(params[0]);
+        r.approved_by = Number(params[1]);
+        r.approved_at = new Date().toISOString();
+        r.decision_reason = params[2];
+      }
+      return [{ affectedRows: r ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE refund_requests') && sql.includes("status = 'executed'")) {
+      const r = targetState.refund_requests.find((x) => x.id === Number(params[2]));
+      if (r) {
+        r.status = 'executed';
+        r.executed_by = Number(params[0]);
+        r.executed_at = new Date().toISOString();
+        r.executed_payment_id = Number(params[1]);
+      }
+      return [{ affectedRows: r ? 1 : 0 }];
+    }
     if (sql.includes('SELECT id, patient_id FROM visits WHERE id = ? LIMIT 1') || sql.includes('SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE')) {
       return [targetState.visits.filter((v) => v.id === Number(params[0]))];
     }
@@ -6106,6 +6431,29 @@ function createMockDatabase() {
           const p = targetState.patients.find((x) => x.id === a.patient_id) || {};
           return { admission_id: a.id, visit_id: a.visit_id, discharge_financial_status: a.discharge_financial_status, patient_no: p.patient_no || null, patient_name: p.full_name || null };
         })];
+    }
+
+    if (sql.includes('SELECT visit_id FROM invoices WHERE id = ? LIMIT 1')) {
+      const inv = targetState.invoices.find((i) => i.id === Number(params[0]));
+      return [inv ? [{ visit_id: inv.visit_id }] : []];
+    }
+    if (sql.includes('SELECT tariff_group_id, nationality_group FROM patients')) {
+      return [[{ tariff_group_id: 2, nationality_group: 'RWANDAN' }]];
+    }
+    if (sql.includes('v.payment_gate_enforced, v.is_emergency_exception') && sql.includes('JOIN visits v ON v.id = o.visit_id')) {
+      return [[{ payment_gate_enforced: 0, is_emergency_exception: 0 }]];
+    }
+    if (sql.includes('SELECT id, payer_type, patient_insurance_id, payment_gate_enforced, is_emergency_exception') && sql.includes('FROM visits')) {
+      return [[{ id: 1, payment_gate_enforced: 0, is_emergency_exception: 0 }]];
+    }
+    if (sql.includes('FROM invoice_items') && sql.includes('GROUP BY item_type')) {
+      return [[]];
+    }
+    if (sql.includes('FROM chart_of_accounts WHERE account_code IN')) {
+      return [[]];
+    }
+    if (sql.includes('FROM journal_entries WHERE source_type =')) {
+      return [[]];
     }
 
     throw new Error(`Unmocked SQL query in test harness: ${sql}`);

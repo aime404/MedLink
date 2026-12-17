@@ -221,6 +221,51 @@ export async function refundPayment(paymentId, payload) {
   return res.data?.data;
 }
 
+export async function listRefundRequests(params = {}) {
+  const res = await apiClient.get('/billing/refund-requests', { params: cleanParams(params) });
+  return res.data?.data;
+}
+
+export async function getRefundRequestDetail(requestId) {
+  const res = await apiClient.get(`/billing/refund-requests/${requestId}`);
+  return res.data?.data;
+}
+
+export async function createRefundRequest(payload) {
+  const res = await apiClient.post('/billing/refund-requests', payload);
+  return res.data?.data;
+}
+
+export async function reviewRefundRequest(requestId, payload) {
+  const res = await apiClient.post(`/billing/refund-requests/${requestId}/review`, payload);
+  return res.data?.data;
+}
+
+export async function approveRefundRequest(requestId, payload = {}) {
+  const res = await apiClient.post(`/billing/refund-requests/${requestId}/approve`, payload);
+  return res.data?.data;
+}
+
+export async function requestRefundChallenge(requestId, action = 'approve') {
+  const res = await apiClient.post(`/billing/refund-requests/${requestId}/challenge`, { action });
+  return res.data?.data;
+}
+
+export async function rejectRefundRequest(requestId, payload) {
+  const res = await apiClient.post(`/billing/refund-requests/${requestId}/reject`, payload);
+  return res.data?.data;
+}
+
+export async function cancelRefundRequest(requestId, payload) {
+  const res = await apiClient.post(`/billing/refund-requests/${requestId}/cancel`, payload);
+  return res.data?.data;
+}
+
+export async function executeRefundRequest(requestId) {
+  const res = await apiClient.post(`/billing/refund-requests/${requestId}/execute`);
+  return res.data?.data;
+}
+
 export async function resubmitClaim(claimId, payload = {}) {
   const res = await apiClient.post(`/billing/claims/${claimId}/resubmit`, payload);
   return res.data?.data;

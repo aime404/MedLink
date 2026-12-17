@@ -149,10 +149,20 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
       body: { patient_id: 1, department_id: 2, visit_type: 'OPD', initial_queue_status: 'waiting_triage' },
     });
     const visitId = vRes.json.data.visit.id;
+    const vRow = ctx.mockDb.getState().visits.find((v) => v.id === visitId);
+    if (vRow) vRow.payment_gate_enforced = 0; // Test legacy non-gated post-completion billing
 
-    // Configure tariff for service 1 (FBC = 5000 RWF)
-    const tariffRes = await request(ctx.baseUrl, 'PUT', '/api/billing/tariffs', {
+    // Accountant cannot directly overwrite tariffs without Director of Finance approval
+    const blockedTariffRes = await request(ctx.baseUrl, 'PUT', '/api/billing/tariffs', {
       token: accountantToken,
+      body: { service_id: 1, tariff_group_id: 1, price_level1: 5000, price_level2: 5000, price_level3: 5000 },
+    });
+    assert.equal(blockedTariffRes.status, 403);
+    assert.equal(blockedTariffRes.json.error.code, 'DIRECTOR_APPROVAL_REQUIRED');
+
+    // Director of Finance configures tariff for service 1 (FBC = 5000 RWF)
+    const tariffRes = await request(ctx.baseUrl, 'PUT', '/api/billing/tariffs', {
+      token: financeDirToken,
       body: { service_id: 1, tariff_group_id: 1, price_level1: 5000, price_level2: 5000, price_level3: 5000 },
     });
     assert.equal(tariffRes.status, 200);
@@ -280,6 +290,8 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
       body: { patient_id: 1, department_id: 2, visit_type: 'OPD', initial_queue_status: 'waiting_triage' },
     });
     const visitId = vRes.json.data.visit.id;
+    const vRow = ctx.mockDb.getState().visits.find((v) => v.id === visitId);
+    if (vRow) vRow.payment_gate_enforced = 0; // Test legacy non-gated post-completion billing
 
     const invRes = await request(ctx.baseUrl, 'POST', '/api/billing/invoices', {
       token: accountantToken,
@@ -393,6 +405,8 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
       body: { patient_id: 1, department_id: 2, visit_type: 'OPD', payer_type: 'shared_payment', patient_insurance_id: activePolicyId, initial_queue_status: 'waiting_triage' },
     });
     const visitId = vRes.json.data.visit.id;
+    const vRow = ctx.mockDb.getState().visits.find((v) => v.id === visitId);
+    if (vRow) vRow.payment_gate_enforced = 0; // Test legacy non-gated post-completion billing
 
     // Billing against expired policy rejected (409 POLICY_EXPIRED)
     const expInv = await request(ctx.baseUrl, 'POST', '/api/billing/invoices', {

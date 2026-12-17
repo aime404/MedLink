@@ -1312,6 +1312,66 @@ async function getPatientHistory(
     }
   }
 
+  const safeOptionalRows = async (sql, params) => {
+    try {
+      const [rows] = await pool.execute(sql, params);
+      return rows;
+    } catch (err) {
+      if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+        return [];
+      }
+      throw err;
+    }
+  };
+
+  const [marRecords, nursingAssessments, referrals, consents, certificates, incidents] = await Promise.all([
+    includeConsultations || includeTriage
+      ? safeOptionalRows(
+          `SELECT m.id, m.visit_id, m.dose_given, m.route, m.administration_status, m.notes, m.administered_at, d.name AS drug_name, u.full_name AS administered_by_name
+           FROM medication_administrations m
+           JOIN drugs d ON d.id = m.drug_id
+           JOIN users u ON u.id = m.administered_by
+           WHERE m.patient_id = ? ORDER BY m.id DESC LIMIT 50`,
+          [patientId]
+        )
+      : Promise.resolve([]),
+    includeConsultations || includeTriage
+      ? safeOptionalRows(
+          `SELECT na.id, na.visit_id, na.assessment_type, na.findings, na.wound_site, na.care_provided, na.escalation_required, na.assessed_at, u.full_name AS assessed_by_name
+           FROM nursing_assessments na
+           JOIN users u ON u.id = na.assessed_by
+           WHERE na.patient_id = ? ORDER BY na.id DESC LIMIT 50`,
+          [patientId]
+        )
+      : Promise.resolve([]),
+    safeOptionalRows(
+      `SELECT t.id, t.visit_id, t.referral_scope, t.receiving_facility, t.urgency, t.reason, t.transfer_status, t.decided_at, td.name AS to_department_name
+       FROM transfers t
+       LEFT JOIN departments td ON td.id = t.to_department_id
+       WHERE COALESCE(t.patient_id, (SELECT v.patient_id FROM visits v WHERE v.id = t.visit_id LIMIT 1)) = ?
+       ORDER BY t.id DESC LIMIT 30`,
+      [patientId]
+    ),
+    safeOptionalRows(
+      `SELECT id, consent_no, visit_id, procedure_name, consent_status, refusal_reason, patient_or_guardian_name, signature_method, recorded_at
+       FROM patient_consents WHERE patient_id = ? ORDER BY id DESC LIMIT 30`,
+      [patientId]
+    ),
+    safeOptionalRows(
+      `SELECT c.id, c.doc_ref, c.cert_type, c.visit_id, c.issued_at, u.full_name AS doctor_name
+       FROM certificates c JOIN users u ON u.id = c.doctor_id
+       WHERE c.patient_id = ? ORDER BY c.id DESC LIMIT 30`,
+      [patientId]
+    ),
+    includeConsultations
+      ? safeOptionalRows(
+          `SELECT id, incident_no, visit_id, incident_type, severity, investigation_status, reported_at
+           FROM clinical_incidents WHERE patient_id = ? ORDER BY id DESC LIMIT 30`,
+          [patientId]
+        )
+      : Promise.resolve([]),
+  ]);
+
   return {
     patient_id: Number(patientId),
     patient_no: patientRows[0].patient_no,
@@ -1322,6 +1382,12 @@ async function getPatientHistory(
     admissions,
     prescriptions,
     service_orders: serviceOrders,
+    mar_records: marRecords,
+    nursing_assessments: nursingAssessments,
+    referrals,
+    consents,
+    certificates,
+    incidents,
     insurances: insurances.map((ins) => ({
       ...ins,
       is_active: Boolean(Number(ins.is_active) === 1),

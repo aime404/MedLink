@@ -3,6 +3,7 @@ const { AppError } = require('../middleware/error.middleware');
 const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const { emitBillingEventTx, voidOrReverseBillingEventTx } = require('./billingEngine.service');
+const { assertOrderClearedForServiceTx } = require('./paymentGate.service');
 
 const PRESCRIPTION_STATUSES = [
   'prescribed',
@@ -505,6 +506,8 @@ async function dispensePrescription({
       );
     }
 
+    await assertOrderClearedForServiceTx(conn, { orderType: 'prescription', orderId: prescriptionId });
+
     // 3. Enforce idempotency / duplicate submission prevention if clientRequestId supplied
     if (clientRequestId) {
       const [dupRows] = await conn.execute(
@@ -1006,8 +1009,221 @@ async function listDrugsInventory({ search = null } = {}) {
       unit: d.unit || null,
       unit_price: Number(d.unit_price || 0),
       stock_qty: Number(d.stock_qty || 0),
+      batch_number: d.batch_number || null,
+      expiry_date: d.expiry_date || null,
+      reorder_level: d.reorder_level !== undefined ? Number(d.reorder_level) : 10,
     })),
   };
+}
+
+async function listStockMovements({ drugId = null } = {}) {
+  const where = drugId ? 'WHERE m.drug_id = ?' : '';
+  const params = drugId ? [Number(drugId)] : [];
+  const [rows] = await pool.execute(
+    `SELECT m.*, d.name AS drug_name, d.code AS drug_code, u.full_name AS performed_by_name
+     FROM drug_stock_movements m
+     JOIN drugs d ON d.id = m.drug_id
+     JOIN users u ON u.id = m.performed_by
+     ${where}
+     ORDER BY m.id DESC
+     LIMIT 100`,
+    params
+  );
+  return { movements: rows };
+}
+
+async function adjustDrugStock({
+  drugId,
+  movementType = 'restock',
+  quantityDelta,
+  batchNumber = null,
+  expiryDate = null,
+  reason = null,
+  actorId,
+  req,
+}) {
+  const allowed = ['restock', 'return', 'adjustment'];
+  const delta = Number(quantityDelta);
+  if (!allowed.includes(movementType) || !Number.isInteger(delta) || delta === 0) {
+    throw new AppError(400, 'Valid movement_type and non-zero integer quantity_delta are required.', 'VALIDATION_ERROR');
+  }
+  return withTransaction(async (conn) => {
+    const [dRows] = await conn.execute(`SELECT * FROM drugs WHERE id = ? FOR UPDATE`, [drugId]);
+    if (dRows.length === 0) throw new AppError(404, 'Drug not found.', 'DRUG_NOT_FOUND');
+    const drug = dRows[0];
+    const nextQty = Number(drug.stock_qty || 0) + delta;
+    if (nextQty < 0) {
+      throw new AppError(409, 'Stock adjustment would result in negative inventory.', 'INSUFFICIENT_STOCK');
+    }
+    await conn.execute(
+      `UPDATE drugs
+       SET stock_qty = ?,
+           batch_number = COALESCE(?, batch_number),
+           expiry_date = COALESCE(?, expiry_date)
+       WHERE id = ?`,
+      [nextQty, batchNumber || null, expiryDate || null, drugId]
+    );
+    const [mov] = await conn.execute(
+      `INSERT INTO drug_stock_movements
+       (drug_id, movement_type, quantity_delta, balance_after, batch_number, expiry_date, reference_type, reason, performed_by)
+       VALUES (?, ?, ?, ?, ?, ?, 'manual_stock', ?, ?)`,
+      [drugId, movementType, delta, nextQty, batchNumber || drug.batch_number || null, expiryDate || drug.expiry_date || null, reason || null, actorId]
+    );
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'drugs',
+        recordId: drugId,
+        oldValue: { stock_qty: Number(drug.stock_qty || 0) },
+        newValue: { stock_qty: nextQty, movement_type: movementType, quantity_delta: delta, reason },
+        reason: 'Pharmacy stock adjusted',
+      },
+      conn
+    );
+    return { movement_id: mov.insertId, drug_id: Number(drugId), stock_qty: nextQty };
+  });
+}
+
+async function substitutePrescriptionDrug({
+  prescriptionId,
+  substituteDrugId,
+  reason,
+  protocolRef = null,
+  actorId,
+  req,
+}) {
+  if (!substituteDrugId || !reason || !String(reason).trim()) {
+    throw new AppError(400, 'substitute_drug_id and reason are required.', 'VALIDATION_ERROR');
+  }
+  return withTransaction(async (conn) => {
+    const [rxRows] = await conn.execute(`SELECT * FROM prescriptions WHERE id = ? FOR UPDATE`, [prescriptionId]);
+    if (rxRows.length === 0) throw new AppError(404, 'Prescription not found.', 'PRESCRIPTION_NOT_FOUND');
+    const rx = rxRows[0];
+    if (['dispensed', 'cancelled'].includes(rx.status)) {
+      throw new AppError(409, `Cannot substitute a prescription in status "${rx.status}".`, 'INVALID_STATUS_TRANSITION');
+    }
+    const [subRows] = await conn.execute(`SELECT id, name, unit_price FROM drugs WHERE id = ?`, [substituteDrugId]);
+    if (subRows.length === 0) throw new AppError(404, 'Substitute drug not found.', 'DRUG_NOT_FOUND');
+    await conn.execute(
+      `INSERT INTO prescription_substitutions
+       (prescription_id, original_drug_id, substitute_drug_id, reason, protocol_ref, substituted_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [prescriptionId, rx.drug_id, substituteDrugId, String(reason).trim(), protocolRef || null, actorId]
+    );
+    await conn.execute(
+      `UPDATE prescriptions SET drug_id = ?, unit_price = ? WHERE id = ?`,
+      [substituteDrugId, Number(subRows[0].unit_price || rx.unit_price || 0), prescriptionId]
+    );
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'prescriptions',
+        recordId: prescriptionId,
+        oldValue: { drug_id: rx.drug_id },
+        newValue: { drug_id: substituteDrugId, reason, protocol_ref: protocolRef },
+        reason: 'Pharmacist therapeutic substitution',
+      },
+      conn
+    );
+    return { prescription_id: Number(prescriptionId), original_drug_id: Number(rx.drug_id), substitute_drug_id: Number(substituteDrugId), substitute_drug_name: subRows[0].name };
+  });
+}
+
+async function createDrugInventoryItem({
+  code,
+  name,
+  unit = 'tablet',
+  unitPrice = 0,
+  stockQty = 0,
+  batchNumber = null,
+  expiryDate = null,
+  reorderLevel = 10,
+  actorId,
+  req,
+}) {
+  if (!name || !String(name).trim()) {
+    throw new AppError(400, 'Drug name is required.', 'VALIDATION_ERROR');
+  }
+  const qty = Number(stockQty || 0);
+  if (!Number.isInteger(qty) || qty < 0) {
+    throw new AppError(400, 'Opening stock_qty must be a non-negative integer.', 'VALIDATION_ERROR');
+  }
+  return withTransaction(async (conn) => {
+    const [ins] = await conn.execute(
+      `INSERT INTO drugs (code, name, unit, unit_price, stock_qty, batch_number, expiry_date, reorder_level, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      [
+        code ? String(code).trim().toUpperCase() : null,
+        String(name).trim(),
+        unit || 'tablet',
+        Number(unitPrice || 0),
+        qty,
+        batchNumber || null,
+        expiryDate || null,
+        Math.max(0, Number(reorderLevel || 10)),
+      ]
+    );
+    if (qty > 0) {
+      await conn.execute(
+        `INSERT INTO drug_stock_movements
+         (drug_id, movement_type, quantity_delta, balance_after, batch_number, expiry_date, reference_type, reason, performed_by)
+         VALUES (?, 'restock', ?, ?, ?, ?, 'opening_balance', 'Initial opening stock balance', ?)`,
+        [ins.insertId, qty, qty, batchNumber || null, expiryDate || null, actorId]
+      );
+    }
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'create',
+        tableName: 'drugs',
+        recordId: ins.insertId,
+        newValue: { code, name, unit_price: unitPrice, stock_qty: qty, batch_number: batchNumber, expiry_date: expiryDate },
+        reason: 'Pharmacy drug inventory item configured',
+      },
+      conn
+    );
+    const [rows] = await conn.execute(`SELECT * FROM drugs WHERE id = ?`, [ins.insertId]);
+    return rows[0];
+  });
+}
+
+async function updateDrugInventoryItem(drugId, payload, actorId) {
+  return withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM drugs WHERE id = ? FOR UPDATE`, [drugId]);
+    if (rows.length === 0) throw new AppError(404, 'Drug not found.', 'DRUG_NOT_FOUND');
+    const cur = rows[0];
+    await conn.execute(
+      `UPDATE drugs
+       SET name = ?, unit = ?, unit_price = ?, batch_number = ?, expiry_date = ?, reorder_level = ?, is_active = ?
+       WHERE id = ?`,
+      [
+        payload.name ? String(payload.name).trim() : cur.name,
+        payload.unit !== undefined ? payload.unit : cur.unit,
+        payload.unit_price !== undefined ? Number(payload.unit_price) : cur.unit_price,
+        payload.batch_number !== undefined ? payload.batch_number : cur.batch_number,
+        payload.expiry_date !== undefined ? payload.expiry_date : cur.expiry_date,
+        payload.reorder_level !== undefined ? Math.max(0, Number(payload.reorder_level)) : cur.reorder_level,
+        payload.is_active !== undefined ? (payload.is_active ? 1 : 0) : cur.is_active,
+        drugId,
+      ]
+    );
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'drugs',
+        recordId: drugId,
+        oldValue: { unit_price: cur.unit_price, reorder_level: cur.reorder_level, is_active: cur.is_active },
+        newValue: { unit_price: payload.unit_price ?? cur.unit_price, reorder_level: payload.reorder_level ?? cur.reorder_level },
+        reason: 'Pharmacy drug inventory item updated',
+      },
+      conn
+    );
+    const [updated] = await conn.execute(`SELECT * FROM drugs WHERE id = ?`, [drugId]);
+    return updated[0];
+  });
 }
 
 module.exports = {
@@ -1022,4 +1238,9 @@ module.exports = {
   cancelPrescriptionByPharmacist,
   listDispensations,
   listDrugsInventory,
+  listStockMovements,
+  adjustDrugStock,
+  substitutePrescriptionDrug,
+  createDrugInventoryItem,
+  updateDrugInventoryItem,
 };

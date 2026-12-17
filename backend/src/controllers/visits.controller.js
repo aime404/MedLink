@@ -264,6 +264,11 @@ async function openVisit(req, res, next) {
 
     const isNewCase = body.is_new_case === undefined ? true : Boolean(body.is_new_case);
 
+    const tariffLevelRaw = req.body?.tariff_level !== undefined ? Number(req.body.tariff_level) : 1;
+    const tariffLevel = [1, 2, 3].includes(tariffLevelRaw) ? tariffLevelRaw : 1;
+    // Stage 3 Closure: Payment gates are mandatory on every newly opened visit; staff cannot disable via API.
+    const paymentGateEnforced = true;
+
     const visit = await visitsService.openVisit({
       patientId,
       departmentId,
@@ -274,6 +279,8 @@ async function openVisit(req, res, next) {
       serviceId,
       payerType,
       patientInsuranceId,
+      tariffLevel,
+      paymentGateEnforced,
       isNewCase,
       initialQueueStatus,
       handoffNotes,

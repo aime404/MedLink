@@ -14,6 +14,9 @@ const pharmacyRoutes = require('./routes/pharmacy.routes');
 const diagnosticsRoutes = require('./routes/diagnostics.routes');
 const appointmentsRoutes = require('./routes/appointments.routes');
 const billingRoutes = require('./routes/billing.routes');
+const financeRoutes = require('./routes/finance.routes');
+const hospitalOpsRoutes = require('./routes/hospitalOps.routes');
+const facilityConfigRoutes = require('./routes/facilityConfig.routes');
 
 const app = express();
 
@@ -53,6 +56,9 @@ app.use('/api/clinical', consultationsRoutes);
 app.use('/api/pharmacy', pharmacyRoutes);
 app.use('/api/diagnostics', diagnosticsRoutes);
 app.use('/api/billing', billingRoutes);
+app.use('/api/finance', financeRoutes);
+app.use('/api/operations', hospitalOpsRoutes);
+app.use('/api/facility', facilityConfigRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

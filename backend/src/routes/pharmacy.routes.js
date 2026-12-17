@@ -60,4 +60,39 @@ router.get(
   pharmacyController.listDrugs
 );
 
+router.get(
+  '/stock-movements',
+  authenticateUser,
+  requirePermission('pharmacy.view'),
+  pharmacyController.listStockMovements
+);
+
+router.post(
+  '/drugs/:id/adjust-stock',
+  authenticateUser,
+  requirePermission('pharmacy.stock.manage'),
+  pharmacyController.adjustStock
+);
+
+router.post(
+  '/prescriptions/:id/substitute',
+  authenticateUser,
+  requirePermission('pharmacy.dispense', 'pharmacy.stock.manage'),
+  pharmacyController.substitutePrescription
+);
+
+router.post(
+  '/drugs',
+  authenticateUser,
+  requirePermission('pharmacy.stock.manage'),
+  pharmacyController.createDrug
+);
+
+router.put(
+  '/drugs/:id',
+  authenticateUser,
+  requirePermission('pharmacy.stock.manage'),
+  pharmacyController.updateDrug
+);
+
 module.exports = router;

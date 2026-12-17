@@ -245,6 +245,80 @@ async function listDrugs(req, res, next) {
   }
 }
 
+async function listStockMovements(req, res, next) {
+  try {
+    const data = await pharmacyService.listStockMovements({
+      drugId: req.query.drug_id || null,
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function adjustStock(req, res, next) {
+  try {
+    const data = await pharmacyService.adjustDrugStock({
+      drugId: Number(req.params.id),
+      movementType: req.body.movement_type || 'restock',
+      quantityDelta: req.body.quantity_delta,
+      batchNumber: req.body.batch_number,
+      expiryDate: req.body.expiry_date,
+      reason: req.body.reason,
+      actorId: req.user.id,
+      req,
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function substitutePrescription(req, res, next) {
+  try {
+    const data = await pharmacyService.substitutePrescriptionDrug({
+      prescriptionId: Number(req.params.id),
+      substituteDrugId: Number(req.body.substitute_drug_id),
+      reason: req.body.reason,
+      protocolRef: req.body.protocol_ref,
+      actorId: req.user.id,
+      req,
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function createDrug(req, res, next) {
+  try {
+    const data = await pharmacyService.createDrugInventoryItem({
+      code: req.body.code,
+      name: req.body.name,
+      unit: req.body.unit || 'tablet',
+      unitPrice: req.body.unit_price || 0,
+      stockQty: req.body.stock_qty || 0,
+      batchNumber: req.body.batch_number,
+      expiryDate: req.body.expiry_date,
+      reorderLevel: req.body.reorder_level || 10,
+      actorId: req.user.id,
+      req,
+    });
+    return res.status(201).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function updateDrug(req, res, next) {
+  try {
+    const data = await pharmacyService.updateDrugInventoryItem(Number(req.params.id), req.body, req.user.id);
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   getDashboard,
   listPrescriptions,
@@ -254,4 +328,9 @@ module.exports = {
   cancelPrescription,
   listDispensations,
   listDrugs,
+  listStockMovements,
+  adjustStock,
+  substitutePrescription,
+  createDrug,
+  updateDrug,
 };

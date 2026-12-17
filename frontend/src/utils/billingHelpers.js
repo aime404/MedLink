@@ -101,3 +101,43 @@ export function validateReasonInput(reason, label = 'Reason') {
 export function generatePaymentRequestId() {
   return `pay-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
+
+/**
+ * Normalizes backend pagination payload ({ page, limit, total, total_pages })
+ * to the flat prop contract expected by <Pagination />.
+ */
+export function extractPaginationProps(pagination = {}, defaultLimit = 20) {
+  const limit = Math.max(1, Number(pagination?.limit || defaultLimit));
+  const total = Math.max(0, Number(pagination?.total || 0));
+  const totalPages = Math.max(
+    1,
+    Number(pagination?.total_pages ?? pagination?.totalPages ?? (Math.ceil(total / limit) || 1))
+  );
+  const rawPage = Math.max(1, Number(pagination?.page || 1));
+  const page = Math.min(rawPage, totalPages);
+  return { page, limit, total, totalPages };
+}
+
+export const REFUND_REQUEST_STATUS_BADGES = {
+  pending_approval: { label: 'Pending Director Approval', tone: 'amber' },
+  approved: { label: 'Approved (Ready to Execute)', tone: 'indigo' },
+  executed: { label: 'Executed', tone: 'emerald' },
+  rejected: { label: 'Rejected', tone: 'red' },
+  cancelled: { label: 'Cancelled', tone: 'slate' },
+};
+
+/**
+ * UI-only guard mirroring backend Director-of-Finance-only refund approval policy.
+ * Finance Managers, Cashiers, and the requester cannot approve.
+ */
+export function canDirectorApproveRefundRequest(user, refundRequest) {
+  if (!user || !refundRequest || refundRequest.status !== 'pending_approval') {
+    return false;
+  }
+  const roles = Array.isArray(user.roles) ? user.roles.map((r) => String(r).trim().toLowerCase()) : [];
+  const perms = Array.isArray(user.permissions) ? user.permissions : [];
+  if (!roles.includes('director_of_finance') || !perms.includes('finance.approve')) {
+    return false;
+  }
+  return Number(refundRequest.requested_by) !== Number(user.id);
+}

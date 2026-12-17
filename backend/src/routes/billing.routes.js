@@ -4,6 +4,7 @@ const {
   requirePermission,
   requireAnyPermission,
 } = require('../middleware/auth.middleware');
+const { mfaVerifyRateLimiter } = require('../middleware/rateLimit.middleware');
 const billingController = require('../controllers/billing.controller');
 
 const router = express.Router();
@@ -57,7 +58,7 @@ router.put(
 router.get(
   '/insurance-catalog',
   authenticateUser,
-  requireAnyPermission('insurance.view', 'finance.invoices.view', 'finance.invoices.create', 'billing.manage'),
+  requireAnyPermission('insurance.view', 'patients.insurance.manage', 'finance.invoices.view', 'finance.invoices.create', 'billing.manage'),
   billingController.listInsuranceCatalog
 );
 
@@ -243,8 +244,73 @@ router.post(
 router.post(
   '/payments/:id/refund',
   authenticateUser,
-  requireAnyPermission('finance.refunds.manage', 'finance.approve', 'billing.manage'),
   billingController.refundPayment
+);
+
+// Two-stage refund requests & Director-of-Finance-only approval workflow
+router.get(
+  '/refund-requests',
+  authenticateUser,
+  requireAnyPermission('finance.invoices.view', 'finance.payments.collect', 'finance.refunds.manage', 'finance.approve'),
+  billingController.listRefundRequests
+);
+
+router.get(
+  '/refund-requests/:id',
+  authenticateUser,
+  requireAnyPermission('finance.invoices.view', 'finance.payments.collect', 'finance.refunds.manage', 'finance.approve'),
+  billingController.getRefundRequestDetail
+);
+
+router.post(
+  '/refund-requests',
+  authenticateUser,
+  requireAnyPermission('finance.payments.collect', 'finance.refunds.manage', 'finance.approve'),
+  billingController.createRefundRequest
+);
+
+router.post(
+  '/refund-requests/:id/review',
+  authenticateUser,
+  requireAnyPermission('finance.invoices.view', 'finance.refunds.manage', 'finance.approve'),
+  billingController.reviewRefundRequest
+);
+
+router.post(
+  '/refund-requests/:id/challenge',
+  authenticateUser,
+  requirePermission('finance.approve'),
+  billingController.requestRefundChallenge
+);
+
+router.post(
+  '/refund-requests/:id/approve',
+  authenticateUser,
+  requirePermission('finance.approve'),
+  mfaVerifyRateLimiter,
+  billingController.approveRefundRequest
+);
+
+router.post(
+  '/refund-requests/:id/reject',
+  authenticateUser,
+  requirePermission('finance.approve'),
+  mfaVerifyRateLimiter,
+  billingController.rejectRefundRequest
+);
+
+router.post(
+  '/refund-requests/:id/cancel',
+  authenticateUser,
+  requireAnyPermission('finance.payments.collect', 'finance.refunds.manage', 'finance.approve'),
+  billingController.cancelRefundRequest
+);
+
+router.post(
+  '/refund-requests/:id/execute',
+  authenticateUser,
+  requireAnyPermission('finance.payments.collect', 'finance.refunds.manage', 'finance.approve'),
+  billingController.executeRefundRequest
 );
 
 // Patient advance deposits & invoice allocations

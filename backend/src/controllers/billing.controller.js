@@ -147,6 +147,14 @@ async function listVisitBillingEvents(req, res, next) {
 
 async function upsertTariff(req, res, next) {
   try {
+    const roles = Array.isArray(req.user?.roles) ? req.user.roles : [];
+    if (!roles.includes('admin') && !roles.includes('director_of_finance')) {
+      throw new AppError(
+        403,
+        'Tariff price changes require Director of Finance approval. Submit a tariff change request via POST /api/finance/tariff-requests.',
+        'DIRECTOR_APPROVAL_REQUIRED'
+      );
+    }
     const serviceId = parsePositiveInt(req.body?.service_id);
     const tariffGroupId = parsePositiveInt(req.body?.tariff_group_id);
     if (!serviceId || !tariffGroupId) {
@@ -1091,7 +1099,17 @@ async function getClaimDetail(req, res, next) {
   try {
     const claimId = parsePositiveInt(req.params.id);
     if (!claimId) throw new AppError(400, 'Invalid claim ID.', 'VALIDATION_ERROR');
-    const data = await billingService.getClaimDetail(claimId);
+    // Derive ownership strictly from authenticated server-side identity, never user-supplied query/body params
+    const hasServerPatientId =
+      req.user && req.user.patient_id !== undefined && req.user.patient_id !== null && String(req.user.patient_id).trim() !== '';
+    const expectedPatientId = hasServerPatientId ? parsePositiveInt(req.user.patient_id) : null;
+    if (hasServerPatientId && !expectedPatientId) {
+      throw new AppError(403, 'Authenticated patient identity is invalid.', 'PATIENT_CLAIM_MISMATCH');
+    }
+    const data = await billingService.getClaimDetail(claimId, {
+      expectedPatientId,
+      actorUser: req.user || null,
+    });
     return res.status(200).json({ success: true, data });
   } catch (err) {
     return next(err);
@@ -1220,26 +1238,212 @@ async function allocateDeposit(req, res, next) {
 }
 
 async function refundPayment(req, res, next) {
+  return next(
+    new AppError(
+      403,
+      'Direct unapproved refunds are disabled. Submit a refund request, obtain Director of Finance approval, and execute via /api/billing/refund-requests/:id/execute.',
+      'REFUND_APPROVAL_REQUIRED'
+    )
+  );
+}
+
+async function listRefundRequests(req, res, next) {
   try {
-    const paymentId = parsePositiveInt(req.params.id);
-    if (!paymentId) throw new AppError(400, 'Invalid payment ID.', 'VALIDATION_ERROR');
+    const status = req.query.status
+      ? validateEnum(req.query.status, ['pending_approval', 'approved', 'rejected', 'executed', 'cancelled'])
+      : null;
+    if (req.query.status && !status) throw new AppError(400, 'Invalid refund request status filter.', 'VALIDATION_ERROR');
+    const paymentId = req.query.payment_id ? parsePositiveInt(req.query.payment_id) : null;
+    const invoiceId = req.query.invoice_id ? parsePositiveInt(req.query.invoice_id) : null;
+    const patientId = req.query.patient_id ? parsePositiveInt(req.query.patient_id) : null;
+    if ((req.query.payment_id && !paymentId) || (req.query.invoice_id && !invoiceId) || (req.query.patient_id && !patientId)) {
+      throw new AppError(400, 'Invalid filter ID.', 'VALIDATION_ERROR');
+    }
+    const data = await financeOpsService.listRefundRequests({
+      status,
+      paymentId,
+      invoiceId,
+      patientId,
+      limit: req.query.limit,
+      offset: req.query.offset,
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function getRefundRequestDetail(req, res, next) {
+  try {
+    const requestId = parsePositiveInt(req.params.id);
+    if (!requestId) throw new AppError(400, 'Invalid refund request ID.', 'VALIDATION_ERROR');
+    const refund_request = await financeOpsService.getRefundRequestDetail(requestId);
+    return res.status(200).json({ success: true, data: { refund_request } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function createRefundRequest(req, res, next) {
+  try {
     const body = req.body || {};
+    const paymentId = parsePositiveInt(body.payment_id);
+    if (!paymentId) throw new AppError(400, 'Valid payment_id is required.', 'VALIDATION_ERROR');
+    const invoiceId = body.invoice_id ? parsePositiveInt(body.invoice_id) : null;
+    const patientId = body.patient_id ? parsePositiveInt(body.patient_id) : null;
+    if ((body.invoice_id && !invoiceId) || (body.patient_id && !patientId)) {
+      throw new AppError(400, 'Invalid invoice_id or patient_id.', 'VALIDATION_ERROR');
+    }
     const reason = sanitizeString(body.reason, { maxLength: 255 });
     if (!reason || reason.length < 3) {
       throw new AppError(400, 'A mandatory refund reason (3–255 characters) is required.', 'VALIDATION_ERROR');
     }
     const amtCheck = parseOptionalMoney(body.amount, { allowZero: false, allowNull: true });
-    if (!amtCheck.valid) throw new AppError(400, 'Invalid refund amount.', 'VALIDATION_ERROR');
+    if (!amtCheck.valid) throw new AppError(400, 'Invalid requested refund amount.', 'VALIDATION_ERROR');
     let method = null;
     if (body.method) {
       method = validateEnum(body.method, financeOpsService.DEPOSIT_METHODS);
       if (!method) throw new AppError(400, 'Invalid refund method.', 'VALIDATION_ERROR');
     }
-    const data = await financeOpsService.refundPatientPayment({
+    const supportingInfo = body.supporting_info ? sanitizeString(body.supporting_info, { maxLength: 2000 }) : null;
+    const clientRequestId = body.client_request_id ? sanitizeString(body.client_request_id, { maxLength: 64 }) : null;
+
+    const refund_request = await financeOpsService.createRefundRequest({
       paymentId,
+      invoiceId,
+      patientId,
       amount: amtCheck.value,
       method,
       reason,
+      supportingInfo,
+      isExceptional: Boolean(body.is_exceptional),
+      clientRequestId,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(201).json({ success: true, data: { refund_request } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function reviewRefundRequest(req, res, next) {
+  try {
+    const requestId = parsePositiveInt(req.params.id);
+    if (!requestId) throw new AppError(400, 'Invalid refund request ID.', 'VALIDATION_ERROR');
+    const reviewNotes = sanitizeString(req.body?.review_notes, { maxLength: 500 });
+    if (!reviewNotes || reviewNotes.length < 3) {
+      throw new AppError(400, 'Review notes (3–500 characters) are required.', 'VALIDATION_ERROR');
+    }
+    const refund_request = await financeOpsService.reviewRefundRequest({
+      requestId,
+      reviewNotes,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data: { refund_request } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function requestRefundChallenge(req, res, next) {
+  try {
+    const requestId = parsePositiveInt(req.params.id);
+    if (!requestId) throw new AppError(400, 'Invalid refund request ID.', 'VALIDATION_ERROR');
+    const action = validateEnum(req.body?.action || 'approve', ['approve', 'reject']);
+    if (!action) throw new AppError(400, 'Invalid challenge action.', 'VALIDATION_ERROR');
+    const data = await financeOpsService.requestRefundDecisionChallenge({
+      requestId,
+      action,
+      actorId: req.user.id,
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function approveRefundRequest(req, res, next) {
+  try {
+    const requestId = parsePositiveInt(req.params.id);
+    if (!requestId) throw new AppError(400, 'Invalid refund request ID.', 'VALIDATION_ERROR');
+    const body = req.body || {};
+    const decisionReason = body.decision_reason ? sanitizeString(body.decision_reason, { maxLength: 500 }) : null;
+    const isExceptional = body.is_exceptional !== undefined ? Boolean(body.is_exceptional) : null;
+    const challengeToken = body.challenge_token ? sanitizeString(body.challenge_token, { maxLength: 128 }) : null;
+    const totpCode = body.totp_code ? sanitizeString(body.totp_code, { maxLength: 16 }) : null;
+    const recoveryCode = body.recovery_code ? sanitizeString(body.recovery_code, { maxLength: 32 }) : null;
+    const refund_request = await financeOpsService.approveRefundRequest({
+      requestId,
+      decisionReason,
+      isExceptional,
+      challengeToken,
+      totpCode,
+      recoveryCode,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data: { refund_request } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function rejectRefundRequest(req, res, next) {
+  try {
+    const requestId = parsePositiveInt(req.params.id);
+    if (!requestId) throw new AppError(400, 'Invalid refund request ID.', 'VALIDATION_ERROR');
+    const body = req.body || {};
+    const decisionReason = sanitizeString(body.decision_reason, { maxLength: 500 });
+    if (!decisionReason || decisionReason.length < 3) {
+      throw new AppError(400, 'A mandatory rejection reason (3–500 characters) is required.', 'VALIDATION_ERROR');
+    }
+    const challengeToken = body.challenge_token ? sanitizeString(body.challenge_token, { maxLength: 128 }) : null;
+    const totpCode = body.totp_code ? sanitizeString(body.totp_code, { maxLength: 16 }) : null;
+    const recoveryCode = body.recovery_code ? sanitizeString(body.recovery_code, { maxLength: 32 }) : null;
+    const refund_request = await financeOpsService.rejectRefundRequest({
+      requestId,
+      decisionReason,
+      challengeToken,
+      totpCode,
+      recoveryCode,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data: { refund_request } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function cancelRefundRequest(req, res, next) {
+  try {
+    const requestId = parsePositiveInt(req.params.id);
+    if (!requestId) throw new AppError(400, 'Invalid refund request ID.', 'VALIDATION_ERROR');
+    const reason = sanitizeString(req.body?.reason, { maxLength: 255 });
+    if (!reason || reason.length < 3) {
+      throw new AppError(400, 'A mandatory cancellation reason (3–255 characters) is required.', 'VALIDATION_ERROR');
+    }
+    const refund_request = await financeOpsService.cancelRefundRequest({
+      requestId,
+      reason,
+      actorId: req.user.id,
+      actorRoles: req.user.roles || [],
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data: { refund_request } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function executeRefundRequest(req, res, next) {
+  try {
+    const requestId = parsePositiveInt(req.params.id);
+    if (!requestId) throw new AppError(400, 'Invalid refund request ID.', 'VALIDATION_ERROR');
+    const data = await financeOpsService.executeApprovedRefundRequest({
+      requestId,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -1504,6 +1708,15 @@ module.exports = {
   recordPayment,
   reversePayment,
   refundPayment,
+  listRefundRequests,
+  getRefundRequestDetail,
+  createRefundRequest,
+  reviewRefundRequest,
+  requestRefundChallenge,
+  approveRefundRequest,
+  rejectRefundRequest,
+  cancelRefundRequest,
+  executeRefundRequest,
   listPayments,
   listDeposits,
   recordDeposit,

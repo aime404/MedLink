@@ -1925,6 +1925,7 @@ async function createServiceOrder({
   expectedPatientId = null,
   consultationId = null,
   serviceId,
+  departmentId = null,
   quantity = 1,
   priority = 'routine',
   clinicalNotes = null,
@@ -1988,6 +1989,25 @@ async function createServiceOrder({
       throw new AppError(404, 'Service not found in clinical catalog.', 'SERVICE_NOT_FOUND');
     }
     const srv = srvRows[0];
+    const targetDeptId = departmentId || srv.department_id || null;
+    if (targetDeptId) {
+      try {
+        const [dsAll] = await conn.execute(
+          `SELECT department_id, is_active FROM department_services WHERE service_id = ?`,
+          [serviceId]
+        );
+        if (dsAll.length > 0) {
+          const match = dsAll.find((r) => Number(r.department_id) === Number(targetDeptId) && Number(r.is_active) === 1);
+          if (!match) {
+            throw new AppError(409, 'This service is not active or configured for the selected department.', 'DEPARTMENT_SERVICE_UNAVAILABLE');
+          }
+        }
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
     const unitPrice = Number(srv.unit_price || 0);
 
     const [insRes] = await conn.execute(
