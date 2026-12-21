@@ -160,18 +160,26 @@ async function upsertTariff(req, res, next) {
     if (!serviceId || !tariffGroupId) {
       throw new AppError(400, 'Valid service_id and tariff_group_id are required.', 'VALIDATION_ERROR');
     }
-    const p1 = parseOptionalMoney(req.body?.price_level1, { allowZero: true });
-    const p2 = parseOptionalMoney(req.body?.price_level2, { allowZero: true });
-    const p3 = parseOptionalMoney(req.body?.price_level3, { allowZero: true });
+    const hasP1 = req.body?.price_level1 !== undefined && req.body?.price_level1 !== null && String(req.body.price_level1).trim() !== '';
+    const hasP2 = req.body?.price_level2 !== undefined && req.body?.price_level2 !== null && String(req.body.price_level2).trim() !== '';
+    const hasP3 = req.body?.price_level3 !== undefined && req.body?.price_level3 !== null && String(req.body.price_level3).trim() !== '';
+    const p1 = hasP1 ? parseOptionalMoney(req.body.price_level1, { allowZero: true }) : { valid: true, value: undefined };
+    const p2 = hasP2 ? parseOptionalMoney(req.body.price_level2, { allowZero: true }) : { valid: true, value: undefined };
+    const p3 = hasP3 ? parseOptionalMoney(req.body.price_level3, { allowZero: true }) : { valid: true, value: undefined };
     if (!p1.valid || !p2.valid || !p3.valid) {
       throw new AppError(400, 'Tariff prices must be valid non-negative numbers.', 'VALIDATION_ERROR');
     }
+    if (p1.value === undefined && p2.value === undefined && p3.value === undefined) {
+      throw new AppError(400, 'At least one tariff price level must be provided.', 'VALIDATION_ERROR');
+    }
+    const reason = req.body?.reason ? sanitizeString(req.body.reason, { maxLength: 255 }) : null;
     const data = await billingService.upsertServiceTariff({
       serviceId,
       tariffGroupId,
       priceLevel1: p1.value,
       priceLevel2: p2.value,
       priceLevel3: p3.value,
+      reason,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -565,6 +573,85 @@ async function createInsurancePlan(req, res, next) {
   }
 }
 
+async function updateInsurancePlan(req, res, next) {
+  try {
+    const planId = parsePositiveInt(req.params.id);
+    if (!planId) throw new AppError(400, 'Invalid plan ID.', 'VALIDATION_ERROR');
+    const body = req.body || {};
+    const copay = body.default_copay_percent !== undefined ? Number(body.default_copay_percent) : undefined;
+    if (copay !== undefined && (!Number.isFinite(copay) || copay < 0 || copay > 100)) {
+      throw new AppError(400, 'default_copay_percent must be 0–100.', 'VALIDATION_ERROR');
+    }
+    const annual = body.annual_limit !== undefined ? parseOptionalMoney(body.annual_limit, { allowZero: true, allowNull: true }) : { valid: true, value: undefined };
+    const perVisit = body.per_visit_limit !== undefined ? parseOptionalMoney(body.per_visit_limit, { allowZero: true, allowNull: true }) : { valid: true, value: undefined };
+    const ded = body.deductible_amount !== undefined ? parseOptionalMoney(body.deductible_amount, { allowZero: true }) : { valid: true, value: undefined };
+    const preauthThres = body.preauth_threshold_amount !== undefined ? parseOptionalMoney(body.preauth_threshold_amount, { allowZero: true, allowNull: true }) : { valid: true, value: undefined };
+    if (!annual.valid || !perVisit.valid || !ded.valid || !preauthThres.valid) {
+      throw new AppError(400, 'Invalid monetary limits on insurance plan.', 'VALIDATION_ERROR');
+    }
+    const plan = await insuranceEngineService.updatePlan(planId, {
+      planCode: body.plan_code !== undefined ? sanitizeString(body.plan_code, { maxLength: 40 }) : undefined,
+      planName: body.plan_name !== undefined ? sanitizeString(body.plan_name, { maxLength: 120 }) : undefined,
+      schemeCategory: body.scheme_category !== undefined ? (body.scheme_category ? sanitizeString(body.scheme_category, { maxLength: 60 }) : null) : undefined,
+      defaultCopayPercent: copay,
+      annualLimit: annual.value,
+      perVisitLimit: perVisit.value,
+      deductibleAmount: ded.value,
+      requiresPreauthorization: body.requires_preauthorization !== undefined ? Boolean(body.requires_preauthorization) : undefined,
+      preauthThresholdAmount: preauthThres.value,
+      effectiveFrom: body.effective_from !== undefined ? (body.effective_from ? validateDate(body.effective_from) : null) : undefined,
+      effectiveTo: body.effective_to !== undefined ? (body.effective_to ? validateDate(body.effective_to) : null) : undefined,
+      isActive: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.json({ success: true, data: { plan } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function updateCoverageRule(req, res, next) {
+  try {
+    const ruleId = parsePositiveInt(req.params.id);
+    if (!ruleId) throw new AppError(400, 'Invalid coverage rule ID.', 'VALIDATION_ERROR');
+    const body = req.body || {};
+    const itemCategory = body.item_category !== undefined ? validateEnum(body.item_category, insuranceEngineService.RULE_CATEGORIES) : undefined;
+    if (body.item_category !== undefined && !itemCategory) throw new AppError(400, 'Invalid item_category.', 'VALIDATION_ERROR');
+    const coverageType = body.coverage_type !== undefined ? validateEnum(body.coverage_type, insuranceEngineService.COVERAGE_TYPES) : undefined;
+    if (body.coverage_type !== undefined && !coverageType) throw new AppError(400, 'Invalid coverage_type.', 'VALIDATION_ERROR');
+    const fixedAmt = body.fixed_benefit_amount !== undefined ? parseOptionalMoney(body.fixed_benefit_amount, { allowZero: true, allowNull: true }) : { valid: true, value: undefined };
+    const negTariff = body.negotiated_tariff !== undefined ? parseOptionalMoney(body.negotiated_tariff, { allowZero: true, allowNull: true }) : { valid: true, value: undefined };
+    const svcLimit = body.per_service_limit !== undefined ? parseOptionalMoney(body.per_service_limit, { allowZero: true, allowNull: true }) : { valid: true, value: undefined };
+    if (!fixedAmt.valid || !negTariff.valid || !svcLimit.valid) {
+      throw new AppError(400, 'Invalid rule monetary limits.', 'VALIDATION_ERROR');
+    }
+    const rule = await insuranceEngineService.updateCoverageRule(ruleId, {
+      itemCategory,
+      serviceId: body.service_id !== undefined ? (body.service_id ? parsePositiveInt(body.service_id) : null) : undefined,
+      drugId: body.drug_id !== undefined ? (body.drug_id ? parsePositiveInt(body.drug_id) : null) : undefined,
+      isExcluded: body.is_excluded !== undefined ? Boolean(body.is_excluded) : undefined,
+      coverageType,
+      coveragePercent: body.coverage_percent !== undefined ? (body.coverage_percent === null || body.coverage_percent === '' ? null : Number(body.coverage_percent)) : undefined,
+      copayPercent: body.copay_percent !== undefined ? (body.copay_percent === null || body.copay_percent === '' ? null : Number(body.copay_percent)) : undefined,
+      fixedBenefitAmount: fixedAmt.value,
+      negotiatedTariff: negTariff.value,
+      perServiceLimit: svcLimit.value,
+      requiresPreauthorization: body.requires_preauthorization !== undefined ? Boolean(body.requires_preauthorization) : undefined,
+      effectiveFrom: body.effective_from !== undefined ? (body.effective_from ? validateDate(body.effective_from) : null) : undefined,
+      effectiveTo: body.effective_to !== undefined ? (body.effective_to ? validateDate(body.effective_to) : null) : undefined,
+      priority: body.priority !== undefined ? parsePositiveInt(body.priority) || 100 : undefined,
+      isActive: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+      notes: body.notes !== undefined ? (body.notes ? sanitizeString(body.notes, { maxLength: 255 }) : null) : undefined,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.json({ success: true, data: { rule } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 async function createCoverageRule(req, res, next) {
   try {
     const planId = parsePositiveInt(req.params.planId);
@@ -777,6 +864,36 @@ async function createInvoice(req, res, next) {
     const issueImmediately = body.issue_immediately !== false;
     const perms = new Set(req.user?.permissions || []);
     const canDiscount = perms.has('billing.manage') || perms.has('finance.approve');
+    const canAuthorCustomInvoice = perms.has('finance.invoices.create') || perms.has('billing.manage');
+
+    let sanitizedItems = body.items;
+    if (!canAuthorCustomInvoice) {
+      const allowedCashierSources = new Set([
+        'service_order',
+        'prescription',
+        'dispensation',
+        'visit_consultation',
+        'visit_service',
+        'billing_event',
+      ]);
+      if (!Array.isArray(body.items) || body.items.length === 0) {
+        throw new AppError(400, 'Select at least one pending clinical service or prescription to invoice.', 'VALIDATION_ERROR');
+      }
+      sanitizedItems = body.items.map((it) => {
+        if (!it || !allowedCashierSources.has(it.source_type)) {
+          throw new AppError(
+            403,
+            'Cashier checkout can only invoice ordered clinical services and prescriptions at locked official tariffs.',
+            'FORBIDDEN'
+          );
+        }
+        return {
+          source_type: it.source_type,
+          source_id: it.source_id,
+          quantity: it.quantity,
+        };
+      });
+    }
 
     const data = await billingService.createInvoice({
       visitId,
@@ -784,10 +901,10 @@ async function createInvoice(req, res, next) {
       payerType,
       patientInsuranceId,
       dueDate,
-      discountAmount: discCheck.value,
+      discountAmount: canDiscount ? discCheck.value : 0,
       notes,
-      issueImmediately,
-      items: body.items,
+      issueImmediately: canAuthorCustomInvoice ? issueImmediately : true,
+      items: sanitizedItems,
       actorId: req.user.id,
       canDiscount,
       requestMeta: extractRequestMeta(req),
@@ -934,6 +1051,7 @@ async function recordPayment(req, res, next) {
       payerName,
       notes,
       clientRequestId,
+      itemAllocations: Array.isArray(body.item_allocations) ? body.item_allocations : null,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -1692,7 +1810,9 @@ module.exports = {
   updatePatientInsurance,
   listInsuranceCatalog,
   createInsurancePlan,
+  updateInsurancePlan,
   createCoverageRule,
+  updateCoverageRule,
   confirmVisitInsurance,
   previewVisitCoverage,
   autoGenerateVisitInvoice,

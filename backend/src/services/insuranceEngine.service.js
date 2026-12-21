@@ -882,6 +882,166 @@ async function previewVisitCoverageEstimate(visitId) {
   };
 }
 
+async function updatePlan(planId, {
+  planCode = undefined,
+  planName = undefined,
+  schemeCategory = undefined,
+  defaultCopayPercent = undefined,
+  annualLimit = undefined,
+  perVisitLimit = undefined,
+  deductibleAmount = undefined,
+  requiresPreauthorization = undefined,
+  preauthThresholdAmount = undefined,
+  effectiveFrom = undefined,
+  effectiveTo = undefined,
+  isActive = undefined,
+  actorId,
+  requestMeta = {},
+}) {
+  return withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM insurance_plans WHERE id = ? FOR UPDATE`, [planId]);
+    if (rows.length === 0) throw new AppError(404, 'Insurance plan not found.', 'NOT_FOUND');
+    const cur = rows[0];
+
+    const nextCode = planCode !== undefined ? String(planCode).trim() : cur.plan_code;
+    const nextName = planName !== undefined ? String(planName).trim() : cur.plan_name;
+    if (!nextCode || !nextName) throw new AppError(400, 'plan_code and plan_name cannot be empty.', 'VALIDATION_ERROR');
+
+    if (nextCode.toLowerCase() !== String(cur.plan_code).toLowerCase()) {
+      const [dup] = await conn.execute(
+        `SELECT id FROM insurance_plans WHERE insurer_id = ? AND LOWER(plan_code) = LOWER(?) AND id <> ? LIMIT 1`,
+        [cur.insurer_id, nextCode, planId]
+      );
+      if (dup.length > 0) throw new AppError(409, 'A plan with this plan_code already exists for this insurer.', 'DUPLICATE_ENTRY');
+    }
+
+    const nextCopay = defaultCopayPercent !== undefined ? Number(defaultCopayPercent) : Number(cur.default_copay_percent);
+    if (!Number.isFinite(nextCopay) || nextCopay < 0 || nextCopay > 100) {
+      throw new AppError(400, 'default_copay_percent must be 0-100.', 'VALIDATION_ERROR');
+    }
+
+    await conn.execute(
+      `UPDATE insurance_plans
+       SET plan_code = ?, plan_name = ?, scheme_category = ?, default_copay_percent = ?,
+           annual_limit = ?, per_visit_limit = ?, deductible_amount = ?,
+           requires_preauthorization = ?, preauth_threshold_amount = ?,
+           effective_from = ?, effective_to = ?, is_active = ?
+       WHERE id = ?`,
+      [
+        nextCode,
+        nextName,
+        schemeCategory !== undefined ? schemeCategory : cur.scheme_category,
+        nextCopay,
+        annualLimit !== undefined ? annualLimit : cur.annual_limit,
+        perVisitLimit !== undefined ? perVisitLimit : cur.per_visit_limit,
+        deductibleAmount !== undefined ? Number(deductibleAmount || 0) : cur.deductible_amount,
+        requiresPreauthorization !== undefined ? (requiresPreauthorization ? 1 : 0) : cur.requires_preauthorization,
+        preauthThresholdAmount !== undefined ? preauthThresholdAmount : cur.preauth_threshold_amount,
+        effectiveFrom !== undefined ? effectiveFrom : cur.effective_from,
+        effectiveTo !== undefined ? effectiveTo : cur.effective_to,
+        isActive !== undefined ? (isActive ? 1 : 0) : cur.is_active,
+        planId,
+      ]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'insurance_plans',
+        recordId: planId,
+        oldValue: { plan_code: cur.plan_code, plan_name: cur.plan_name, default_copay_percent: cur.default_copay_percent, is_active: cur.is_active },
+        newValue: { plan_code: nextCode, plan_name: nextName, default_copay_percent: nextCopay, is_active: isActive !== undefined ? Boolean(isActive) : Boolean(cur.is_active), ...requestMeta },
+        reason: `Updated insurance plan "${nextName}"`,
+      },
+      conn
+    );
+
+    const [updated] = await conn.execute(`SELECT * FROM insurance_plans WHERE id = ?`, [planId]);
+    return updated[0];
+  });
+}
+
+async function updateCoverageRule(ruleId, {
+  itemCategory = undefined,
+  serviceId = undefined,
+  drugId = undefined,
+  isExcluded = undefined,
+  coverageType = undefined,
+  coveragePercent = undefined,
+  copayPercent = undefined,
+  fixedBenefitAmount = undefined,
+  negotiatedTariff = undefined,
+  perServiceLimit = undefined,
+  requiresPreauthorization = undefined,
+  effectiveFrom = undefined,
+  effectiveTo = undefined,
+  priority = undefined,
+  isActive = undefined,
+  notes = undefined,
+  actorId,
+  requestMeta = {},
+}) {
+  return withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM insurance_coverage_rules WHERE id = ? FOR UPDATE`, [ruleId]);
+    if (rows.length === 0) throw new AppError(404, 'Coverage rule not found.', 'NOT_FOUND');
+    const cur = rows[0];
+
+    const nextCovPct = coveragePercent !== undefined ? coveragePercent : cur.coverage_percent;
+    const nextCopayPct = copayPercent !== undefined ? copayPercent : cur.copay_percent;
+    if (nextCovPct !== null && nextCovPct !== undefined && (!Number.isFinite(Number(nextCovPct)) || Number(nextCovPct) < 0 || Number(nextCovPct) > 100)) {
+      throw new AppError(400, 'coverage_percent must be 0-100.', 'VALIDATION_ERROR');
+    }
+    if (nextCopayPct !== null && nextCopayPct !== undefined && (!Number.isFinite(Number(nextCopayPct)) || Number(nextCopayPct) < 0 || Number(nextCopayPct) > 100)) {
+      throw new AppError(400, 'copay_percent must be 0-100.', 'VALIDATION_ERROR');
+    }
+
+    await conn.execute(
+      `UPDATE insurance_coverage_rules
+       SET item_category = ?, service_id = ?, drug_id = ?, is_excluded = ?, coverage_type = ?,
+           coverage_percent = ?, copay_percent = ?, fixed_benefit_amount = ?, negotiated_tariff = ?,
+           per_service_limit = ?, requires_preauthorization = ?, effective_from = ?, effective_to = ?,
+           priority = ?, is_active = ?, notes = ?
+       WHERE id = ?`,
+      [
+        itemCategory !== undefined ? itemCategory : cur.item_category,
+        serviceId !== undefined ? serviceId : cur.service_id,
+        drugId !== undefined ? drugId : cur.drug_id,
+        isExcluded !== undefined ? (isExcluded ? 1 : 0) : cur.is_excluded,
+        coverageType !== undefined ? coverageType : cur.coverage_type,
+        nextCovPct,
+        nextCopayPct,
+        fixedBenefitAmount !== undefined ? fixedBenefitAmount : cur.fixed_benefit_amount,
+        negotiatedTariff !== undefined ? negotiatedTariff : cur.negotiated_tariff,
+        perServiceLimit !== undefined ? perServiceLimit : cur.per_service_limit,
+        requiresPreauthorization !== undefined ? (requiresPreauthorization ? 1 : 0) : cur.requires_preauthorization,
+        effectiveFrom !== undefined ? effectiveFrom : cur.effective_from,
+        effectiveTo !== undefined ? effectiveTo : cur.effective_to,
+        priority !== undefined ? Number(priority) : cur.priority,
+        isActive !== undefined ? (isActive ? 1 : 0) : cur.is_active,
+        notes !== undefined ? notes : cur.notes,
+        ruleId,
+      ]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'insurance_coverage_rules',
+        recordId: ruleId,
+        oldValue: cur,
+        newValue: { item_category: itemCategory ?? cur.item_category, is_excluded: isExcluded ?? Boolean(cur.is_excluded), is_active: isActive ?? Boolean(cur.is_active), ...requestMeta },
+        reason: 'Updated insurance coverage rule',
+      },
+      conn
+    );
+
+    const [updated] = await conn.execute(`SELECT * FROM insurance_coverage_rules WHERE id = ?`, [ruleId]);
+    return updated[0];
+  });
+}
+
 module.exports = {
   SCHEME_TYPES,
   PLAN_APPROVAL_STATUSES,
@@ -892,7 +1052,9 @@ module.exports = {
   getRegulatoryFrameworkSummary,
   listInsuranceCatalog,
   createPlan,
+  updatePlan,
   createCoverageRule,
+  updateCoverageRule,
   evaluateCoverageLines,
   captureVisitInsuranceSnapshotTx,
   confirmVisitInsurance,

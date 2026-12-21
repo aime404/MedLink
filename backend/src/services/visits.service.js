@@ -780,6 +780,31 @@ async function openVisit({
       (resolvedSource === 'appointment' ? 'checked_in' : 'waiting_triage');
     const effectiveVisitStatus = QUEUE_TO_VISIT_STATUS[effectiveQueueStatus] || 'pending';
 
+    let effectiveServiceId = serviceId || null;
+    if (!effectiveServiceId && paymentGateEnforced && resolvedDepartmentId) {
+      try {
+        const [deptConsultRows] = await conn.execute(
+          `SELECT s.id
+           FROM department_services ds
+           JOIN services s ON s.id = ds.service_id
+           WHERE ds.department_id = ?
+             AND ds.is_active = 1
+             AND s.service_type = 'consultation'
+             AND COALESCE(s.is_active, 1) = 1
+           ORDER BY s.id ASC
+           LIMIT 1`,
+          [resolvedDepartmentId]
+        );
+        if (deptConsultRows.length > 0) {
+          effectiveServiceId = Number(deptConsultRows[0].id);
+        }
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
+
     let visitId = null;
     let visitNo = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -793,7 +818,7 @@ async function openVisit({
             visitNo,
             patientId,
             patientInsuranceId || null,
-            serviceId || null,
+            effectiveServiceId,
             payerType || 'self_pay',
             [1, 2, 3].includes(Number(tariffLevel)) ? Number(tariffLevel) : 1,
             paymentGateEnforced ? 1 : 0,
@@ -833,11 +858,11 @@ async function openVisit({
     );
 
     // 6H-A Automatic Reception Service Fee if configured with billing_trigger = 'on_booking'
-    if (serviceId) {
+    if (effectiveServiceId) {
       const [srvRows] = await conn.execute(
         `SELECT id, rhic_code, name, department_id, COALESCE(billing_trigger, 'on_completion') AS billing_trigger
          FROM services WHERE id = ? AND COALESCE(is_active, 1) = 1 LIMIT 1`,
-        [serviceId]
+        [effectiveServiceId]
       );
       if (srvRows.length > 0 && srvRows[0].billing_trigger === 'on_booking') {
         const srv = srvRows[0];

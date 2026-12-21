@@ -38,6 +38,12 @@ async function listDepartments(req, res, next) {
       }
     }
 
+    let facilityId = null;
+    if (req.query.facility_id !== undefined && String(req.query.facility_id).trim() !== '') {
+      facilityId = parsePositiveInt(req.query.facility_id);
+      if (!facilityId) throw new AppError(400, 'Invalid facility_id filter.', 'VALIDATION_ERROR');
+    }
+
     const perms = new Set(req.user.permissions || []);
     const includeStats = perms.has('users.view') || perms.has('reports.view');
 
@@ -45,6 +51,7 @@ async function listDepartments(req, res, next) {
       search,
       type,
       isActive,
+      facilityId,
       includeStats,
     });
 
@@ -99,9 +106,16 @@ async function createDepartment(req, res, next) {
       );
     }
 
+    let facilityId = null;
+    if (req.body?.facility_id !== undefined && req.body.facility_id !== null && String(req.body.facility_id).trim() !== '') {
+      facilityId = parsePositiveInt(req.body.facility_id);
+      if (!facilityId) throw new AppError(400, 'Invalid facility_id.', 'VALIDATION_ERROR');
+    }
+
     const department = await departmentsService.createDepartment({
       name,
       type,
+      facilityId,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -146,10 +160,20 @@ async function updateDepartment(req, res, next) {
       }
     }
 
-    if (name === undefined && type === undefined) {
+    let facilityId;
+    if (req.body?.facility_id !== undefined) {
+      if (req.body.facility_id === null || String(req.body.facility_id).trim() === '') {
+        facilityId = null;
+      } else {
+        facilityId = parsePositiveInt(req.body.facility_id);
+        if (!facilityId) throw new AppError(400, 'Invalid facility_id.', 'VALIDATION_ERROR');
+      }
+    }
+
+    if (name === undefined && type === undefined && facilityId === undefined) {
       throw new AppError(
         400,
-        'At least one updatable field (name or type) is required.',
+        'At least one updatable field (name, type, or facility_id) is required.',
         'VALIDATION_ERROR'
       );
     }
@@ -158,6 +182,7 @@ async function updateDepartment(req, res, next) {
       departmentId,
       name,
       type,
+      facilityId,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });

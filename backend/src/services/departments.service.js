@@ -5,7 +5,7 @@ const { logAuditEvent } = require('./audit.service');
 
 const DEPARTMENT_TYPES = ['clinical', 'lab', 'imaging', 'pharmacy', 'admin'];
 
-async function listDepartments({ search = null, type = null, isActive = null, includeStats = false } = {}) {
+async function listDepartments({ search = null, type = null, isActive = null, facilityId = null, includeStats = false } = {}) {
   const conditions = [];
   const params = [];
 
@@ -21,12 +21,16 @@ async function listDepartments({ search = null, type = null, isActive = null, in
     conditions.push('d.is_active = ?');
     params.push(isActive ? 1 : 0);
   }
+  if (facilityId !== null) {
+    conditions.push('d.facility_id = ?');
+    params.push(Number(facilityId));
+  }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
   if (!includeStats) {
     const [rows] = await pool.execute(
-      `SELECT d.id, d.name, d.type, d.is_active
+      `SELECT d.id, d.name, d.type, d.is_active, d.facility_id
        FROM departments d
        ${whereClause}
        ORDER BY d.name ASC`,
@@ -35,6 +39,7 @@ async function listDepartments({ search = null, type = null, isActive = null, in
 
     return rows.map((row) => ({
       id: row.id,
+      facility_id: row.facility_id ? Number(row.facility_id) : null,
       name: row.name,
       type: row.type,
       is_active: Boolean(row.is_active),
@@ -47,6 +52,7 @@ async function listDepartments({ search = null, type = null, isActive = null, in
        d.name,
        d.type,
        d.is_active,
+       d.facility_id,
        COALESCE(u_stats.staff_count, 0) AS staff_count,
        COALESCE(u_stats.active_staff_count, 0) AS active_staff_count,
        COALESCE(w_stats.ward_count, 0) AS ward_count,
@@ -80,6 +86,7 @@ async function listDepartments({ search = null, type = null, isActive = null, in
 
   return rows.map((row) => ({
     id: row.id,
+    facility_id: row.facility_id ? Number(row.facility_id) : null,
     name: row.name,
     type: row.type,
     is_active: Boolean(row.is_active),
@@ -165,8 +172,12 @@ async function getDepartmentById(departmentId) {
   };
 }
 
-async function createDepartment({ name, type, actorId, requestMeta = {} }) {
+async function createDepartment({ name, type, facilityId = null, actorId, requestMeta = {} }) {
   return withTransaction(async (conn) => {
+    if (facilityId !== null && facilityId !== undefined) {
+      const [fac] = await conn.execute(`SELECT id FROM facilities WHERE id = ? LIMIT 1`, [facilityId]);
+      if (fac.length === 0) throw new AppError(400, 'Selected facility does not exist.', 'VALIDATION_ERROR');
+    }
     const [existing] = await conn.execute(
       `SELECT id FROM departments WHERE LOWER(name) = LOWER(?) LIMIT 1`,
       [name]
@@ -175,10 +186,15 @@ async function createDepartment({ name, type, actorId, requestMeta = {} }) {
       throw new AppError(409, 'A department with this name already exists.', 'DUPLICATE_ENTRY');
     }
 
-    const [result] = await conn.execute(
-      `INSERT INTO departments (name, type, is_active) VALUES (?, ?, 1)`,
-      [name, type]
-    );
+    const [result] = facilityId !== null && facilityId !== undefined
+      ? await conn.execute(
+          `INSERT INTO departments (facility_id, name, type, is_active) VALUES (?, ?, ?, 1)`,
+          [facilityId, name, type]
+        )
+      : await conn.execute(
+          `INSERT INTO departments (name, type, is_active) VALUES (?, ?, 1)`,
+          [name, type]
+        );
 
     const createdId = result.insertId;
 
@@ -190,6 +206,7 @@ async function createDepartment({ name, type, actorId, requestMeta = {} }) {
         recordId: createdId,
         newValue: {
           id: createdId,
+          facility_id: facilityId || null,
           name,
           type,
           is_active: true,
@@ -202,6 +219,7 @@ async function createDepartment({ name, type, actorId, requestMeta = {} }) {
 
     return {
       id: createdId,
+      facility_id: facilityId ? Number(facilityId) : null,
       name,
       type,
       is_active: true,
@@ -209,15 +227,23 @@ async function createDepartment({ name, type, actorId, requestMeta = {} }) {
   });
 }
 
-async function updateDepartment({ departmentId, name, type, actorId, requestMeta = {} }) {
+async function updateDepartment({ departmentId, name, type, facilityId, actorId, requestMeta = {} }) {
   return withTransaction(async (conn) => {
-    const [rows] = await conn.execute(
-      `SELECT id, name, type, is_active
-       FROM departments
-       WHERE id = ?
-       FOR UPDATE`,
-      [departmentId]
-    );
+    const [rows] = facilityId !== undefined
+      ? await conn.execute(
+          `SELECT id, name, type, is_active, facility_id
+           FROM departments
+           WHERE id = ?
+           FOR UPDATE`,
+          [departmentId]
+        )
+      : await conn.execute(
+          `SELECT id, name, type, is_active
+           FROM departments
+           WHERE id = ?
+           FOR UPDATE`,
+          [departmentId]
+        );
 
     if (rows.length === 0) {
       throw new AppError(404, 'Department not found.', 'DEPARTMENT_NOT_FOUND');
@@ -226,6 +252,11 @@ async function updateDepartment({ departmentId, name, type, actorId, requestMeta
     const current = rows[0];
     const nextName = name !== undefined ? name : current.name;
     const nextType = type !== undefined ? type : current.type;
+    const nextFacilityId = facilityId !== undefined ? (facilityId ? Number(facilityId) : null) : (current.facility_id ?? null);
+    if (nextFacilityId !== null && nextFacilityId !== undefined) {
+      const [fac] = await conn.execute(`SELECT id FROM facilities WHERE id = ? LIMIT 1`, [nextFacilityId]);
+      if (fac.length === 0) throw new AppError(400, 'Selected facility does not exist.', 'VALIDATION_ERROR');
+    }
 
     if (nextName.toLowerCase() !== current.name.toLowerCase()) {
       const [dup] = await conn.execute(
@@ -237,10 +268,15 @@ async function updateDepartment({ departmentId, name, type, actorId, requestMeta
       }
     }
 
-    await conn.execute(
-      `UPDATE departments SET name = ?, type = ? WHERE id = ?`,
-      [nextName, nextType, departmentId]
-    );
+    await (facilityId !== undefined
+      ? conn.execute(
+          `UPDATE departments SET facility_id = ?, name = ?, type = ? WHERE id = ?`,
+          [nextFacilityId, nextName, nextType, departmentId]
+        )
+      : conn.execute(
+          `UPDATE departments SET name = ?, type = ? WHERE id = ?`,
+          [nextName, nextType, departmentId]
+        ));
 
     await logAuditEvent(
       {
@@ -249,10 +285,12 @@ async function updateDepartment({ departmentId, name, type, actorId, requestMeta
         tableName: 'departments',
         recordId: departmentId,
         oldValue: {
+          facility_id: current.facility_id,
           name: current.name,
           type: current.type,
         },
         newValue: {
+          facility_id: nextFacilityId,
           name: nextName,
           type: nextType,
           ...requestMeta,
@@ -264,6 +302,7 @@ async function updateDepartment({ departmentId, name, type, actorId, requestMeta
 
     return {
       id: current.id,
+      facility_id: nextFacilityId,
       name: nextName,
       type: nextType,
       is_active: Boolean(current.is_active),

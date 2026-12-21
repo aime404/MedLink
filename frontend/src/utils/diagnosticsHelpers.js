@@ -10,6 +10,7 @@ export const WORKFLOW_STAGE_META = {
   specimen_rejected: { label: 'Specimen Rejected', tone: 'red' },
   scheduled: { label: 'Scheduled', tone: 'blue' },
   in_progress: { label: 'In Progress', tone: 'indigo' },
+  exam_completed: { label: 'Exam Completed', tone: 'blue' },
   draft_result: { label: 'Draft Result', tone: 'indigo' },
   verified: { label: 'Verified (Pending Release)', tone: 'blue' },
   released: { label: 'Released', tone: 'emerald' },
@@ -111,4 +112,20 @@ export function validateCancelOrderForm({ mode = 'cancelled', reason }) {
     };
   }
   return { valid: true, error: null, mode, reason: trimmed };
+}
+
+export function validateDiagnosticAmendmentForm({ amendment_reason, result_text, numeric_value }) {
+  const reason = String(amendment_reason || '').trim();
+  if (reason.length < 5 || reason.length > 500) {
+    return { valid: false, error: 'Amendment reason is required (5–500 characters).' };
+  }
+  const text = String(result_text || '').trim();
+  const hasNum = numeric_value !== undefined && numeric_value !== null && String(numeric_value).trim() !== '';
+  if (hasNum && !Number.isFinite(Number(numeric_value))) {
+    return { valid: false, error: 'Amended numeric value must be a finite number.' };
+  }
+  if (!text && !hasNum) {
+    return { valid: false, error: 'Amended report must include findings or a numeric result.' };
+  }
+  return { valid: true, error: null, reason };
 }

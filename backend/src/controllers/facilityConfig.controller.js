@@ -23,6 +23,10 @@ async function upsertProfile(req, res, next) {
       defaultTariffLevel: req.body.default_tariff_level || 1,
       operatingStatus: req.body.operating_status || 'open',
       operatingHours: req.body.operating_hours,
+      admissionDepositDays: req.body.admission_deposit_days !== undefined ? req.body.admission_deposit_days : undefined,
+      admissionDepositServiceId: req.body.admission_deposit_service_id !== undefined ? req.body.admission_deposit_service_id : undefined,
+      bedTransferServiceId: req.body.bed_transfer_service_id !== undefined ? req.body.bed_transfer_service_id : undefined,
+      isActive: req.body.is_active !== undefined ? Boolean(req.body.is_active) : undefined,
       actorId: req.user.id,
     });
     res.json({ success: true, data });
@@ -203,6 +207,16 @@ async function createStaffSchedule(req, res, next) {
   }
 }
 
+async function updateStaffSchedule(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new AppError(400, 'Invalid schedule ID.', 'VALIDATION_ERROR');
+    res.json({ success: true, data: await facilityService.updateStaffSchedule(id, req.body || {}, req.user.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function listDepartmentServices(req, res, next) {
   try {
     res.json({ success: true, data: await facilityService.listDepartmentServices({ departmentId: req.query.department_id || null }) });
@@ -242,6 +256,76 @@ async function updatePaymentMethod(req, res, next) {
   }
 }
 
+async function listStores(req, res, next) {
+  try {
+    res.json({ success: true, data: await facilityService.listStores() });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createStore(req, res, next) {
+  try {
+    const b = req.body || {};
+    const data = await facilityService.createStore({
+      code: b.code,
+      name: b.name,
+      storeType: b.store_type || 'pharmacy',
+      facilityId: b.facility_id ? Number(b.facility_id) : null,
+      departmentId: b.department_id ? Number(b.department_id) : null,
+      isActive: b.is_active !== false,
+      actorId: req.user.id,
+    });
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateStore(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new AppError(400, 'Invalid store ID.', 'VALIDATION_ERROR');
+    res.json({ success: true, data: await facilityService.updateStore(id, req.body || {}, req.user.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateDepartmentService(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new AppError(400, 'Invalid mapping ID.', 'VALIDATION_ERROR');
+    res.json({ success: true, data: await facilityService.updateDepartmentService(id, req.body || {}, req.user.id) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listServicesCatalog(req, res, next) {
+  try {
+    const data = await facilityService.listServicesCatalog({
+      search: req.query.search || null,
+      serviceType: req.query.service_type || null,
+      missingPricesOnly: req.query.missing_prices_only === 'true' || req.query.missing_prices_only === '1',
+      tariffGroupId: req.query.tariff_group_id || 1,
+      page: req.query.page || 1,
+      limit: req.query.limit || 25,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listUnpricedServices(req, res, next) {
+  try {
+    res.json({ success: true, data: await facilityService.listUnpricedActiveServices({ limit: req.query.limit }) });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getProfile,
   upsertProfile,
@@ -260,8 +344,15 @@ module.exports = {
   updateStaffAssignment,
   listStaffSchedules,
   createStaffSchedule,
+  updateStaffSchedule,
   listDepartmentServices,
   upsertDepartmentService,
+  updateDepartmentService,
   listPaymentMethods,
   updatePaymentMethod,
+  listStores,
+  createStore,
+  updateStore,
+  listServicesCatalog,
+  listUnpricedServices,
 };

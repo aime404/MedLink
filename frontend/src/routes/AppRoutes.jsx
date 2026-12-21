@@ -342,7 +342,7 @@ export default function AppRoutes() {
         <Route
           path="/admin/finance"
           element={
-            <ProtectedRoute requiredPermissions={['reports.view', 'billing.manage']}>
+            <ProtectedRoute anyPermissions={['reports.view', 'finance.approve', 'billing.manage', 'finance.payments.collect']}>
               <Suspense fallback={<PageFallback />}>
                 <FinancialOverviewPage />
               </Suspense>
@@ -442,7 +442,17 @@ export default function AppRoutes() {
         <Route
           path="/operations-reports"
           element={
-            <ProtectedRoute requiredPermissions={['reports.view']}>
+            <ProtectedRoute anyPermissions={['reports.view', 'hmis.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <OperationsReportsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/operations/reports"
+          element={
+            <ProtectedRoute anyPermissions={['reports.view', 'hmis.view']}>
               <Suspense fallback={<PageFallback />}>
                 <OperationsReportsPage />
               </Suspense>

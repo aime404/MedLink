@@ -64,3 +64,20 @@ export async function listDrugsInventory(params = {}) {
   });
   return response.data?.data;
 }
+
+export async function listStockMovements(params = {}) {
+  const response = await apiClient.get('/pharmacy/stock-movements', {
+    params: cleanParams(params),
+  });
+  return response.data?.data?.movements || response.data?.data || [];
+}
+
+export async function adjustDrugStock(drugId, payload) {
+  const response = await apiClient.post(`/pharmacy/drugs/${drugId}/stock-adjust`, payload);
+  return response.data?.data;
+}
+
+export async function substitutePrescriptionDrug(prescriptionId, payload) {
+  const response = await apiClient.post(`/pharmacy/prescriptions/${prescriptionId}/substitute`, payload);
+  return response.data?.data;
+}

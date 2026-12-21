@@ -1,13 +1,17 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { BedDouble, ClipboardCheck, ArrowRightLeft, Pill, HeartPulse, LogOut } from 'lucide-react';
+import { AlertTriangle, BedDouble, ClipboardCheck, ArrowRightLeft, Pill, HeartPulse, LogOut } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { hasAnyPermission, hasPermission } from '../utils/permissions';
 import * as opsService from '../services/operationsService';
+import { getClinicalCatalogs } from '../services/consultationsService';
 
 export default function AdmissionsPage() {
   const { user } = useAuth();
   const [wardsData, setWardsData] = useState({ wards: [], beds: [] });
   const [admissions, setAdmissions] = useState([]);
+  const [admissionRequests, setAdmissionRequests] = useState([]);
+  const [requestBeds, setRequestBeds] = useState({});
+  const [drugCatalog, setDrugCatalog] = useState([]);
   const [selected, setSelected] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -22,24 +26,39 @@ export default function AdmissionsPage() {
     admission_notes: '',
   });
   const [noteForm, setNoteForm] = useState({ note_type: 'daily_round', clinical_note: '' });
-  const [transferForm, setTransferForm] = useState({ to_bed_id: '', transfer_reason: '' });
-  const [marForm, setMarForm] = useState({ drug_id: '', dose_given: '', route: 'oral', administration_status: 'administered', notes: '' });
+  const [transferForm, setTransferForm] = useState({ to_bed_id: '', transfer_reason: '', zero_charge_reason: '' });
+  const [marForm, setMarForm] = useState({ prescription_id: '', drug_id: '', dose_given: '', route: 'oral', administration_status: 'administered', notes: '' });
+  const [assessForm, setAssessForm] = useState({
+    assessment_type: 'general',
+    findings: '',
+    care_plan: '',
+    care_provided: '',
+    escalation_required: false,
+  });
+  const [dischargeReqNotes, setDischargeReqNotes] = useState('');
   const [dischargeForm, setDischargeForm] = useState({ discharge_diagnosis: '', discharge_summary: '', discharge_instructions: '' });
 
   const canCreate = hasAnyPermission(user, ['admissions.create', 'admissions.manage']);
   const canUpdate = hasAnyPermission(user, ['admissions.update', 'admissions.manage']);
+  const canDischarge = hasAnyPermission(user, ['admissions.create', 'admissions.manage', 'consultations.update']);
+  const canRequestDischarge = hasAnyPermission(user, ['admissions.create', 'admissions.manage', 'admissions.update', 'consultations.update']);
   const canMar = hasPermission(user, 'clinical.mar.record');
+  const canNursingAssess = hasAnyPermission(user, ['triage.record', 'nursing.procedures.record', 'admissions.update']);
 
   const loadAll = useCallback(async () => {
     try {
       setLoading(true);
       setError('');
-      const [wb, admList] = await Promise.all([
+      const [wb, admList, reqList, cat] = await Promise.all([
         opsService.getWardsAndBeds(),
         opsService.listAdmissions(),
+        opsService.listAdmissionRequests({ status: 'requested' }).catch(() => []),
+        getClinicalCatalogs().catch(() => ({ drugs: [] })),
       ]);
       setWardsData(wb);
       setAdmissions(admList);
+      setAdmissionRequests(reqList || []);
+      setDrugCatalog(cat?.drugs || []);
     } catch (err) {
       setError(err?.response?.data?.error?.message || 'Failed to load inpatient admissions.');
     } finally {
@@ -103,9 +122,10 @@ export default function AdmissionsPage() {
       const updated = await opsService.transferBed(selected.admission.id, {
         to_bed_id: Number(transferForm.to_bed_id),
         transfer_reason: transferForm.transfer_reason,
+        zero_charge_reason: transferForm.zero_charge_reason ? transferForm.zero_charge_reason.trim() : undefined,
       });
       setSelected(updated);
-      setTransferForm({ to_bed_id: '', transfer_reason: '' });
+      setTransferForm({ to_bed_id: '', transfer_reason: '', zero_charge_reason: '' });
       setFeedback('Patient transferred to new bed.');
       await loadAll();
     } catch (err) {
@@ -121,9 +141,11 @@ export default function AdmissionsPage() {
       await opsService.recordMar(selected.admission.visit_id, {
         ...marForm,
         admission_id: selected.admission.id,
+        prescription_id: marForm.prescription_id ? Number(marForm.prescription_id) : undefined,
         drug_id: Number(marForm.drug_id),
+        client_request_id: `mar_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       });
-      setMarForm({ drug_id: '', dose_given: '', route: 'oral', administration_status: 'administered', notes: '' });
+      setMarForm({ prescription_id: '', drug_id: '', dose_given: '', route: 'oral', administration_status: 'administered', notes: '' });
       setFeedback('Medication administration recorded.');
       await selectAdmission(selected.admission.id);
     } catch (err) {
@@ -146,6 +168,71 @@ export default function AdmissionsPage() {
     }
   }
 
+  async function handleReviewRequest(reqId, decision) {
+    try {
+      setError('');
+      setFeedback('');
+      const chosenBedId = requestBeds[reqId];
+      if (decision === 'approved' && !chosenBedId) {
+        setError('Select an available bed before approving the admission request.');
+        return;
+      }
+      const res = await opsService.reviewAdmissionRequest(reqId, {
+        decision: decision === 'approved' ? 'admitted' : 'rejected',
+        bed_id: decision === 'approved' ? Number(chosenBedId) : undefined,
+        review_notes: decision === 'approved' ? 'Approved and assigned ward bed' : 'Admission request declined',
+      });
+      setFeedback(decision === 'approved' ? 'Admission request approved and bed assigned.' : 'Admission request rejected.');
+      if (res?.admission_detail) {
+        setSelected(res.admission_detail);
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Failed to process admission request.');
+    }
+  }
+
+  async function handleRecordAssessment(e) {
+    e.preventDefault();
+    if (!selected?.admission?.visit_id) return;
+    try {
+      setError('');
+      await opsService.recordNursingAssessment(selected.admission.visit_id, {
+        ...assessForm,
+        admission_id: selected.admission.id,
+      });
+      setAssessForm({
+        assessment_type: 'general',
+        findings: '',
+        care_plan: '',
+        care_provided: '',
+        escalation_required: false,
+      });
+      setFeedback('Nursing assessment / care plan recorded.');
+      await selectAdmission(selected.admission.id);
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Failed to record nursing assessment.');
+    }
+  }
+
+  async function handleRequestDischarge(e) {
+    e.preventDefault();
+    if (!selected?.admission?.id) return;
+    try {
+      setError('');
+      const updated = await opsService.requestAdmissionDischarge(selected.admission.id, {
+        discharge_request_notes: dischargeReqNotes || 'Patient ready for discharge evaluation',
+      });
+      setSelected(updated);
+      setDischargeReqNotes('');
+      setFeedback('Inpatient discharge requested and logged for clinical & financial clearance.');
+      await loadAll();
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Failed to request discharge.');
+    }
+  }
+
+  const wardNameById = new Map((wardsData.wards || []).map((w) => [Number(w.id), w.ward_name]));
   const availableBeds = wardsData.beds.filter((b) => b.status === 'available');
 
   return (
@@ -183,6 +270,66 @@ export default function AdmissionsPage() {
         </div>
       </div>
 
+      {/* Pending Doctor Admission Requests Queue */}
+      {admissionRequests.length > 0 && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/40 overflow-hidden">
+          <div className="px-5 py-3 border-b border-amber-200 font-semibold text-amber-950 flex items-center justify-between">
+            <span>Pending Doctor Admission Requests ({admissionRequests.length})</span>
+            <span className="text-xs font-normal text-amber-800">Assign an active available ward bed to admit</span>
+          </div>
+          <div className="divide-y divide-amber-100">
+            {admissionRequests.map((req) => (
+              <div key={req.id} className="p-4 flex flex-col gap-3 md:flex-row md:items-center md:justify-between text-xs bg-white/80">
+                <div className="space-y-1">
+                  <div className="font-semibold text-slate-900 text-sm">
+                    {req.patient_name} <span className="font-mono text-xs text-slate-500">({req.patient_no})</span> · Visit {req.visit_no}
+                  </div>
+                  <div className="text-slate-700">
+                    <strong>Reason:</strong> {req.admission_reason}
+                    {req.provisional_diagnosis ? ` · Dx: ${req.provisional_diagnosis}` : ''}
+                  </div>
+                  <div className="text-slate-500">
+                    Requested by Dr. {req.requested_by_name} · Urgency: <strong className="uppercase">{req.urgency || 'routine'}</strong>
+                    {req.preferred_ward_name ? ` · Preferred Ward: ${req.preferred_ward_name}` : ''}
+                  </div>
+                </div>
+                {canCreate && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label={`Select bed for request ${req.id}`}
+                      value={requestBeds[req.id] || ''}
+                      onChange={(e) => setRequestBeds((p) => ({ ...p, [req.id]: e.target.value }))}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="">Select available bed...</option>
+                      {availableBeds.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          Bed {b.bed_number} ({wardNameById.get(Number(b.ward_id)) || `Ward #${b.ward_id}`})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => handleReviewRequest(req.id, 'approved')}
+                      className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                    >
+                      Approve &amp; Assign Bed
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleReviewRequest(req.id, 'rejected')}
+                      className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Admit Patient Form */}
       {canCreate && (
         <form onSubmit={handleAdmit} className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
@@ -205,7 +352,7 @@ export default function AdmissionsPage() {
               <option value="">Select available bed...</option>
               {availableBeds.map((b) => (
                 <option key={b.id} value={b.id}>
-                  Bed {b.bed_number} (Ward #{b.ward_id})
+                  Bed {b.bed_number} ({wardNameById.get(Number(b.ward_id)) || `Ward #${b.ward_id}`})
                 </option>
               ))}
             </select>
@@ -306,10 +453,35 @@ export default function AdmissionsPage() {
                 Admission #{selected.admission.id} — {selected.admission.patient_name}
               </h2>
               <p className="text-xs text-slate-600">
-                Ward: {selected.admission.ward_name} | Bed: {selected.admission.bed_number} | Financial Clearance: {selected.admission.discharge_financial_status}
+                Ward: {selected.admission.ward_name} | Bed: {selected.admission.bed_number} | Status: {selected.admission.status} | Financial Clearance: {selected.admission.discharge_financial_status}
+                {selected.admission.discharge_requested_at ? ` | Discharge Requested (${selected.admission.discharge_request_notes || 'Pending review'})` : ''}
               </p>
             </div>
+            {canRequestDischarge && selected.admission.status === 'admitted' && !selected.admission.discharge_requested_at && (
+              <form onSubmit={handleRequestDischarge} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="Discharge readiness note..."
+                  value={dischargeReqNotes}
+                  onChange={(e) => setDischargeReqNotes(e.target.value)}
+                  className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  Request Discharge
+                </button>
+              </form>
+            )}
           </div>
+
+          {selected.admission.allergies && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-900 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              <span><strong>Allergy Alert:</strong> {selected.admission.allergies}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Daily Round / Nursing Note */}
@@ -349,68 +521,222 @@ export default function AdmissionsPage() {
             </form>
 
             {/* Bed Transfer */}
-            {canUpdate && selected.admission.status === 'admitted' && (
-              <form onSubmit={handleTransfer} className="space-y-3 rounded-lg border border-slate-200 p-4">
-                <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-                  <ArrowRightLeft className="w-4 h-4 text-indigo-600" /> Transfer Bed / Ward
-                </h3>
-                <select
-                  required
-                  value={transferForm.to_bed_id}
-                  onChange={(e) => setTransferForm({ ...transferForm, to_bed_id: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                >
-                  <option value="">Select destination bed...</option>
-                  {availableBeds.map((b) => (
-                    <option key={b.id} value={b.id}>Bed {b.bed_number} (Ward #{b.ward_id})</option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  required
-                  placeholder="Transfer reason"
-                  value={transferForm.transfer_reason}
-                  onChange={(e) => setTransferForm({ ...transferForm, transfer_reason: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-                <button type="submit" className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700">
-                  Transfer Patient
-                </button>
-              </form>
-            )}
-
-            {/* MAR */}
-            {canMar && (
-              <form onSubmit={handleMar} className="space-y-3 rounded-lg border border-slate-200 p-4">
-                <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
-                  <Pill className="w-4 h-4 text-emerald-600" /> Medication Administration Record (MAR)
-                </h3>
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="number"
+            <div className="space-y-3 rounded-lg border border-slate-200 p-4">
+              <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
+                <ArrowRightLeft className="w-4 h-4 text-indigo-600" /> Transfer Bed / Ward &amp; History
+              </h3>
+              {canUpdate && selected.admission.status === 'admitted' && (
+                <form onSubmit={handleTransfer} className="space-y-2.5">
+                  <select
                     required
-                    placeholder="Drug ID"
-                    value={marForm.drug_id}
-                    onChange={(e) => setMarForm({ ...marForm, drug_id: e.target.value })}
-                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                  />
+                    value={transferForm.to_bed_id}
+                    onChange={(e) => setTransferForm({ ...transferForm, to_bed_id: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  >
+                    <option value="">Select destination bed...</option>
+                    {availableBeds.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        Bed {b.bed_number} ({wardNameById.get(Number(b.ward_id)) || `Ward #${b.ward_id}`})
+                      </option>
+                    ))}
+                  </select>
                   <input
                     type="text"
                     required
-                    placeholder="Dose Given (e.g. 500mg)"
-                    value={marForm.dose_given}
-                    onChange={(e) => setMarForm({ ...marForm, dose_given: e.target.value })}
-                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    placeholder="Transfer reason"
+                    value={transferForm.transfer_reason}
+                    onChange={(e) => setTransferForm({ ...transferForm, transfer_reason: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
-                </div>
-                <button type="submit" className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700">
-                  Record Administration
-                </button>
-              </form>
-            )}
+                  <input
+                    type="text"
+                    placeholder="Zero-charge reason (if same-rate / downgrade)"
+                    value={transferForm.zero_charge_reason}
+                    onChange={(e) => setTransferForm({ ...transferForm, zero_charge_reason: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <button type="submit" className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700">
+                    Transfer Patient
+                  </button>
+                </form>
+              )}
+              <div className="space-y-1.5 max-h-36 overflow-y-auto pt-1">
+                {(selected.bed_transfers || []).map((bt) => (
+                  <div key={bt.id} className="rounded bg-slate-50 p-2 text-xs text-slate-700">
+                    <span className="font-semibold">
+                      {bt.from_bed_number ? `Bed ${bt.from_bed_number}` : 'Initial'} → Bed {bt.to_bed_number}
+                    </span>{' '}
+                    ({bt.to_ward_name || 'Ward'}) — {bt.transfer_reason}
+                    <div className="text-[11px] text-slate-400">{bt.transferred_by_name}</div>
+                  </div>
+                ))}
+                {(!selected.bed_transfers || selected.bed_transfers.length === 0) && (
+                  <div className="text-xs text-slate-400">No bed transfers recorded for this admission.</div>
+                )}
+              </div>
+            </div>
 
-            {/* Discharge */}
-            {canUpdate && selected.admission.status === 'admitted' && (
+            {/* MAR */}
+            <div className="space-y-3 rounded-lg border border-slate-200 p-4">
+              <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
+                <Pill className="w-4 h-4 text-emerald-600" /> Medication Administration Record (MAR)
+              </h3>
+              {canMar && selected.admission.status === 'admitted' && (
+                <form onSubmit={handleMar} className="space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="number"
+                      required
+                      placeholder="Prescription ID *"
+                      value={marForm.prescription_id}
+                      onChange={(e) => setMarForm({ ...marForm, prescription_id: e.target.value })}
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-sm sm:col-span-2"
+                    />
+                    {drugCatalog.length > 0 ? (
+                      <select
+                        required
+                        aria-label="MAR Medication"
+                        value={marForm.drug_id}
+                        onChange={(e) => setMarForm({ ...marForm, drug_id: e.target.value })}
+                        className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                      >
+                        <option value="">Select Medication...</option>
+                        {drugCatalog.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.name} ({d.unit || 'unit'})
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="number"
+                        required
+                        placeholder="Drug ID"
+                        value={marForm.drug_id}
+                        onChange={(e) => setMarForm({ ...marForm, drug_id: e.target.value })}
+                        className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      />
+                    )}
+                    <input
+                      type="text"
+                      required
+                      placeholder="Dose Given (e.g. 500mg)"
+                      value={marForm.dose_given}
+                      onChange={(e) => setMarForm({ ...marForm, dose_given: e.target.value })}
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    />
+                    <select
+                      value={marForm.route}
+                      onChange={(e) => setMarForm({ ...marForm, route: e.target.value })}
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                    >
+                      <option value="oral">Oral (PO)</option>
+                      <option value="iv">Intravenous (IV)</option>
+                      <option value="im">Intramuscular (IM)</option>
+                      <option value="sc">Subcutaneous (SC)</option>
+                      <option value="topical">Topical / Inhaled</option>
+                    </select>
+                    <select
+                      value={marForm.administration_status}
+                      onChange={(e) => setMarForm({ ...marForm, administration_status: e.target.value })}
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                    >
+                      <option value="administered">Administered</option>
+                      <option value="held">Held (Clinical Hold)</option>
+                      <option value="refused">Patient Refused</option>
+                      <option value="missed">Missed Dose</option>
+                    </select>
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="MAR clinical note / patient response..."
+                    value={marForm.notes}
+                    onChange={(e) => setMarForm({ ...marForm, notes: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <button type="submit" className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700">
+                    Record Administration
+                  </button>
+                </form>
+              )}
+              <div className="space-y-1.5 max-h-36 overflow-y-auto pt-1">
+                {(selected.mar || []).map((m) => (
+                  <div key={m.id} className="rounded bg-slate-50 p-2 text-xs text-slate-700">
+                    <span className="font-semibold">{m.drug_name}</span> — {m.dose_given} ({m.route}) ·{' '}
+                    <span className="uppercase font-medium text-emerald-700">{m.administration_status}</span>
+                    {m.notes ? ` · ${m.notes}` : ''}
+                    <div className="text-[11px] text-slate-400">{m.administered_by_name}</div>
+                  </div>
+                ))}
+                {(!selected.mar || selected.mar.length === 0) && (
+                  <div className="text-xs text-slate-400">No MAR entries recorded yet.</div>
+                )}
+              </div>
+            </div>
+
+            {/* Nursing Assessment, Care Plan & Shift Handover */}
+            <div className="space-y-3 rounded-lg border border-slate-200 p-4">
+              <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
+                <HeartPulse className="w-4 h-4 text-pink-600" /> Nursing Assessment, Care Plan &amp; Handover
+              </h3>
+              {canNursingAssess && selected.admission.status === 'admitted' && (
+                <form onSubmit={handleRecordAssessment} className="space-y-2.5">
+                  <select
+                    value={assessForm.assessment_type}
+                    onChange={(e) => setAssessForm({ ...assessForm, assessment_type: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                  >
+                    <option value="general">General Nursing Assessment</option>
+                    <option value="care_plan">Nursing Care Plan</option>
+                    <option value="shift_handover">Shift Handover</option>
+                    <option value="wound">Wound Care Assessment</option>
+                    <option value="pain">Pain Re-assessment</option>
+                    <option value="fall_risk">Fall Risk Assessment</option>
+                  </select>
+                  <textarea
+                    required
+                    rows={2}
+                    placeholder="Nursing assessment findings or SBAR shift handover..."
+                    value={assessForm.findings}
+                    onChange={(e) => setAssessForm({ ...assessForm, findings: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Nursing care plan / interventions..."
+                    value={assessForm.care_plan}
+                    onChange={(e) => setAssessForm({ ...assessForm, care_plan: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                  <label className="flex items-center gap-2 text-xs text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={assessForm.escalation_required}
+                      onChange={(e) => setAssessForm({ ...assessForm, escalation_required: e.target.checked })}
+                    />
+                    Escalation to attending doctor required
+                  </label>
+                  <button type="submit" className="rounded-lg bg-pink-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-pink-700">
+                    Save Nursing Entry
+                  </button>
+                </form>
+              )}
+              <div className="space-y-1.5 max-h-36 overflow-y-auto pt-1">
+                {(selected.nursing_assessments || []).map((na) => (
+                  <div key={na.id} className="rounded bg-slate-50 p-2 text-xs text-slate-700">
+                    <span className="font-semibold uppercase">[{na.assessment_type}]</span> {na.findings}
+                    {na.care_plan ? <div className="text-slate-600">Plan: {na.care_plan}</div> : null}
+                    {Number(na.escalation_required) === 1 ? (
+                      <div className="text-red-600 font-semibold">Escalated to clinician</div>
+                    ) : null}
+                    <div className="text-[11px] text-slate-400">{na.assessed_by_name}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Discharge (Clinician / Ward Authorization Only — Hidden from Nurses) */}
+            {canDischarge && selected.admission.status === 'admitted' && (
               <form onSubmit={handleDischarge} className="space-y-3 rounded-lg border border-slate-200 p-4">
                 <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
                   <LogOut className="w-4 h-4 text-rose-600" /> Authorize Inpatient Discharge
@@ -426,13 +752,20 @@ export default function AdmissionsPage() {
                 <textarea
                   required
                   rows={2}
-                  placeholder="Discharge Summary & Follow-up Instructions"
+                  placeholder="Discharge Summary"
                   value={dischargeForm.discharge_summary}
                   onChange={(e) => setDischargeForm({ ...dischargeForm, discharge_summary: e.target.value })}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
+                <input
+                  type="text"
+                  placeholder="Discharge & Follow-up Instructions"
+                  value={dischargeForm.discharge_instructions}
+                  onChange={(e) => setDischargeForm({ ...dischargeForm, discharge_instructions: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
                 <button type="submit" className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700">
-                  Discharge & Release Bed
+                  Discharge &amp; Release Bed
                 </button>
               </form>
             )}

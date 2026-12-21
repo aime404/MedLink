@@ -112,3 +112,8 @@ export async function completeConsultationVisit(visitId, { discharge_status = 'r
   });
   return response.data?.data;
 }
+
+export async function completeServiceOrderProcedure(orderId, payload = {}) {
+  const response = await apiClient.post(`/clinical/service-orders/${orderId}/complete`, payload);
+  return response.data?.data;
+}

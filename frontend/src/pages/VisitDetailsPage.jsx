@@ -26,6 +26,10 @@ import {
   previewVisitCoverage,
   recordNursingProcedure,
 } from '../services/billingService';
+import { authorizeEmergencyException, getVisitPaymentGates } from '../services/financeService';
+import { completeServiceOrderProcedure } from '../services/consultationsService';
+import { listVisitNursingAssessments, recordNursingAssessment } from '../services/operationsService';
+import PaymentGateBadge from '../components/common/PaymentGateBadge';
 import { formatRwf } from '../utils/formatters';
 import { COVERAGE_STATE_META } from '../utils/billingHelpers';
 import StatusBadge from '../components/common/StatusBadge';
@@ -55,13 +59,27 @@ export default function VisitDetailsPage() {
   const canConfirmInsurance = hasAnyPermission(user, ['visits.create', 'patients.update', 'insurance.claims.manage', 'billing.manage']);
   const canViewCoverage = hasAnyPermission(user, ['finance.invoices.view', 'insurance.view', 'visits.view', 'consultations.view', 'billing.manage']);
   const canRecordNursingProc = hasPermission(user, 'nursing.procedures.record');
+  const canViewNursingAssess = hasAnyPermission(user, ['triage.view', 'triage.record', 'consultations.view', 'admissions.view']);
+  const canRecordNursingAssess = hasAnyPermission(user, ['triage.record', 'nursing.procedures.record', 'admissions.update']);
+  const canOpenBilling = hasAnyPermission(user, ['finance.invoices.create', 'finance.invoices.view', 'finance.payments.collect', 'billing.manage']);
+  const canAuthorizeEmergency = hasAnyPermission(user, ['triage.record', 'consultations.create', 'consultations.update']);
 
   const [visit, setVisit] = useState(null);
+  const [gateSummary, setGateSummary] = useState(null);
+  const [emergReason, setEmergReason] = useState('');
   const [coverageData, setCoverageData] = useState(null);
   const [patientPolicies, setPatientPolicies] = useState([]);
   const [nursingServices, setNursingServices] = useState([]);
   const [insForm, setInsForm] = useState({ payer_type: 'self_pay', patient_insurance_id: '' });
   const [procForm, setProcForm] = useState({ service_id: '', quantity: '1', notes: '' });
+  const [nursingAssessments, setNursingAssessments] = useState([]);
+  const [nursingForm, setNursingForm] = useState({
+    assessment_type: 'care_plan',
+    findings: '',
+    care_plan: '',
+    escalation_required: false,
+    escalated_to_doctor_id: '',
+  });
   const [savingFin, setSavingFin] = useState(false);
   const [departments, setDepartments] = useState([]);
   const [clinicians, setClinicians] = useState([]);
@@ -79,11 +97,15 @@ export default function VisitDetailsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [visitData, optsData] = await Promise.all([
+      const [visitData, optsData, gatesData, naRows] = await Promise.all([
         getVisitById(id),
         getVisitOptions(),
+        getVisitPaymentGates(id).catch(() => null),
+        canViewNursingAssess ? listVisitNursingAssessments(id).catch(() => []) : Promise.resolve([]),
       ]);
       setVisit(visitData);
+      setGateSummary(gatesData);
+      setNursingAssessments(naRows || []);
       setDepartments(optsData?.departments || []);
       setClinicians(optsData?.clinicians || []);
       setSelectedDeptId(visitData?.department_id ? String(visitData.department_id) : '');
@@ -608,6 +630,136 @@ export default function VisitDetailsPage() {
         )}
       </div>
 
+      {/* Stage 9: Nursing Assessments, Care Plans, Clinician Escalation & Shift Handover */}
+      {canViewNursingAssess && (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4 text-xs">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Nursing Assessments, Care Plans &amp; Shift Handovers ({nursingAssessments.length})
+            </h2>
+            <p className="text-slate-500">
+              Structured nursing care plans, SBAR shift handovers, and urgent clinician escalations for this visit.
+            </p>
+          </div>
+
+          {canRecordNursingAssess && !isTerminal && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!nursingForm.findings.trim()) return;
+                setSavingFin(true);
+                setError(null);
+                try {
+                  await recordNursingAssessment(visit.id, {
+                    assessment_type: nursingForm.assessment_type,
+                    findings: nursingForm.findings.trim(),
+                    care_plan: nursingForm.care_plan.trim() || undefined,
+                    escalation_required: nursingForm.escalation_required,
+                    escalated_to_doctor_id: nursingForm.escalated_to_doctor_id ? Number(nursingForm.escalated_to_doctor_id) : undefined,
+                  });
+                  setNursingForm({
+                    assessment_type: 'care_plan',
+                    findings: '',
+                    care_plan: '',
+                    escalation_required: false,
+                    escalated_to_doctor_id: '',
+                  });
+                  await loadVisit();
+                  setFeedback({ type: 'success', message: 'Nursing assessment / care plan saved.' });
+                } catch (err) {
+                  setError(getApiErrorMessage(err, 'Failed to save nursing assessment.'));
+                } finally {
+                  setSavingFin(false);
+                }
+              }}
+              className="grid grid-cols-1 gap-2.5 sm:grid-cols-4 rounded-lg border border-slate-200 bg-slate-50/60 p-3.5"
+            >
+              <select
+                aria-label="Nursing documentation type"
+                value={nursingForm.assessment_type}
+                onChange={(e) => setNursingForm((p) => ({ ...p, assessment_type: e.target.value }))}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+              >
+                <option value="care_plan">Nursing Care Plan</option>
+                <option value="general">General Nursing Assessment</option>
+                <option value="shift_handover">Shift Handover</option>
+                <option value="wound">Wound Care Assessment</option>
+                <option value="pain">Pain Assessment</option>
+                <option value="fall_risk">Fall Risk Assessment</option>
+              </select>
+              <input
+                type="text"
+                required
+                placeholder="Nursing findings / SBAR handover summary *"
+                value={nursingForm.findings}
+                onChange={(e) => setNursingForm((p) => ({ ...p, findings: e.target.value }))}
+                className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+              />
+              <input
+                type="text"
+                placeholder="Care plan interventions / goals"
+                value={nursingForm.care_plan}
+                onChange={(e) => setNursingForm((p) => ({ ...p, care_plan: e.target.value }))}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+              />
+              <label className="flex items-center gap-2 text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={nursingForm.escalation_required}
+                  onChange={(e) => setNursingForm((p) => ({ ...p, escalation_required: e.target.checked }))}
+                />
+                Escalate to Clinician
+              </label>
+              <select
+                value={nursingForm.escalated_to_doctor_id}
+                onChange={(e) => setNursingForm((p) => ({ ...p, escalated_to_doctor_id: e.target.value }))}
+                disabled={!nursingForm.escalation_required}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 disabled:opacity-50"
+              >
+                <option value="">— Escalate to Doctor (optional) —</option>
+                {clinicians.map((c) => (
+                  <option key={c.id} value={c.id}>Dr. {c.full_name}</option>
+                ))}
+              </select>
+              <div className="sm:col-span-2 flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingFin}
+                  className="rounded-lg bg-blue-600 px-3.5 py-1.5 font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  Save Nursing Documentation
+                </button>
+              </div>
+            </form>
+          )}
+
+          {nursingAssessments.length > 0 && (
+            <div className="space-y-2">
+              {nursingAssessments.map((na) => (
+                <div key={na.id} className="rounded-lg border border-slate-200 p-3 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900 uppercase">
+                      [{String(na.assessment_type).replace(/_/g, ' ')}] — {na.assessed_by_name}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {Number(na.escalation_required) === 1 && (
+                        <StatusBadge
+                          label={na.escalated_to_doctor_name ? `Escalated to Dr. ${na.escalated_to_doctor_name}` : 'Clinician Escalation'}
+                          tone="red"
+                        />
+                      )}
+                      <span className="text-slate-400">{formatDateTime(na.assessed_at)}</span>
+                    </div>
+                  </div>
+                  <p className="text-slate-800">{na.findings}</p>
+                  {na.care_plan && <p className="text-slate-600"><strong>Care Plan:</strong> {na.care_plan}</p>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Visit Insurance Confirmation, Coverage Preview & Nursing Billable Procedures */}
       {(canViewCoverage || canConfirmInsurance || canRecordNursingProc) && (
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -689,48 +841,229 @@ export default function VisitDetailsPage() {
           )}
 
           {canRecordNursingProc && !isTerminal && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4 text-xs">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">Billable Nursing &amp; Clinical Procedures</h2>
+                <p className="text-slate-500">
+                  Routine triage vitals never generate charges. Order each billable procedure so Cashier can invoice and collect its individual patient responsibility before completion.
+                </p>
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!procForm.service_id) return;
+                  setSavingFin(true);
+                  setError(null);
+                  try {
+                    await recordNursingProcedure(visit.id, {
+                      service_id: Number(procForm.service_id),
+                      mode: 'order',
+                      quantity: Number(procForm.quantity || 1),
+                      notes: procForm.notes.trim() || undefined,
+                    });
+                    setProcForm((p) => ({ ...p, quantity: '1', notes: '' }));
+                    await loadVisit();
+                    setFeedback({ type: 'success', message: 'Nursing procedure ordered and queued for individual payment clearance.' });
+                  } catch (err) {
+                    setError(getApiErrorMessage(err, 'Failed to order nursing procedure.'));
+                  } finally {
+                    setSavingFin(false);
+                  }
+                }}
+                className="space-y-2.5"
+              >
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <select required value={procForm.service_id} onChange={(e) => setProcForm((p) => ({ ...p, service_id: e.target.value }))} className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
+                    <option value="">— Select Nursing/Procedure Service —</option>
+                    {nursingServices.map((s) => (
+                      <option key={s.id} value={s.id}>{s.name} ({s.service_type})</option>
+                    ))}
+                  </select>
+                  <input type="number" min="1" max="50" value={procForm.quantity} onChange={(e) => setProcForm((p) => ({ ...p, quantity: e.target.value }))} className="rounded-lg border border-slate-300 px-2.5 py-1.5" />
+                </div>
+                <input value={procForm.notes} onChange={(e) => setProcForm((p) => ({ ...p, notes: e.target.value }))} placeholder="Procedure notes (e.g. sterile dressing changed)..." className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5" />
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={savingFin || !procForm.service_id}
+                    onClick={async () => {
+                      setSavingFin(true);
+                      setError(null);
+                      try {
+                        await recordNursingProcedure(visit.id, {
+                          service_id: Number(procForm.service_id),
+                          mode: 'deliver',
+                          quantity: Number(procForm.quantity || 1),
+                          notes: procForm.notes.trim() || undefined,
+                        });
+                        setProcForm((p) => ({ ...p, quantity: '1', notes: '' }));
+                        await loadVisit();
+                        setFeedback({ type: 'success', message: 'Billable nursing procedure completed.' });
+                      } catch (err) {
+                        setError(getApiErrorMessage(err, 'Payment clearance required before delivering procedure.'));
+                      } finally {
+                        setSavingFin(false);
+                      }
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    Deliver Directly
+                  </button>
+                  <button type="submit" disabled={savingFin || nursingServices.length === 0} className="rounded-lg bg-blue-600 px-3.5 py-1.5 font-semibold text-white hover:bg-blue-700 disabled:opacity-60">
+                    Order Procedure for Billing
+                  </button>
+                </div>
+              </form>
+
+              {(gateSummary?.service_orders || []).filter((o) => ['nursing', 'procedure'].includes(o.service_type)).length > 0 && (
+                <div className="border-t border-slate-100 pt-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-semibold text-slate-900">Ordered Nursing Procedures</h3>
+                    {canOpenBilling && (
+                      <Link to={`/billing?visit_id=${visit.id}`} className="text-blue-600 font-semibold hover:underline">
+                        Invoice &amp; Collect Payment →
+                      </Link>
+                    )}
+                  </div>
+                  <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+                    {(gateSummary?.service_orders || [])
+                      .filter((o) => ['nursing', 'procedure'].includes(o.service_type))
+                      .map((ord) => (
+                        <div key={ord.id} className="p-2.5 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">
+                              #{ord.id} {ord.service_name} (×{ord.quantity || 1})
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <PaymentGateBadge status={ord.payment_gate_status} />
+                              <StatusBadge label={ord.status} tone={ord.status === 'done' ? 'emerald' : 'amber'} />
+                            </div>
+                          </div>
+                          <div className="text-[11px] text-slate-600 flex flex-wrap gap-3">
+                            <span>Patient Share: <strong>{formatRwf(ord.patient_responsibility)}</strong></span>
+                            <span>Insurer Share: <strong>{formatRwf(ord.insurer_responsibility)}</strong></span>
+                            <span>Paid: <strong>{formatRwf(ord.patient_paid)}</strong></span>
+                          </div>
+                          {!ord.cleared && ord.status !== 'done' && ord.block_reason && (
+                            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                              {ord.block_reason}
+                            </p>
+                          )}
+                          {ord.status !== 'done' && ord.status !== 'cancelled' && (
+                            <div className="flex justify-end pt-1">
+                              <button
+                                type="button"
+                                disabled={savingFin || !ord.cleared}
+                                title={!ord.cleared ? 'Blocked until this specific procedure has individual payment clearance' : 'Complete cleared procedure'}
+                                onClick={async () => {
+                                  setSavingFin(true);
+                                  setError(null);
+                                  try {
+                                    await completeServiceOrderProcedure(ord.id, { visit_id: visit.id });
+                                    await loadVisit();
+                                    setFeedback({ type: 'success', message: `Completed procedure "${ord.service_name}".` });
+                                  } catch (err) {
+                                    setError(getApiErrorMessage(err, 'Failed to complete procedure.'));
+                                  } finally {
+                                    setSavingFin(false);
+                                  }
+                                }}
+                                className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                {ord.cleared ? 'Complete Procedure' : 'Blocked — Awaiting Payment'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Stage 8: Individual Service Payment Clearance & Clinician Emergency Exception */}
+      {gateSummary && (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">Universal Service-Level Payment Clearance</h2>
+              <p className="text-slate-500">Each billable service requires its own invoice and payment clearance. Paying one service never clears another.</p>
+            </div>
+            <div className="flex items-center gap-2">
+              {canOpenBilling && (
+                <Link
+                  to={`/billing?visit_id=${visit.id}`}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-700"
+                >
+                  Invoice &amp; Collect Payment
+                </Link>
+              )}
+              <button
+                type="button"
+                onClick={loadVisit}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Refresh Status
+              </button>
+            </div>
+          </div>
+
+          {gateSummary.consultation_gate && gateSummary.consultation_gate.mode !== 'non_billable' && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="font-semibold text-slate-900">
+                  Configured Consultation: {gateSummary.consultation_gate.label}
+                </div>
+                <div className="text-[11px] text-slate-600">
+                  Patient Share: <strong>{formatRwf(gateSummary.consultation_gate.patient_responsibility)}</strong> · Insurer Share: <strong>{formatRwf(gateSummary.consultation_gate.insurer_responsibility)}</strong> · Paid: <strong>{formatRwf(gateSummary.consultation_gate.patient_paid)}</strong>
+                </div>
+                {!gateSummary.consultation_gate.cleared && gateSummary.consultation_gate.block_reason && (
+                  <div className="text-[11px] text-amber-800">{gateSummary.consultation_gate.block_reason}</div>
+                )}
+              </div>
+              <PaymentGateBadge status={gateSummary.consultation_gate.status} />
+            </div>
+          )}
+
+          {canAuthorizeEmergency && !isTerminal && !gateSummary.visit?.is_emergency_exception && (
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (!procForm.service_id) return;
+                if (!emergReason.trim() || emergReason.trim().length < 5) return;
                 setSavingFin(true);
                 setError(null);
                 try {
-                  await recordNursingProcedure(visit.id, {
-                    service_id: Number(procForm.service_id),
-                    quantity: Number(procForm.quantity || 1),
-                    notes: procForm.notes.trim() || undefined,
-                  });
-                  setProcForm((p) => ({ ...p, quantity: '1', notes: '' }));
+                  await authorizeEmergencyException(visit.id, emergReason.trim());
+                  setEmergReason('');
                   await loadVisit();
-                  setFeedback({ type: 'success', message: 'Billable nursing procedure recorded.' });
+                  setFeedback({ type: 'success', message: 'Emergency clinical exception authorized and logged for financial follow-up.' });
                 } catch (err) {
-                  setError(getApiErrorMessage(err, 'Failed to record nursing procedure.'));
+                  setError(getApiErrorMessage(err, 'Failed to authorize emergency exception.'));
                 } finally {
                   setSavingFin(false);
                 }
               }}
-              className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3 text-xs"
+              className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3"
             >
-              <div>
-                <h2 className="text-sm font-bold text-slate-900">Billable Nursing Procedure</h2>
-                <p className="text-slate-500">Routine triage vitals never generate charges; record explicit billable nursing treatments below.</p>
-              </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <select required value={procForm.service_id} onChange={(e) => setProcForm((p) => ({ ...p, service_id: e.target.value }))} className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5">
-                  <option value="">— Select Nursing/Procedure Service —</option>
-                  {nursingServices.map((s) => (
-                    <option key={s.id} value={s.id}>{s.name} ({s.service_type})</option>
-                  ))}
-                </select>
-                <input type="number" min="1" max="50" value={procForm.quantity} onChange={(e) => setProcForm((p) => ({ ...p, quantity: e.target.value }))} className="rounded-lg border border-slate-300 px-2.5 py-1.5" />
-              </div>
-              <input value={procForm.notes} onChange={(e) => setProcForm((p) => ({ ...p, notes: e.target.value }))} placeholder="Procedure notes (e.g. sterile dressing changed)..." className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5" />
-              <div className="flex justify-end">
-                <button type="submit" disabled={savingFin || nursingServices.length === 0} className="rounded-lg bg-emerald-600 px-4 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-60">
-                  Record Procedure Charge
-                </button>
-              </div>
+              <input
+                type="text"
+                required
+                minLength={5}
+                value={emergReason}
+                onChange={(e) => setEmergReason(e.target.value)}
+                placeholder="Document clinical emergency reason (clinician authorization only)..."
+                className="flex-1 min-w-[240px] rounded-lg border border-rose-200 px-3 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={savingFin}
+                className="rounded-lg bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                Authorize Emergency Exception
+              </button>
             </form>
           )}
         </div>

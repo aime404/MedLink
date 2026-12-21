@@ -20,8 +20,11 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { hasAnyPermission, hasPermission } from '../utils/permissions';
 import {
+  acknowledgeCriticalResult,
+  amendDiagnosticReport,
   cancelImagingOrder,
   cancelLabOrder,
+  completeImagingExam,
   getImagingOrderDetail,
   getLabOrderDetail,
   registerLabSpecimen,
@@ -37,10 +40,12 @@ import {
   verifyLabResult,
 } from '../services/diagnosticsService';
 import StatusBadge from '../components/common/StatusBadge';
+import PaymentGateBadge from '../components/common/PaymentGateBadge';
+import { getVisitPaymentGates } from '../services/financeService';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import ConfirmationModal from '../components/common/ConfirmationModal';
-import { formatDateTime } from '../utils/formatters';
+import { formatDateTime, formatRwf } from '../utils/formatters';
 import {
   SPECIMEN_TYPE_OPTIONS,
   getAbnormalFlagBadgeProps,
@@ -108,25 +113,49 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
 
   // Verification notes
   const [verifyNotes, setVerifyNotes] = useState('');
+  const [itemGate, setItemGate] = useState(null);
+  const canOpenBilling = hasAnyPermission(user, ['finance.invoices.create', 'finance.invoices.view', 'finance.payments.collect', 'billing.manage']);
 
-  // Imaging scheduling + report form
+  // Imaging scheduling + safety prep + report form
   const [scheduleDt, setScheduleDt] = useState('');
   const [scheduleNotes, setScheduleNotes] = useState('');
+  const [patientIdentityVerified, setPatientIdentityVerified] = useState(false);
+  const [prepSafetyChecklist, setPrepSafetyChecklist] = useState('');
   const [imgForm, setImgForm] = useState({
     findings: '',
     impression: '',
     abnormal_flag: 'normal',
     result_notes: '',
   });
+  const [criticalNotes, setCriticalNotes] = useState('');
+  const [amendOpen, setAmendOpen] = useState(false);
+  const [amendForm, setAmendForm] = useState({
+    numeric_value: '',
+    abnormal_flag: 'normal',
+    result_text: '',
+    impression: '',
+    amendment_reason: '',
+  });
+
+  const canAcknowledgeCritical = hasAnyPermission(user, ['consultations.create', 'consultations.update', 'lab.release', 'imaging.verify']);
+  const canAmendReport = isImaging ? canVerifyImaging : (canVerifyLab || canReleaseLab);
+
+  const IMAGING_PLACEHOLDERS = [
+    'Imaging exam scheduled — findings pending',
+    'Imaging examination in progress — findings pending',
+    'Imaging examination completed — findings pending',
+  ];
 
   const hydrateForms = (data) => {
     const rep = data?.report;
     if (!rep) return;
     if (isImaging) {
       setScheduleDt(rep.scheduled_for ? String(rep.scheduled_for).slice(0, 16).replace(' ', 'T') : '');
+      setPatientIdentityVerified(Boolean(rep.patient_identity_verified));
+      setPrepSafetyChecklist(rep.prep_safety_checklist || '');
       setImgForm({
         findings:
-          rep.result_text && rep.result_text !== 'Imaging exam scheduled — findings pending'
+          rep.result_text && !IMAGING_PLACEHOLDERS.includes(rep.result_text)
             ? rep.result_text
             : '',
         impression: rep.impression || '',
@@ -144,6 +173,13 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
         result_notes: rep.result_notes || '',
       });
     }
+    setAmendForm({
+      numeric_value: rep.numeric_value !== null && rep.numeric_value !== undefined ? String(rep.numeric_value) : '',
+      abnormal_flag: rep.abnormal_flag || 'normal',
+      result_text: rep.result_text && !IMAGING_PLACEHOLDERS.includes(rep.result_text) ? rep.result_text : '',
+      impression: rep.impression || '',
+      amendment_reason: '',
+    });
   };
 
   const loadDetail = useCallback(async () => {
@@ -154,6 +190,11 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
       const data = await fetchDetail(id);
       setDetail(data);
       hydrateForms(data);
+      if (data?.order?.visit_id) {
+        const gates = await getVisitPaymentGates(data.order.visit_id).catch(() => null);
+        const match = (gates?.service_orders || []).find((g) => Number(g.id) === Number(data.order.id)) || null;
+        setItemGate(match);
+      }
     } catch (err) {
       setError(getApiErrorMessage(err, 'Failed to load diagnostic order details.'));
     } finally {
@@ -362,10 +403,79 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
     setBusyAction('start-img');
     setActionError(null);
     try {
-      const data = await startImagingExam(id, { notes: scheduleNotes.trim() || undefined });
-      applyUpdated(data, 'Imaging examination marked In Progress.');
+      const data = await startImagingExam(id, {
+        patient_identity_verified: patientIdentityVerified,
+        prep_safety_checklist: prepSafetyChecklist.trim() || undefined,
+        notes: scheduleNotes.trim() || undefined,
+      });
+      applyUpdated(data, 'Imaging examination marked In Progress with patient verification recorded.');
     } catch (err) {
       setActionError(getApiErrorMessage(err, 'Failed to start imaging examination.'));
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleCompleteImagingExam = async () => {
+    setBusyAction('complete-img');
+    setActionError(null);
+    try {
+      const data = await completeImagingExam(id, {
+        notes: scheduleNotes.trim() || undefined,
+      });
+      applyUpdated(data, 'Imaging examination marked Exam Completed — ready for radiological reporting.');
+    } catch (err) {
+      setActionError(getApiErrorMessage(err, 'Failed to complete imaging examination.'));
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleAcknowledgeCritical = async (e) => {
+    e.preventDefault();
+    if (!detail?.report?.id) return;
+    setBusyAction('ack-critical');
+    setActionError(null);
+    try {
+      await acknowledgeCriticalResult(detail.report.id, {
+        escalation_notes: criticalNotes.trim() || 'Critical result reviewed and clinician notified',
+      });
+      setCriticalNotes('');
+      await loadDetail();
+      setFeedback({ type: 'success', message: 'Critical diagnostic finding acknowledged and logged.' });
+    } catch (err) {
+      setActionError(getApiErrorMessage(err, 'Failed to acknowledge critical finding.'));
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleAmendReport = async (e) => {
+    e.preventDefault();
+    if (!detail?.report?.id) return;
+    if (!amendForm.amendment_reason || amendForm.amendment_reason.trim().length < 5) {
+      setActionError('Amendment reason is required (minimum 5 characters).');
+      return;
+    }
+    setBusyAction('amend-report');
+    setActionError(null);
+    try {
+      const payload = {
+        amendment_reason: amendForm.amendment_reason.trim(),
+        abnormal_flag: amendForm.abnormal_flag,
+        result_text: amendForm.result_text.trim(),
+      };
+      if (isImaging) {
+        payload.findings = amendForm.result_text.trim();
+        payload.impression = amendForm.impression.trim() || null;
+      } else if (amendForm.numeric_value !== '') {
+        payload.numeric_value = Number(amendForm.numeric_value);
+      }
+      const data = await amendDiagnosticReport(detail.report.id, payload);
+      setAmendOpen(false);
+      applyUpdated(data, 'Released diagnostic report formally amended while preserving original findings.');
+    } catch (err) {
+      setActionError(getApiErrorMessage(err, 'Failed to amend released report.'));
     } finally {
       setBusyAction('');
     }
@@ -417,6 +527,7 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
   const order = detail?.order;
   const specimens = detail?.specimens || [];
   const report = detail?.report;
+  const amendments = detail?.amendments || [];
   const auditHistory = detail?.audit_history || [];
   if (!order) return null;
 
@@ -498,6 +609,54 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
           {order.not_performed_reason || 'No reason provided'}
           {order.cancelled_by_name && ` — by ${order.cancelled_by_name}`}
           {order.cancelled_at && ` (${formatDateTime(order.cancelled_at)})`}
+        </div>
+      )}
+
+      {/* Stage 8: Individual Order Payment Clearance Banner */}
+      {order.payment_gate_enforced && !isTerminalCancelled && (
+        <div
+          className={`rounded-xl border p-4 text-xs space-y-1.5 ${
+            itemGate ? (itemGate.cleared ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950' : 'border-amber-300 bg-amber-50 text-amber-950') : 'border-slate-200 bg-white'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-sm">Individual Service Payment Clearance</span>
+              <PaymentGateBadge status={itemGate?.payment_gate_status || order.payment_gate_status} />
+            </div>
+            <div className="flex items-center gap-2">
+              {canOpenBilling && itemGate && !itemGate.cleared && (
+                <Link
+                  to={`/billing?visit_id=${order.visit_id}`}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-700"
+                >
+                  Invoice &amp; Collect Payment
+                </Link>
+              )}
+              <button
+                type="button"
+                onClick={loadDetail}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Refresh Clearance
+              </button>
+            </div>
+          </div>
+          {itemGate && (
+            <>
+              <div className="flex flex-wrap gap-4 text-[11px]">
+                <span>Patient Responsibility: <strong>{formatRwf(itemGate.patient_responsibility)}</strong></span>
+                <span>Insurer Responsibility: <strong>{formatRwf(itemGate.insurer_responsibility)}</strong></span>
+                <span>Paid: <strong>{formatRwf(itemGate.patient_paid)}</strong></span>
+                <span>Balance Due: <strong>{formatRwf(itemGate.balance_due)}</strong></span>
+              </div>
+              {!itemGate.cleared && itemGate.block_reason && (
+                <p className="font-medium text-amber-900">
+                  <strong>Blocked:</strong> {itemGate.block_reason}
+                </p>
+              )}
+            </>
+          )}
         </div>
       )}
 
@@ -751,11 +910,15 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
                     <div className="flex justify-end">
                       <button
                         type="submit"
-                        disabled={busyAction === 'specimen'}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                        disabled={busyAction === 'specimen' || Boolean(order.payment_gate_enforced && itemGate && !itemGate.cleared)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <TestTube2 className="h-3.5 w-3.5" />
-                        {busyAction === 'specimen' ? 'Registering...' : 'Collect Specimen'}
+                        {busyAction === 'specimen'
+                          ? 'Registering...'
+                          : order.payment_gate_enforced && itemGate && !itemGate.cleared
+                            ? 'Blocked — Awaiting Payment Clearance'
+                            : 'Collect Specimen'}
                       </button>
                     </div>
                   </form>
@@ -988,19 +1151,54 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                       <CalendarClock className="h-4 w-4 text-indigo-600" />
-                      Imaging Scheduling & Exam Tracking
+                      Imaging Scheduling, Safety Prep &amp; Exam Tracking
                     </h2>
-                    {['pending', 'scheduled'].includes(order.workflow_stage) && (
-                      <button
-                        type="button"
-                        disabled={busyAction === 'start-img'}
-                        onClick={handleStartImagingExam}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
-                      >
-                        <ScanLine className="h-3.5 w-3.5" />
-                        {busyAction === 'start-img' ? 'Starting...' : 'Start Examination'}
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {['pending', 'scheduled'].includes(order.workflow_stage) && (
+                        <button
+                          type="button"
+                          disabled={busyAction === 'start-img' || Boolean(order.payment_gate_enforced && itemGate && !itemGate.cleared)}
+                          onClick={handleStartImagingExam}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          <ScanLine className="h-3.5 w-3.5" />
+                          {busyAction === 'start-img'
+                            ? 'Starting...'
+                            : order.payment_gate_enforced && itemGate && !itemGate.cleared
+                              ? 'Blocked — Awaiting Payment'
+                              : 'Start Examination'}
+                        </button>
+                      )}
+                      {order.workflow_stage === 'in_progress' && (
+                        <button
+                          type="button"
+                          disabled={busyAction === 'complete-img' || Boolean(order.payment_gate_enforced && itemGate && !itemGate.cleared)}
+                          onClick={handleCompleteImagingExam}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          {busyAction === 'complete-img' ? 'Completing...' : 'Complete Examination'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 border-t border-slate-100 pt-3">
+                    <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={patientIdentityVerified}
+                        onChange={(e) => setPatientIdentityVerified(e.target.checked)}
+                        className="rounded border-slate-300 text-indigo-600"
+                      />
+                      Patient Identity &amp; Order Modality Verified
+                    </label>
+                    <input
+                      type="text"
+                      value={prepSafetyChecklist}
+                      onChange={(e) => setPrepSafetyChecklist(e.target.value)}
+                      placeholder="Preparation & safety checklist (pregnancy/metal/contrast screen)..."
+                      className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+                    />
                   </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-end">
                     <div>
@@ -1030,10 +1228,14 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
                     </div>
                     <button
                       type="submit"
-                      disabled={busyAction === 'schedule'}
-                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
+                      disabled={busyAction === 'schedule' || Boolean(order.payment_gate_enforced && itemGate && !itemGate.cleared)}
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
-                      {busyAction === 'schedule' ? 'Saving...' : 'Save Schedule'}
+                      {busyAction === 'schedule'
+                        ? 'Saving...'
+                        : order.payment_gate_enforced && itemGate && !itemGate.cleared
+                          ? 'Blocked — Awaiting Payment'
+                          : 'Save Schedule'}
                     </button>
                   </div>
                 </form>
@@ -1138,7 +1340,7 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
                 )}
 
                 {report &&
-                  report.result_text !== 'Imaging exam scheduled — findings pending' &&
+                  !IMAGING_PLACEHOLDERS.includes(report.result_text) &&
                   report.result_status !== 'released' &&
                   canVerifyImaging && (
                     <div className="border-t border-slate-200 pt-4 flex flex-col gap-3 sm:flex-row sm:items-center">
@@ -1162,6 +1364,164 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
                   )}
               </div>
             </>
+          )}
+
+          {/* Stage 9: Critical Result Escalation & Formal Post-Release Amendments */}
+          {report?.result_status === 'released' && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4 text-xs">
+              {report.abnormal_flag === 'critical' && (
+                <div className={`rounded-lg border p-3.5 space-y-2 ${report.critical_acknowledged_at ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950' : 'border-red-300 bg-red-50 text-red-950'}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 text-red-600" />
+                      Critical Finding Notification &amp; Clinician Acknowledgement
+                    </span>
+                    <StatusBadge
+                      label={report.critical_acknowledged_at ? 'Clinician Acknowledged' : 'Awaiting Clinician Acknowledgement'}
+                      tone={report.critical_acknowledged_at ? 'emerald' : 'red'}
+                    />
+                  </div>
+                  {report.critical_acknowledged_at ? (
+                    <p>
+                      Acknowledged by <strong>{report.critical_acknowledged_by_name || `User #${report.critical_acknowledged_by}`}</strong> on {formatDateTime(report.critical_acknowledged_at)}
+                      {report.critical_escalation_notes ? ` — "${report.critical_escalation_notes}"` : ''}
+                    </p>
+                  ) : canAcknowledgeCritical ? (
+                    <form onSubmit={handleAcknowledgeCritical} className="flex flex-wrap items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={criticalNotes}
+                        onChange={(e) => setCriticalNotes(e.target.value)}
+                        placeholder="Escalation / clinical action note..."
+                        className="flex-1 min-w-[220px] rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busyAction === 'ack-critical'}
+                        className="rounded-lg bg-red-600 px-3 py-1.5 font-semibold text-white hover:bg-red-700"
+                      >
+                        {busyAction === 'ack-critical' ? 'Recording...' : 'Acknowledge Critical Finding'}
+                      </button>
+                    </form>
+                  ) : (
+                    <p>Critical finding notified at {formatDateTime(report.critical_notified_at)}. Ordering clinician must acknowledge.</p>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Post-Release Report Amendments ({amendments.length})
+                  </h3>
+                  <p className="text-slate-500">
+                    Released diagnostic reports are locked against silent edits. Formal amendments preserve the original released findings, author, timestamp, and reason.
+                  </p>
+                </div>
+                {canAmendReport && (
+                  <button
+                    type="button"
+                    onClick={() => setAmendOpen((v) => !v)}
+                    className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 font-semibold text-indigo-700 hover:bg-indigo-100"
+                  >
+                    {amendOpen ? 'Cancel Amendment' : 'Record Formal Amendment'}
+                  </button>
+                )}
+              </div>
+
+              {amendOpen && canAmendReport && (
+                <form onSubmit={handleAmendReport} className="rounded-lg border border-indigo-200 bg-indigo-50/30 p-4 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {!isImaging && (
+                      <div>
+                        <label className="block font-medium text-slate-700 mb-1">Amended Numeric Value</label>
+                        <input
+                          type="number"
+                          step="any"
+                          value={amendForm.numeric_value}
+                          onChange={(e) => setAmendForm((p) => ({ ...p, numeric_value: e.target.value }))}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Amended Alert Level</label>
+                      <select
+                        value={amendForm.abnormal_flag}
+                        onChange={(e) => setAmendForm((p) => ({ ...p, abnormal_flag: e.target.value }))}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
+                      >
+                        <option value="normal">Normal</option>
+                        {!isImaging && <option value="low">Low</option>}
+                        {!isImaging && <option value="high">High</option>}
+                        <option value="abnormal">Abnormal</option>
+                        <option value="critical">Critical</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Amended Findings / Result Text *</label>
+                    <textarea
+                      required
+                      rows={2}
+                      value={amendForm.result_text}
+                      onChange={(e) => setAmendForm((p) => ({ ...p, result_text: e.target.value }))}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
+                    />
+                  </div>
+                  {isImaging && (
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Amended Impression</label>
+                      <input
+                        type="text"
+                        value={amendForm.impression}
+                        onChange={(e) => setAmendForm((p) => ({ ...p, impression: e.target.value }))}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Mandatory Amendment Reason (min 5 chars) *</label>
+                    <input
+                      type="text"
+                      required
+                      minLength={5}
+                      value={amendForm.amendment_reason}
+                      onChange={(e) => setAmendForm((p) => ({ ...p, amendment_reason: e.target.value }))}
+                      placeholder="e.g. Recalibrated analyzer dilution factor / addendum from senior review"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5"
+                    />
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={busyAction === 'amend-report'}
+                      className="rounded-lg bg-indigo-600 px-4 py-1.5 font-semibold text-white hover:bg-indigo-700"
+                    >
+                      {busyAction === 'amend-report' ? 'Saving Amendment...' : 'Submit Formal Amendment'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {amendments.length > 0 && (
+                <div className="space-y-2">
+                  {amendments.map((amd) => (
+                    <div key={amd.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-indigo-900">
+                          Amendment #{amd.id} by {amd.amended_by_name || `User #${amd.amended_by}`}
+                        </span>
+                        <span className="text-slate-400">{formatDateTime(amd.amended_at)}</span>
+                      </div>
+                      <p className="text-slate-800"><strong>Reason:</strong> {amd.amendment_reason}</p>
+                      <p className="text-slate-500"><strong>Original Preserved:</strong> {amd.previous_result_text || '—'} ({amd.previous_abnormal_flag || 'normal'})</p>
+                      <p className="text-slate-900"><strong>Amended To:</strong> {amd.amended_result_text || '—'} ({amd.amended_abnormal_flag || 'normal'})</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

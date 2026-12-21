@@ -4,6 +4,7 @@ const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const visitsService = require('./visits.service');
 const { emitBillingEventTx, voidOrReverseBillingEventTx } = require('./billingEngine.service');
+const { assertConsultationClearedForServiceTx } = require('./paymentGate.service');
 
 const DISCHARGE_STATUSES = ['recovered', 'transferred', 'died', 'absconded'];
 const CONSULTATION_STATUSES = ['draft', 'finalized', 'amended'];
@@ -481,6 +482,9 @@ async function listPrescriptionsForVisit(visitId, executor = pool) {
        pr.cancelled_by,
        u_can.full_name AS cancelled_by_name,
        pr.cancelled_at,
+       pr.payment_gate_status,
+       pr.gate_cleared_at,
+       pr.gate_notes,
        (SELECT COUNT(*) FROM prescription_dispensations pd WHERE pd.prescription_id = pr.id AND pd.status = 'recorded') AS dispensing_count,
        pr.created_at
      FROM prescriptions pr
@@ -515,6 +519,9 @@ async function listPrescriptionsForVisit(visitId, executor = pool) {
       remaining_quantity: Math.max(0, qty - dispensedQty),
       unit_price: Number(r.unit_price || 0),
       status: r.status || 'prescribed',
+      payment_gate_status: r.payment_gate_status || 'awaiting_payment',
+      gate_cleared_at: r.gate_cleared_at || null,
+      gate_notes: r.gate_notes || null,
       status_reason: r.status_reason || null,
       dispensed_by: r.dispensed_by ? Number(r.dispensed_by) : null,
       dispensed_by_name: r.dispensed_by_name || null,
@@ -544,6 +551,9 @@ async function listServiceOrdersForVisit(visitId, executor = pool) {
        so.quantity,
        so.unit_price,
        so.status,
+       so.payment_gate_status,
+       so.gate_cleared_at,
+       so.gate_notes,
        so.priority,
        so.clinical_notes,
        so.workflow_stage,
@@ -558,6 +568,7 @@ async function listServiceOrdersForVisit(visitId, executor = pool) {
        ls.collected_at AS specimen_collected_at,
        CASE WHEN dr.id IS NULL OR dr.result_status = 'released' THEN so.result_text ELSE NULL END AS result_text,
        CASE WHEN dr.id IS NULL OR dr.result_status = 'released' THEN so.result_at ELSE NULL END AS result_at,
+       dr.id AS report_id,
        dr.result_status,
        dr.scheduled_for,
        dr.released_at,
@@ -567,6 +578,10 @@ async function listServiceOrdersForVisit(visitId, executor = pool) {
        CASE WHEN dr.result_status = 'released' THEN dr.reference_range ELSE NULL END AS reference_range,
        CASE WHEN dr.result_status = 'released' THEN dr.abnormal_flag ELSE NULL END AS abnormal_flag,
        CASE WHEN dr.result_status = 'released' THEN dr.impression ELSE NULL END AS impression,
+       CASE WHEN dr.result_status = 'released' THEN dr.critical_notified_at ELSE NULL END AS critical_notified_at,
+       CASE WHEN dr.result_status = 'released' THEN dr.critical_acknowledged_at ELSE NULL END AS critical_acknowledged_at,
+       CASE WHEN dr.result_status = 'released' THEN dr.critical_escalation_notes ELSE NULL END AS critical_escalation_notes,
+       CASE WHEN dr.result_status = 'released' THEN dr.amendment_count ELSE 0 END AS amendment_count,
        so.created_at
      FROM service_orders so
      LEFT JOIN services s ON s.id = so.service_id
@@ -596,6 +611,9 @@ async function listServiceOrdersForVisit(visitId, executor = pool) {
     quantity: Number(r.quantity || 1),
     unit_price: Number(r.unit_price || 0),
     status: r.status || 'ordered',
+    payment_gate_status: r.payment_gate_status || 'awaiting_payment',
+    gate_cleared_at: r.gate_cleared_at || null,
+    gate_notes: r.gate_notes || null,
     priority: r.priority || 'routine',
     clinical_notes: r.clinical_notes || null,
     workflow_stage: r.workflow_stage || 'pending',
@@ -604,6 +622,7 @@ async function listServiceOrdersForVisit(visitId, executor = pool) {
     specimen_collection_status: r.specimen_collection_status || null,
     specimen_rejection_reason: r.specimen_rejection_reason || null,
     specimen_collected_at: r.specimen_collected_at || null,
+    report_id: r.report_id ? Number(r.report_id) : null,
     result_status: r.result_status || null,
     scheduled_for: r.scheduled_for || null,
     released_at: r.released_at || null,
@@ -613,6 +632,10 @@ async function listServiceOrdersForVisit(visitId, executor = pool) {
     reference_range: r.reference_range || null,
     abnormal_flag: r.abnormal_flag || null,
     impression: r.impression || null,
+    critical_notified_at: r.critical_notified_at || null,
+    critical_acknowledged_at: r.critical_acknowledged_at || null,
+    critical_escalation_notes: r.critical_escalation_notes || null,
+    amendment_count: Number(r.amendment_count || 0),
     not_performed_reason: r.not_performed_reason || null,
     cancelled_by: r.cancelled_by ? Number(r.cancelled_by) : null,
     cancelled_by_name: r.cancelled_by_name || null,
@@ -660,7 +683,13 @@ async function getReleasedOrderReportForVisit({ visitId, orderId, expectedPatien
        dr.verified_at,
        dr.verification_notes,
        u_rel.full_name AS released_by_name,
-       dr.released_at
+       dr.released_at,
+       dr.critical_notified_at,
+       dr.critical_acknowledged_at,
+       dr.critical_escalation_notes,
+       u_ack.full_name AS critical_acknowledged_by_name,
+       dr.amendment_count,
+       dr.last_amended_at
      FROM service_orders so
      INNER JOIN visits v ON v.id = so.visit_id
      INNER JOIN patients p ON p.id = v.patient_id
@@ -670,6 +699,7 @@ async function getReleasedOrderReportForVisit({ visitId, orderId, expectedPatien
      LEFT JOIN users u_ent ON u_ent.id = dr.entered_by
      LEFT JOIN users u_ver ON u_ver.id = dr.verified_by
      LEFT JOIN users u_rel ON u_rel.id = dr.released_by
+     LEFT JOIN users u_ack ON u_ack.id = dr.critical_acknowledged_by
      WHERE so.id = ?
      LIMIT 1`,
     [orderId]
@@ -707,6 +737,34 @@ async function getReleasedOrderReportForVisit({ visitId, orderId, expectedPatien
     [orderId]
   );
 
+  let amendments = [];
+  try {
+    const [amdRows] = await pool.execute(
+      `SELECT dra.*, u.full_name AS amended_by_name
+       FROM diagnostic_report_amendments dra
+       LEFT JOIN users u ON u.id = dra.amended_by
+       WHERE dra.report_id = ?
+       ORDER BY dra.id DESC`,
+      [r.report_id]
+    );
+    amendments = amdRows.map((a) => ({
+      id: Number(a.id),
+      previous_result_text: a.previous_result_text || null,
+      previous_numeric_value: a.previous_numeric_value !== null && a.previous_numeric_value !== undefined ? Number(a.previous_numeric_value) : null,
+      previous_abnormal_flag: a.previous_abnormal_flag || null,
+      amended_result_text: a.new_result_text || null,
+      amended_numeric_value: a.new_numeric_value !== null && a.new_numeric_value !== undefined ? Number(a.new_numeric_value) : null,
+      amended_abnormal_flag: a.new_abnormal_flag || null,
+      amendment_reason: a.amendment_reason,
+      amended_by_name: a.amended_by_name || null,
+      amended_at: a.amended_at || null,
+    }));
+  } catch (err) {
+    if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+      throw err;
+    }
+  }
+
   return {
     order: {
       id: Number(r.id),
@@ -743,7 +801,14 @@ async function getReleasedOrderReportForVisit({ visitId, orderId, expectedPatien
       verification_notes: r.verification_notes || null,
       released_by_name: r.released_by_name || null,
       released_at: r.released_at || null,
+      critical_notified_at: r.critical_notified_at || null,
+      critical_acknowledged_at: r.critical_acknowledged_at || null,
+      critical_acknowledged_by_name: r.critical_acknowledged_by_name || null,
+      critical_escalation_notes: r.critical_escalation_notes || null,
+      amendment_count: Number(r.amendment_count || 0),
+      last_amended_at: r.last_amended_at || null,
     },
+    amendments,
     specimens: specimens.map((s) => ({
       id: Number(s.id),
       accession_no: s.accession_no,
@@ -936,6 +1001,26 @@ async function maybeEmitConsultationBillingTx(
   conn,
   { consultationId, visitId, patientId, preferredServiceId = null, actorId }
 ) {
+  try {
+    const [preBilled] = await conn.execute(
+      `SELECT ii.id
+       FROM invoice_items ii
+       JOIN invoices i ON i.id = ii.invoice_id
+       WHERE i.visit_id = ?
+         AND i.status NOT IN ('cancelled', 'refunded')
+         AND (ii.active_bill_key = ? OR ii.item_type = 'consultation')
+       LIMIT 1`,
+      [visitId, `vcon:${visitId}`]
+    );
+    if (preBilled.length > 0) {
+      return null;
+    }
+  } catch (err) {
+    if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+      throw err;
+    }
+  }
+
   const [conSrvRows] = await conn.execute(
     `SELECT id, rhic_code, name, department_id, COALESCE(billing_trigger, 'on_completion') AS billing_trigger
      FROM services
@@ -1014,6 +1099,13 @@ async function createConsultation({
     if (queueRows.length > 0 && ['completed', 'cancelled'].includes(queueRows[0].queue_status)) {
       throw new AppError(409, 'Visit queue is closed.', 'VISIT_NOT_ACTIVE');
     }
+
+    await assertConsultationClearedForServiceTx(conn, {
+      visitId,
+      actorId,
+      actionLabel: 'create_consultation',
+      requestMeta,
+    });
 
     const [insRes] = await conn.execute(
       `INSERT INTO consultations
@@ -1186,6 +1278,13 @@ async function updateConsultation({
       );
     }
 
+    await assertConsultationClearedForServiceTx(conn, {
+      visitId: Number(current.visit_id),
+      actorId,
+      actionLabel: 'update_consultation',
+      requestMeta,
+    });
+
     const next = {
       complaints: complaints !== undefined ? complaints : current.complaints,
       history_of_present_illness:
@@ -1302,6 +1401,13 @@ async function finalizeConsultation({
       );
     }
 
+    await assertConsultationClearedForServiceTx(conn, {
+      visitId: Number(current.visit_id),
+      actorId,
+      actionLabel: 'finalize_consultation',
+      requestMeta,
+    });
+
     await conn.execute(
       `UPDATE consultations
        SET status = 'finalized', finalized_by = ?, finalized_at = NOW(), updated_by = ?
@@ -1401,6 +1507,13 @@ async function amendConsultation({
         'CONSULTATION_NOT_FINALIZED'
       );
     }
+
+    await assertConsultationClearedForServiceTx(conn, {
+      visitId: Number(current.visit_id),
+      actorId,
+      actionLabel: 'amend_consultation',
+      requestMeta,
+    });
 
     const previousSnapshot = buildConsultationSnapshot(current);
     const next = {
@@ -1547,6 +1660,13 @@ async function addDiagnosisToConsultation({
       throw new AppError(409, 'Diagnoses on finalized consultations are locked against silent changes.', 'CONSULTATION_FINALIZED');
     }
 
+    await assertConsultationClearedForServiceTx(conn, {
+      visitId: Number(consultation.visit_id),
+      actorId,
+      actionLabel: 'add_consultation_diagnosis',
+      requestMeta,
+    });
+
     const [dRows] = await conn.execute(
       `SELECT id, name, is_active FROM diagnoses WHERE id = ? LIMIT 1`,
       [diagnosisId]
@@ -1636,6 +1756,13 @@ async function updateConsultationDiagnosis({
     if (consultation.status && consultation.status !== 'draft') {
       throw new AppError(409, 'Diagnoses on finalized consultations cannot be silently altered.', 'CONSULTATION_FINALIZED');
     }
+
+    await assertConsultationClearedForServiceTx(conn, {
+      visitId: Number(consultation.visit_id),
+      actorId,
+      actionLabel: 'update_consultation_diagnosis',
+      requestMeta,
+    });
 
     const [existingRows] = await conn.execute(
       `SELECT diagnosis_id, is_primary, diagnosis_type, notes
@@ -1929,6 +2056,7 @@ async function createServiceOrder({
   quantity = 1,
   priority = 'routine',
   clinicalNotes = null,
+  allowDuplicate = false,
   actorId,
   requestMeta = {},
 }) {
@@ -1989,18 +2117,83 @@ async function createServiceOrder({
       throw new AppError(404, 'Service not found in clinical catalog.', 'SERVICE_NOT_FOUND');
     }
     const srv = srvRows[0];
+    let isEmergencyVisit = Number(vRows[0].is_emergency_exception || 0) === 1;
+    try {
+      const [emRows] = await conn.execute(
+        `SELECT COALESCE(is_emergency_exception, 0) AS is_emergency_exception FROM visits WHERE id = ? LIMIT 1`,
+        [visitId]
+      );
+      if (emRows.length > 0) isEmergencyVisit = Number(emRows[0].is_emergency_exception || 0) === 1;
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+
+    try {
+      const [actSrvRows] = await conn.execute(
+        `SELECT COALESCE(is_active, 1) AS is_active FROM services WHERE id = ? LIMIT 1`,
+        [serviceId]
+      );
+      if (actSrvRows.length > 0 && Number(actSrvRows[0].is_active) !== 1 && !isEmergencyVisit) {
+        throw new AppError(409, 'Selected service is inactive in the clinical catalog.', 'SERVICE_INACTIVE');
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+
     const targetDeptId = departmentId || srv.department_id || null;
     if (targetDeptId) {
       try {
+        const [deptRows] = await conn.execute(
+          `SELECT id, COALESCE(is_active, 1) AS is_active FROM departments WHERE id = ? LIMIT 1`,
+          [targetDeptId]
+        );
+        if (deptRows.length === 0) {
+          throw new AppError(404, 'Selected performing department not found.', 'DEPARTMENT_NOT_FOUND');
+        }
+        if (Number(deptRows[0].is_active) !== 1 && !isEmergencyVisit) {
+          throw new AppError(409, 'Selected performing department is currently inactive.', 'DEPARTMENT_INACTIVE');
+        }
         const [dsAll] = await conn.execute(
           `SELECT department_id, is_active FROM department_services WHERE service_id = ?`,
           [serviceId]
         );
-        if (dsAll.length > 0) {
+        if (dsAll.length > 0 && !isEmergencyVisit) {
           const match = dsAll.find((r) => Number(r.department_id) === Number(targetDeptId) && Number(r.is_active) === 1);
           if (!match) {
             throw new AppError(409, 'This service is not active or configured for the selected department.', 'DEPARTMENT_SERVICE_UNAVAILABLE');
           }
+        }
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
+
+    if (!allowDuplicate) {
+      try {
+        const [dupRows] = await conn.execute(
+          `SELECT id FROM service_orders
+           WHERE visit_id = ?
+             AND service_id = ?
+             AND status = 'ordered'
+             AND workflow_stage = 'pending'
+             AND priority = ?
+             AND quantity = ?
+             AND COALESCE(clinical_notes, '') = COALESCE(?, '')
+           LIMIT 1`,
+          [visitId, serviceId, priority, quantity, clinicalNotes]
+        );
+        if (dupRows.length > 0) {
+          throw new AppError(
+            409,
+            `An identical pending order (#${dupRows[0].id}) already exists on this visit. Pass allow_duplicate=true if a repeat order is clinically intended.`,
+            'DUPLICATE_ACTIVE_ORDER'
+          );
         }
       } catch (err) {
         if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
@@ -2192,6 +2385,13 @@ async function completeConsultationVisit({
         'CONSULTATION_REQUIRED'
       );
     }
+
+    await assertConsultationClearedForServiceTx(conn, {
+      visitId: Number(visitId),
+      actorId,
+      actionLabel: 'complete_consultation_visit',
+      requestMeta,
+    });
 
     if (queueRows.length > 0) {
       await conn.execute(

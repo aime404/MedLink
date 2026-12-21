@@ -116,6 +116,13 @@ router.post(
   diagnosticsController.startImagingExam
 );
 
+router.post(
+  '/imaging/orders/:id/complete-exam',
+  authenticateUser,
+  requirePermission('imaging.report'),
+  diagnosticsController.completeImagingExam
+);
+
 router.put(
   '/imaging/orders/:id/report',
   authenticateUser,
@@ -142,6 +149,13 @@ router.post(
   authenticateUser,
   requireAnyPermission('consultations.create', 'consultations.update', 'lab.release', 'imaging.verify'),
   diagnosticsController.acknowledgeCriticalResult
+);
+
+router.post(
+  '/reports/:id/amend',
+  authenticateUser,
+  requireAnyPermission('lab.verify', 'lab.release', 'imaging.verify'),
+  diagnosticsController.amendDiagnosticReport
 );
 
 module.exports = router;

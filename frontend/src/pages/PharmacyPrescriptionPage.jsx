@@ -15,18 +15,22 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { hasPermission } from '../utils/permissions';
+import { hasAnyPermission, hasPermission } from '../utils/permissions';
+import { getVisitPaymentGates } from '../services/financeService';
+import PaymentGateBadge from '../components/common/PaymentGateBadge';
 import {
   cancelPharmacyPrescription,
   dispensePrescription,
   getPharmacyPrescriptionDetail,
+  listDrugsInventory,
   reverseDispensation,
+  substitutePrescriptionDrug,
 } from '../services/pharmacyService';
 import StatusBadge from '../components/common/StatusBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import ConfirmationModal from '../components/common/ConfirmationModal';
-import { formatDateTime, formatNumber } from '../utils/formatters';
+import { formatDateTime, formatNumber, formatRwf } from '../utils/formatters';
 import {
   generateDispenseRequestId,
   getDispensationStatusBadgeProps,
@@ -67,21 +71,35 @@ export default function PharmacyPrescriptionPage() {
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState(null);
+  const [itemGate, setItemGate] = useState(null);
+  const [catalogDrugs, setCatalogDrugs] = useState([]);
+  const [subForm, setSubForm] = useState({ substitute_drug_id: '', reason: '' });
+  const [substituting, setSubstituting] = useState(false);
+  const canOpenBilling = hasAnyPermission(user, ['finance.invoices.create', 'finance.invoices.view', 'finance.payments.collect', 'billing.manage']);
 
   const loadDetail = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const data = await getPharmacyPrescriptionDetail(id);
+      const [data, inv] = await Promise.all([
+        getPharmacyPrescriptionDetail(id),
+        canDispense ? listDrugsInventory().catch(() => ({ drugs: [] })) : Promise.resolve({ drugs: [] }),
+      ]);
       setDetail(data);
+      setCatalogDrugs(inv?.drugs || []);
       const rem = data?.prescription?.remaining_quantity ?? 0;
       setQtyInput(rem > 0 ? String(rem) : '');
+      if (data?.prescription?.visit_id) {
+        const gates = await getVisitPaymentGates(data.prescription.visit_id).catch(() => null);
+        const match = (gates?.prescriptions || []).find((g) => Number(g.id) === Number(data.prescription.id)) || null;
+        setItemGate(match);
+      }
     } catch (err) {
       setError(getApiErrorMessage(err, 'Failed to load prescription details.'));
     } finally {
       setLoading(false);
     }
-  }, [id]);
+  }, [id, canDispense]);
 
   useEffect(() => {
     loadDetail();
@@ -215,8 +233,29 @@ export default function PharmacyPrescriptionPage() {
 
   const rx = detail?.prescription;
   const history = detail?.dispensing_history || [];
+  const substitutions = detail?.substitutions || [];
   const auditHistory = detail?.audit_history || [];
   if (!rx) return null;
+
+  const handleSubstituteSubmit = async (e) => {
+    e.preventDefault();
+    if (!subForm.substitute_drug_id || !subForm.reason.trim()) return;
+    setSubstituting(true);
+    setFormError(null);
+    try {
+      const updated = await substitutePrescriptionDrug(rx.id, {
+        substitute_drug_id: Number(subForm.substitute_drug_id),
+        reason: subForm.reason.trim(),
+      });
+      setDetail(updated);
+      setSubForm({ substitute_drug_id: '', reason: '' });
+      setFeedback({ type: 'success', message: 'Authorized therapeutic substitution recorded.' });
+    } catch (err) {
+      setFormError(getApiErrorMessage(err, 'Failed to record therapeutic substitution.'));
+    } finally {
+      setSubstituting(false);
+    }
+  };
 
   const badge = getPharmacyStatusBadgeProps(rx.status);
   const canSubmitDispense =
@@ -286,6 +325,54 @@ export default function PharmacyPrescriptionPage() {
           <strong>Cancelled / Rejected:</strong> {rx.status_reason}
           {rx.cancelled_by_name && ` — by ${rx.cancelled_by_name}`}
           {rx.cancelled_at && ` (${formatDateTime(rx.cancelled_at)})`}
+        </div>
+      )}
+
+      {/* Stage 8: Individual Prescription Payment Clearance Banner */}
+      {rx.payment_gate_enforced && rx.status !== 'cancelled' && (
+        <div
+          className={`rounded-xl border p-4 text-xs space-y-1.5 ${
+            itemGate ? (itemGate.cleared ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950' : 'border-amber-300 bg-amber-50 text-amber-950') : 'border-slate-200 bg-white'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-sm">Individual Prescription Payment Clearance</span>
+              <PaymentGateBadge status={itemGate?.payment_gate_status || rx.payment_gate_status} />
+            </div>
+            <div className="flex items-center gap-2">
+              {canOpenBilling && itemGate && !itemGate.cleared && (
+                <Link
+                  to={`/billing?visit_id=${rx.visit_id}`}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-700"
+                >
+                  Invoice &amp; Collect Payment
+                </Link>
+              )}
+              <button
+                type="button"
+                onClick={loadDetail}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Refresh Clearance
+              </button>
+            </div>
+          </div>
+          {itemGate && (
+            <>
+              <div className="flex flex-wrap gap-4 text-[11px]">
+                <span>Patient Responsibility: <strong>{formatRwf(itemGate.patient_responsibility)}</strong></span>
+                <span>Insurer Responsibility: <strong>{formatRwf(itemGate.insurer_responsibility)}</strong></span>
+                <span>Paid: <strong>{formatRwf(itemGate.patient_paid)}</strong></span>
+                <span>Balance Due: <strong>{formatRwf(itemGate.balance_due)}</strong></span>
+              </div>
+              {!itemGate.cleared && itemGate.block_reason && (
+                <p className="font-medium text-amber-900">
+                  <strong>Blocked:</strong> {itemGate.block_reason}
+                </p>
+              )}
+            </>
+          )}
         </div>
       )}
 
@@ -438,6 +525,56 @@ export default function PharmacyPrescriptionPage() {
       </div>
 
       {/* Dispensing Form */}
+      {canDispense && rx.status !== 'cancelled' && Number(rx.dispensed_quantity || 0) === 0 && catalogDrugs.length > 0 && (
+        <form onSubmit={handleSubstituteSubmit} className="rounded-xl border border-indigo-200 bg-indigo-50/30 p-4 space-y-3 text-xs">
+          <div className="font-semibold text-slate-900">Authorized Therapeutic / Generic Substitution (Prior to Dispensing)</div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <select
+              required
+              value={subForm.substitute_drug_id}
+              onChange={(e) => setSubForm((p) => ({ ...p, substitute_drug_id: e.target.value }))}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2"
+            >
+              <option value="">Select active non-expired substitute...</option>
+              {catalogDrugs
+                .filter((d) => Number(d.id) !== Number(rx.drug_id) && d.is_active !== false && !d.is_expired && d.stock_qty > 0)
+                .map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name} (Stock: {d.stock_qty} · {formatRwf(d.unit_price)})
+                  </option>
+                ))}
+            </select>
+            <input
+              type="text"
+              required
+              minLength={5}
+              value={subForm.reason}
+              onChange={(e) => setSubForm((p) => ({ ...p, reason: e.target.value }))}
+              placeholder="Documented clinical/stock substitution reason..."
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2"
+            />
+            <button
+              type="submit"
+              disabled={substituting}
+              className="rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+            >
+              {substituting ? 'Substituting...' : 'Substitute Medication'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {substitutions.length > 0 && (
+        <div className="rounded-xl border border-indigo-200 bg-white p-4 space-y-2 text-xs">
+          <div className="font-semibold text-indigo-900">Recorded Medication Substitutions ({substitutions.length})</div>
+          {substitutions.map((s) => (
+            <div key={s.id} className="rounded bg-indigo-50/50 p-2 text-slate-700">
+              <strong>{s.original_drug_name}</strong> → <strong>{s.substitute_drug_name}</strong> · Reason: {s.reason} ({s.substituted_by_name || s.authorized_by_name || 'Pharmacist'})
+            </div>
+          ))}
+        </div>
+      )}
+
       {canSubmitDispense ? (
         <form
           onSubmit={handleDispenseSubmit}
@@ -535,11 +672,15 @@ export default function PharmacyPrescriptionPage() {
             </span>
             <button
               type="submit"
-              disabled={submitting}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-60"
+              disabled={submitting || Boolean(rx.payment_gate_enforced && itemGate && !itemGate.cleared)}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Pill className="h-4 w-4" />
-              {submitting ? 'Recording...' : 'Confirm Dispense'}
+              {submitting
+                ? 'Recording...'
+                : rx.payment_gate_enforced && itemGate && !itemGate.cleared
+                  ? 'Blocked — Awaiting Payment Clearance'
+                  : 'Confirm Dispense'}
             </button>
           </div>
         </form>

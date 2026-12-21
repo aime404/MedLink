@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
-import { hasPermission } from '../utils/permissions';
+import { hasPermission, hasAnyPermission } from '../utils/permissions';
 import * as financeService from '../services/financeService';
 import * as billingService from '../services/billingService';
 import PaymentGateBadge from '../components/common/PaymentGateBadge';
@@ -97,8 +97,10 @@ export default function FinanceAccountingPage() {
   const [gateVisitId, setGateVisitId] = useState('');
   const [gateData, setGateData] = useState(null);
   const [emergReason, setEmergReason] = useState('');
+  const [emergencyFollowups, setEmergencyFollowups] = useState([]);
 
   const canApprove = hasPermission(user, 'finance.approve');
+  const canResolveEmergencyFollowup = hasAnyPermission(user, ['billing.manage', 'finance.approve']);
   const canManageExpenses = hasPermission(user, 'finance.expenses.manage');
   const canCollectPayments = hasPermission(user, 'finance.payments.collect');
   const canManageShifts = hasPermission(user, 'finance.shifts.manage');
@@ -115,9 +117,8 @@ export default function FinanceAccountingPage() {
   const canCreateTariffRequest = canManageTariffs || canManageExpenses;
   const canAuthorizeEmergency =
     hasPermission(user, 'consultations.create') ||
-    hasPermission(user, 'triage.record') ||
-    hasPermission(user, 'billing.clearance.approve') ||
-    canApprove;
+    hasPermission(user, 'consultations.update') ||
+    hasPermission(user, 'triage.record');
   const canSyncGates =
     canCollectPayments ||
     hasPermission(user, 'finance.invoices.create') ||
@@ -193,6 +194,9 @@ export default function FinanceAccountingPage() {
         ]);
         setTariffRequests(reqs);
         setTariffs(Array.isArray(tList) ? tList : []);
+      } else if (activeTab === 'gates') {
+        const followups = await financeService.listEmergencyExceptions({ limit: 50 }).catch(() => []);
+        setEmergencyFollowups(Array.isArray(followups) ? followups : []);
       }
     } catch (e) {
       setError(e?.response?.data?.message || 'Failed to load finance data');
@@ -1041,23 +1045,51 @@ export default function FinanceAccountingPage() {
               </div>
 
               <div className="lg:col-span-2 space-y-4">
+                {gateData.consultation_gate && (
+                  <div className="bg-white rounded-xl border border-slate-200 p-4 text-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="font-semibold text-slate-900">Doctor Consultation Gate</h3>
+                      <PaymentGateBadge status={gateData.consultation_gate.payment_gate_status || gateData.consultation_gate.status} />
+                    </div>
+                    <div className="flex flex-wrap gap-4 text-slate-600">
+                      <span>Patient Share: <strong>{fmt(gateData.consultation_gate.patient_responsibility)} RWF</strong></span>
+                      <span>Insurer Share: <strong>{fmt(gateData.consultation_gate.insurer_responsibility)} RWF</strong></span>
+                      <span>Paid: <strong>{fmt(gateData.consultation_gate.patient_paid ?? gateData.consultation_gate.patient_paid_allocated)} RWF</strong></span>
+                      <span>Balance Due: <strong>{fmt(gateData.consultation_gate.balance_due)} RWF</strong></span>
+                    </div>
+                    {gateData.consultation_gate.block_reason && (
+                      <div className="text-amber-800 font-medium">{gateData.consultation_gate.block_reason}</div>
+                    )}
+                  </div>
+                )}
+
                 <div className="bg-white rounded-xl border border-slate-200 p-4">
                   <h3 className="font-semibold text-slate-900 mb-2">Service Orders ({gateData.service_orders?.length || 0})</h3>
                   <table className="w-full text-xs text-left">
                     <thead className="bg-slate-50">
-                      <tr><th className="p-2">Service</th><th className="p-2">Type</th><th className="p-2">Order Stage</th><th className="p-2">Payment Gate</th></tr>
+                      <tr>
+                        <th className="p-2">Service</th>
+                        <th className="p-2">Type</th>
+                        <th className="p-2">Patient / Insurer</th>
+                        <th className="p-2">Balance</th>
+                        <th className="p-2">Payment Gate</th>
+                      </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {(gateData.service_orders || []).map((o) => (
                         <tr key={o.id}>
-                          <td className="p-2">{o.service_name}</td>
+                          <td className="p-2">
+                            <div className="font-medium text-slate-900">{o.service_name}</div>
+                            {o.block_reason && <div className="text-[11px] text-amber-700">{o.block_reason}</div>}
+                          </td>
                           <td className="p-2 uppercase">{o.service_type}</td>
-                          <td className="p-2">{o.workflow_stage || o.status}</td>
+                          <td className="p-2">{fmt(o.patient_responsibility)} / {fmt(o.insurer_responsibility)}</td>
+                          <td className="p-2">{fmt(o.balance_due)}</td>
                           <td className="p-2"><PaymentGateBadge status={o.payment_gate_status} /></td>
                         </tr>
                       ))}
                       {(gateData.service_orders || []).length === 0 && (
-                        <tr><td colSpan={4} className="p-3 text-center text-slate-400">No service orders on this visit.</td></tr>
+                        <tr><td colSpan={5} className="p-3 text-center text-slate-400">No service orders on this visit.</td></tr>
                       )}
                     </tbody>
                   </table>
@@ -1067,19 +1099,29 @@ export default function FinanceAccountingPage() {
                   <h3 className="font-semibold text-slate-900 mb-2">Prescriptions ({gateData.prescriptions?.length || 0})</h3>
                   <table className="w-full text-xs text-left">
                     <thead className="bg-slate-50">
-                      <tr><th className="p-2">Medication</th><th className="p-2">Qty</th><th className="p-2">Rx Status</th><th className="p-2">Payment Gate</th></tr>
+                      <tr>
+                        <th className="p-2">Medication</th>
+                        <th className="p-2">Qty</th>
+                        <th className="p-2">Patient / Insurer</th>
+                        <th className="p-2">Balance</th>
+                        <th className="p-2">Payment Gate</th>
+                      </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {(gateData.prescriptions || []).map((rx) => (
                         <tr key={rx.id}>
-                          <td className="p-2">{rx.drug_name}</td>
+                          <td className="p-2">
+                            <div className="font-medium text-slate-900">{rx.drug_name}</div>
+                            {rx.block_reason && <div className="text-[11px] text-amber-700">{rx.block_reason}</div>}
+                          </td>
                           <td className="p-2">{rx.dispensed_quantity}/{rx.quantity}</td>
-                          <td className="p-2">{rx.status}</td>
+                          <td className="p-2">{fmt(rx.patient_responsibility)} / {fmt(rx.insurer_responsibility)}</td>
+                          <td className="p-2">{fmt(rx.balance_due)}</td>
                           <td className="p-2"><PaymentGateBadge status={rx.payment_gate_status} /></td>
                         </tr>
                       ))}
                       {(gateData.prescriptions || []).length === 0 && (
-                        <tr><td colSpan={4} className="p-3 text-center text-slate-400">No prescriptions on this visit.</td></tr>
+                        <tr><td colSpan={5} className="p-3 text-center text-slate-400">No prescriptions on this visit.</td></tr>
                       )}
                     </tbody>
                   </table>
@@ -1087,6 +1129,85 @@ export default function FinanceAccountingPage() {
               </div>
             </div>
           )}
+
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <h3 className="font-semibold text-slate-900 mb-2">
+              Emergency Clinical Exceptions — Financial Follow-Up ({emergencyFollowups.length})
+            </h3>
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50">
+                <tr>
+                  <th className="p-2">Visit</th>
+                  <th className="p-2">Patient</th>
+                  <th className="p-2">Authorized By</th>
+                  <th className="p-2">Clinical Justification</th>
+                  <th className="p-2">Unpaid Balance</th>
+                  <th className="p-2">Follow-Up</th>
+                  {canResolveEmergencyFollowup && <th className="p-2 text-right">Action</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {emergencyFollowups.map((ef) => {
+                  const totalPending =
+                    ef.total_outstanding_amount !== undefined
+                      ? Number(ef.total_outstanding_amount || 0)
+                      : Number(ef.unbilled_events_amount || 0) + Number(ef.unpaid_invoice_patient_balance || 0);
+                  const needsFollowup = !['reconciled', 'settled', 'waived'].includes(ef.followup_status);
+                  return (
+                    <tr key={ef.visit_id}>
+                      <td className="p-2 font-mono">{ef.visit_no}</td>
+                      <td className="p-2">{ef.patient_name} ({ef.patient_no})</td>
+                      <td className="p-2">{ef.authorized_by_name || 'Clinician'}</td>
+                      <td className="p-2">{ef.emergency_reason}</td>
+                      <td className="p-2 font-semibold">{fmt(totalPending)} RWF</td>
+                      <td className="p-2">
+                        <span
+                          className={`inline-flex rounded-full px-2 py-0.5 font-semibold ${
+                            needsFollowup
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {needsFollowup ? `Pending (${ef.followup_status})` : ef.followup_status === 'waived' ? 'Waived' : ef.followup_status === 'settled' ? 'Settled' : 'Reconciled'}
+                        </span>
+                      </td>
+                      {canResolveEmergencyFollowup && (
+                        <td className="p-2 text-right">
+                          {needsFollowup && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await financeService.resolveEmergencyExceptionFollowup(ef.visit_id, {
+                                    followup_status: totalPending > 0 ? 'invoiced' : 'settled',
+                                    resolution_notes: 'Reviewed and reconciled in Finance emergency follow-up queue',
+                                  });
+                                  setNotice(`Emergency follow-up updated for ${ef.visit_no}.`);
+                                  loadTabData();
+                                } catch (err) {
+                                  setError(err?.response?.data?.error?.message || 'Failed to update emergency follow-up.');
+                                }
+                              }}
+                              className="rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
+                            >
+                              Mark Follow-Up
+                            </button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+                {emergencyFollowups.length === 0 && (
+                  <tr>
+                    <td colSpan={canResolveEmergencyFollowup ? 7 : 6} className="p-3 text-center text-slate-400">
+                      No emergency clinical exceptions recorded.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

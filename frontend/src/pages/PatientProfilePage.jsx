@@ -960,12 +960,35 @@ export default function PatientProfilePage() {
               ) : (
                 <div className="space-y-2.5 text-xs">
                   {history.admissions.map((adm) => (
-                    <div key={`adm-${adm.id}`} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-                      <span className="font-semibold text-slate-900">
-                        {adm.ward_name || 'Ward'} · Bed {adm.bed_number || '—'}
-                      </span>{' '}
-                      <StatusBadge label={adm.status} tone="blue" />
-                      <p className="mt-1 text-slate-500">Admitted {formatDateTime(adm.admitted_at)}</p>
+                    <div key={`adm-${adm.id}`} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900">
+                          {adm.ward_name || 'Ward'} · Bed {adm.bed_number || '—'}
+                          {adm.visit_no ? ` (${adm.visit_no})` : ''}
+                        </span>
+                        <StatusBadge label={adm.status} tone={adm.status === 'admitted' ? 'blue' : 'emerald'} />
+                      </div>
+                      {adm.admission_reason && <p className="text-slate-700"><strong>Reason:</strong> {adm.admission_reason}</p>}
+                      <p className="text-slate-500">
+                        Admitted {formatDateTime(adm.admitted_at)}
+                        {adm.admitting_doctor_name ? ` by Dr. ${adm.admitting_doctor_name}` : ''}
+                      </p>
+                      {adm.discharged_at && (
+                        <div className="border-t border-slate-200 pt-1.5 mt-1 text-slate-700 space-y-0.5">
+                          <p><strong>Discharged:</strong> {formatDateTime(adm.discharged_at)} {adm.discharge_doctor_name ? `by Dr. ${adm.discharge_doctor_name}` : ''}</p>
+                          {adm.discharge_diagnosis && <p><strong>Discharge Dx:</strong> {adm.discharge_diagnosis}</p>}
+                          {adm.discharge_summary && <p><strong>Summary:</strong> {adm.discharge_summary}</p>}
+                          {adm.discharge_instructions && <p><strong>Instructions:</strong> {adm.discharge_instructions}</p>}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {(history.bed_transfers || []).map((bt) => (
+                    <div key={`bt-${bt.id}`} className="rounded-lg border border-indigo-100 bg-indigo-50/40 p-2.5 text-slate-700">
+                      <span className="font-semibold text-indigo-900">
+                        Bed Transfer: {bt.from_bed_number ? `Bed ${bt.from_bed_number}` : 'Initial'} → Bed {bt.to_bed_number} ({bt.to_ward_name})
+                      </span>
+                      <p className="text-[11px] text-slate-600">{bt.transfer_reason} · {formatDateTime(bt.transferred_at)}</p>
                     </div>
                   ))}
                   {history.insurances.map((ins) => (
@@ -1094,6 +1117,19 @@ export default function PatientProfilePage() {
                         <p className="text-slate-700 bg-slate-50 rounded px-2 py-1 border border-slate-100">
                           {so.result_text}
                         </p>
+                      )}
+                      {(so.abnormal_flag === 'critical' || Number(so.amendment_count || 0) > 0) && (
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {so.abnormal_flag === 'critical' && (
+                            <StatusBadge
+                              label={so.critical_acknowledged_at ? 'Critical — Acknowledged' : 'Critical Finding'}
+                              tone={so.critical_acknowledged_at ? 'emerald' : 'red'}
+                            />
+                          )}
+                          {Number(so.amendment_count || 0) > 0 && (
+                            <StatusBadge label={`Amended ×${so.amendment_count}`} tone="indigo" />
+                          )}
+                        </div>
                       )}
                     </div>
                   ))}
@@ -1227,6 +1263,148 @@ export default function PatientProfilePage() {
                 })}
               </div>
             )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            {/* Nursing Assessments, Care Plans & Shift Handovers */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3">
+              <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <HeartPulse className="h-4 w-4 text-pink-600" />
+                Nursing Care Plans, Assessments &amp; Handovers ({formatNumber(history.nursing_assessments?.length || 0)})
+              </h3>
+              {!history.nursing_assessments || history.nursing_assessments.length === 0 ? (
+                <p className="text-xs text-slate-500">No nursing assessments, care plans, or shift handovers recorded yet.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {history.nursing_assessments.map((na) => (
+                    <div key={`na-${na.id}`} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold uppercase text-slate-900">
+                          {String(na.assessment_type).replace(/_/g, ' ')}
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          {na.assessed_by_name} · {formatDateTime(na.assessed_at)}
+                        </span>
+                      </div>
+                      <p className="text-slate-700">{na.findings}</p>
+                      {na.care_plan && <p className="text-slate-600"><strong>Care Plan:</strong> {na.care_plan}</p>}
+                      {Number(na.escalation_required) === 1 && (
+                        <p className="text-red-700 font-semibold">
+                          Escalated to clinician{na.escalated_to_doctor_name ? ` (Dr. ${na.escalated_to_doctor_name})` : ''}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Medication Administration Record (MAR) */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3">
+              <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <Pill className="h-4 w-4 text-emerald-600" />
+                Medication Administration Record — MAR ({formatNumber(history.mar_records?.length || 0)})
+              </h3>
+              {!history.mar_records || history.mar_records.length === 0 ? (
+                <p className="text-xs text-slate-500">No administered medications recorded in MAR yet.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {history.mar_records.map((m) => (
+                    <div key={`mar-${m.id}`} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900">
+                          {m.drug_name} — {m.dose_given} ({m.route})
+                        </span>
+                        <StatusBadge
+                          label={m.administration_status}
+                          tone={m.administration_status === 'administered' ? 'emerald' : 'amber'}
+                        />
+                      </div>
+                      {m.notes && <p className="text-slate-600">{m.notes}</p>}
+                      <p className="text-[11px] text-slate-500">
+                        By {m.administered_by_name} · {formatDateTime(m.administered_at)}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            {/* Referrals & Consents */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Referrals ({formatNumber(history.referrals?.length || 0)}) &amp; Informed Consents ({formatNumber(history.consents?.length || 0)})
+              </h3>
+              {(!history.referrals || history.referrals.length === 0) && (!history.consents || history.consents.length === 0) ? (
+                <p className="text-xs text-slate-500">No internal/external referrals or procedure consents recorded yet.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {(history.referrals || []).map((r) => (
+                    <div key={`ref-${r.id}`} className="rounded-lg border border-slate-200 p-2.5 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900">
+                          Referral ({r.referral_scope}) → {r.to_department_name || r.receiving_facility || 'Destination'}
+                        </span>
+                        <StatusBadge label={r.transfer_status} tone={r.transfer_status === 'received' ? 'emerald' : 'blue'} />
+                      </div>
+                      <p className="text-slate-700">{r.reason}</p>
+                      {r.followup_notes && <p className="text-emerald-700"><strong>Follow-Up:</strong> {r.followup_notes}</p>}
+                    </div>
+                  ))}
+                  {(history.consents || []).map((c) => (
+                    <div key={`con-${c.id}`} className="rounded-lg border border-slate-200 p-2.5 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900">
+                          {c.consent_no} · {c.procedure_name}
+                        </span>
+                        <StatusBadge
+                          label={c.consent_status}
+                          tone={c.consent_status === 'consented' ? 'emerald' : 'red'}
+                        />
+                      </div>
+                      <p className="text-slate-600">Signed by {c.patient_or_guardian_name} ({c.signature_method})</p>
+                      {c.refusal_reason && <p className="text-red-700">Reason: {c.refusal_reason}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Medical Certificates & Clinical Incidents */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Medical Certificates ({formatNumber(history.certificates?.length || 0)}) &amp; Incidents ({formatNumber(history.incidents?.length || 0)})
+              </h3>
+              {(!history.certificates || history.certificates.length === 0) && (!history.incidents || history.incidents.length === 0) ? (
+                <p className="text-xs text-slate-500">No medical certificates or patient-linked clinical incidents recorded.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  {(history.certificates || []).map((cert) => (
+                    <div key={`cert-${cert.id}`} className="rounded-lg border border-slate-200 p-2.5 flex items-center justify-between">
+                      <div>
+                        <p className="font-semibold text-slate-900">{cert.doc_ref} · {cert.cert_type}</p>
+                        <p className="text-slate-500">Issued by Dr. {cert.doctor_name} · {formatDateTime(cert.issued_at)}</p>
+                      </div>
+                      <StatusBadge label="Issued" tone="emerald" />
+                    </div>
+                  ))}
+                  {(history.incidents || []).map((inc) => (
+                    <div key={`inc-${inc.id}`} className="rounded-lg border border-amber-200 bg-amber-50/40 p-2.5 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900">{inc.incident_no} · {inc.incident_type}</span>
+                        <StatusBadge label={`${inc.severity} · ${inc.investigation_status}`} tone="amber" />
+                      </div>
+                      {inc.description && <p className="text-slate-700">{inc.description}</p>}
+                      {!inc.investigation_restricted && inc.investigation_findings && (
+                        <p className="text-indigo-800"><strong>Findings:</strong> {inc.investigation_findings}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">

@@ -83,6 +83,7 @@ export default function InvoiceDetailPage() {
   const [amountInput, setAmountInput] = useState('');
   const [payRef, setPayRef] = useState('');
   const [payNotes, setPayNotes] = useState('');
+  const [itemAllocations, setItemAllocations] = useState({});
   const [clientReqId, setClientReqId] = useState(() => generatePaymentRequestId());
 
   // Reversal & Cancel & Adjustment modals
@@ -179,6 +180,15 @@ export default function InvoiceDetailPage() {
       return;
     }
 
+    const allocEntries = Object.entries(itemAllocations)
+      .map(([itemId, val]) => ({ invoice_item_id: Number(itemId), amount: Number(val) }))
+      .filter((a) => Number.isFinite(a.amount) && a.amount > 0);
+    const allocSum = allocEntries.reduce((s, a) => s + a.amount, 0);
+    if (allocSum > check.amount + 0.001) {
+      setActionError(`Total item allocations (${formatRwf(allocSum)}) cannot exceed payment amount (${formatRwf(check.amount)}).`);
+      return;
+    }
+
     setBusyAction('pay');
     setActionError(null);
     try {
@@ -190,9 +200,11 @@ export default function InvoiceDetailPage() {
         payment_reference: payRef.trim() || undefined,
         notes: payNotes.trim() || undefined,
         client_request_id: clientReqId,
+        item_allocations: payType !== 'insurance' && allocEntries.length > 0 ? allocEntries : undefined,
       });
       setPayRef('');
       setPayNotes('');
+      setItemAllocations({});
       setClientReqId(generatePaymentRequestId());
       applyUpdated(updated, `Recorded receipt ${updated.payment?.receipt_no || ''} (${formatRwf(check.amount)}).`);
     } catch (err) {
@@ -659,6 +671,48 @@ export default function InvoiceDetailPage() {
               />
             </div>
           </div>
+
+          {payType !== 'insurance' && (detail?.items || []).length > 1 && (
+            <div className="rounded-lg border border-blue-200 bg-white p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-800">
+                  Explicit Line Allocation (for partial grouped-invoice payments — no auto-FIFO)
+                </span>
+                <span className="text-slate-600">
+                  Allocated: <strong>{formatRwf(Object.values(itemAllocations).reduce((s, v) => s + (Number(v) || 0), 0))}</strong>
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {(detail?.items || []).map((it) => {
+                  const patShare = Number(it.patient_share ?? it.line_total ?? 0);
+                  const insShare = Number(it.insurance_share || 0);
+                  const prevPaid = Number(it.allocated_patient_paid || 0);
+                  const remDue = it.patient_balance_due !== undefined ? Number(it.patient_balance_due) : Math.max(0, patShare - prevPaid);
+                  return (
+                    <div key={it.id} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center rounded border border-slate-100 bg-slate-50 px-2.5 py-1.5 text-[11px]">
+                      <div className="sm:col-span-5 font-medium text-slate-800">{it.description}</div>
+                      <div className="sm:col-span-4 text-slate-600">
+                        Pat: {formatRwf(patShare)} · Ins: {formatRwf(insShare)} · Due: <strong>{formatRwf(remDue)}</strong>
+                      </div>
+                      <div className="sm:col-span-3">
+                        <input
+                          type="number"
+                          min="0"
+                          max={remDue}
+                          step="0.01"
+                          disabled={remDue <= 0}
+                          placeholder={`Max ${remDue}`}
+                          value={itemAllocations[it.id] ?? ''}
+                          onChange={(e) => setItemAllocations({ ...itemAllocations, [it.id]: e.target.value })}
+                          className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="flex justify-end">
             <button

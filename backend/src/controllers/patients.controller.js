@@ -580,6 +580,7 @@ async function getPatientHistory(req, res, next) {
       includeInsuranceDetails,
       includeTriage,
       includeConsultations,
+      canInvestigateIncidents: userPerms.has('incidents.investigate'),
     });
     return res.status(200).json({
       success: true,

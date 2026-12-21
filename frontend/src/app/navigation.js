@@ -191,13 +191,13 @@ export const NAVIGATION_ITEMS = [
   },
   {
     key: 'finance',
-    label: 'Financial Overview',
+    label: 'Management Finance',
     path: '/admin/finance',
     icon: Wallet,
     section: 'Analytics',
     implemented: true,
-    scheduledPhase: 'Phase 4C',
-    guard: { requiredPermissions: ['reports.view', 'billing.manage'] },
+    scheduledPhase: 'Stage 10',
+    guard: { anyPermissions: ['reports.view', 'finance.approve', 'billing.manage', 'finance.payments.collect'] },
   },
   {
     key: 'bed-occupancy',
@@ -216,8 +216,8 @@ export const NAVIGATION_ITEMS = [
     icon: BarChart3,
     section: 'Analytics',
     implemented: true,
-    scheduledPhase: 'Stage 4',
-    guard: { requiredPermissions: ['reports.view'] },
+    scheduledPhase: 'Stage 11',
+    guard: { anyPermissions: ['reports.view', 'hmis.view'] },
   },
   {
     key: 'departments',

@@ -1,17 +1,22 @@
 const express = require('express');
 const { authenticateUser, requireAnyPermission, requirePermission } = require('../middleware/auth.middleware');
 const ctrl = require('../controllers/hospitalOps.controller');
+const mgmtCtrl = require('../controllers/managementOperations.controller');
 
 const router = express.Router();
 
-// Wards, Beds & Inpatient Admissions
+// Wards, Beds, Admission Requests & Inpatient Admissions
 router.get('/wards-beds', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage'), ctrl.getWardsAndBeds);
+router.get('/admission-requests', authenticateUser, requireAnyPermission('admissions.view', 'admissions.create', 'admissions.manage', 'consultations.create'), ctrl.listAdmissionRequests);
+router.post('/admission-requests', authenticateUser, requireAnyPermission('consultations.create', 'consultations.update', 'admissions.create'), ctrl.createAdmissionRequest);
+router.post('/admission-requests/:id/review', authenticateUser, requireAnyPermission('admissions.create', 'admissions.manage'), ctrl.reviewAdmissionRequest);
 router.get('/admissions', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage'), ctrl.listAdmissions);
 router.get('/admissions/:id', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage'), ctrl.getAdmission);
 router.post('/admissions', authenticateUser, requireAnyPermission('admissions.create', 'admissions.manage'), ctrl.createAdmission);
 router.post('/admissions/:id/transfer-bed', authenticateUser, requireAnyPermission('admissions.update', 'admissions.manage'), ctrl.transferBed);
 router.post('/admissions/:id/notes', authenticateUser, requireAnyPermission('admissions.update', 'admissions.manage', 'consultations.create', 'clinical.mar.record'), ctrl.addAdmissionNote);
-router.post('/admissions/:id/discharge', authenticateUser, requireAnyPermission('admissions.update', 'admissions.manage'), ctrl.dischargeAdmission);
+router.post('/admissions/:id/request-discharge', authenticateUser, requireAnyPermission('admissions.create', 'admissions.manage', 'admissions.update', 'consultations.create', 'consultations.update'), ctrl.requestDischarge);
+router.post('/admissions/:id/discharge', authenticateUser, requireAnyPermission('admissions.create', 'admissions.manage', 'consultations.update'), ctrl.dischargeAdmission);
 
 // Medication Administration Record (MAR) & Nursing Assessments
 router.get('/visits/:visitId/mar', authenticateUser, requireAnyPermission('clinical.mar.record', 'admissions.view', 'consultations.view', 'nursing.procedures.record'), ctrl.listMar);
@@ -37,7 +42,12 @@ router.post('/incidents/:id/investigate', authenticateUser, requirePermission('i
 router.get('/certificates', authenticateUser, requireAnyPermission('patients.view', 'certificates.issue'), ctrl.listCertificates);
 router.post('/certificates', authenticateUser, requirePermission('certificates.issue'), ctrl.issueCertificate);
 
-// Operational Reporting Summary
+// Operational Reporting Summary & Stage 11 Management Operations Dashboards
 router.get('/reports/summary', authenticateUser, requirePermission('reports.view'), ctrl.getOperationalReports);
+router.get('/management/overview', authenticateUser, requireAnyPermission('reports.view', 'hmis.view'), mgmtCtrl.getOverview);
+router.get('/management/departments', authenticateUser, requireAnyPermission('reports.view', 'hmis.view'), mgmtCtrl.getDepartments);
+router.get('/management/staff-workload', authenticateUser, requireAnyPermission('reports.view', 'hmis.view', 'hr.staff.view'), mgmtCtrl.getStaffWorkload);
+router.get('/management/resources', authenticateUser, requireAnyPermission('reports.view', 'hmis.view'), mgmtCtrl.getResources);
+router.get('/management/export', authenticateUser, requireAnyPermission('reports.view', 'hmis.export'), mgmtCtrl.exportReport);
 
 module.exports = router;

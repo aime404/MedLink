@@ -536,13 +536,43 @@ async function authorizeEmergencyException(req, res, next) {
   try {
     const visitId = parsePositiveInt(req.params.visitId);
     if (!visitId) throw new AppError(400, 'Invalid visit ID.', 'VALIDATION_ERROR');
+    const serviceOrderId = req.body?.service_order_id ? parsePositiveInt(req.body.service_order_id) : null;
+    const prescriptionId = req.body?.prescription_id ? parsePositiveInt(req.body.prescription_id) : null;
     const data = await paymentGateService.authorizeEmergencyException({
       visitId,
+      serviceOrderId,
+      prescriptionId,
       reason: req.body?.reason,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
     return res.status(200).json({ success: true, message: 'Emergency clinical exception authorized.', data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function listEmergencyExceptionFollowups(req, res, next) {
+  try {
+    const data = await paymentGateService.listEmergencyExceptionFollowups();
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function resolveEmergencyExceptionFollowup(req, res, next) {
+  try {
+    const visitId = parsePositiveInt(req.params.visitId);
+    if (!visitId) throw new AppError(400, 'Invalid visit ID.', 'VALIDATION_ERROR');
+    const data = await paymentGateService.resolveEmergencyExceptionFollowup({
+      visitId,
+      followupStatus: req.body?.followup_status,
+      resolutionNotes: req.body?.resolution_notes,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, message: 'Emergency financial follow-up updated.', data });
   } catch (err) {
     return next(err);
   }
@@ -606,6 +636,8 @@ module.exports = {
   rejectTariffChangeRequest,
   getVisitPaymentGateSummary,
   authorizeEmergencyException,
+  listEmergencyExceptionFollowups,
+  resolveEmergencyExceptionFollowup,
   syncVisitPaymentGates,
   listTariffImports,
 };

@@ -85,6 +85,11 @@ export async function startImagingExam(orderId, payload = {}) {
   return response.data?.data;
 }
 
+export async function completeImagingExam(orderId, payload = {}) {
+  const response = await apiClient.post(`/diagnostics/imaging/orders/${orderId}/complete-exam`, payload);
+  return response.data?.data;
+}
+
 export async function saveImagingDraftReport(orderId, payload) {
   const response = await apiClient.put(`/diagnostics/imaging/orders/${orderId}/report`, payload);
   return response.data?.data;
@@ -97,5 +102,15 @@ export async function verifyAndReleaseImagingReport(orderId, payload = {}) {
 
 export async function cancelImagingOrder(orderId, payload) {
   const response = await apiClient.post(`/diagnostics/imaging/orders/${orderId}/cancel`, payload);
+  return response.data?.data;
+}
+
+export async function acknowledgeCriticalResult(reportId, payload = {}) {
+  const response = await apiClient.post(`/diagnostics/reports/${reportId}/acknowledge-critical`, payload);
+  return response.data?.data;
+}
+
+export async function amendDiagnosticReport(reportId, payload) {
+  const response = await apiClient.post(`/diagnostics/reports/${reportId}/amend`, payload);
   return response.data?.data;
 }

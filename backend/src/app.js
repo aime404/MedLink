@@ -58,6 +58,7 @@ app.use('/api/diagnostics', diagnosticsRoutes);
 app.use('/api/billing', billingRoutes);
 app.use('/api/finance', financeRoutes);
 app.use('/api/operations', hospitalOpsRoutes);
+app.use('/api/hospital-ops', hospitalOpsRoutes);
 app.use('/api/facility', facilityConfigRoutes);
 
 app.use(notFoundHandler);

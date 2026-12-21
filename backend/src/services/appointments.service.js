@@ -747,6 +747,7 @@ async function checkInAppointment({
     serviceId: serviceId !== undefined && serviceId !== null ? serviceId : appt.service_id,
     payerType,
     patientInsuranceId,
+    paymentGateEnforced: true,
     isNewCase,
     initialQueueStatus,
     handoffNotes,

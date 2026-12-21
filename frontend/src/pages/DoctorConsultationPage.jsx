@@ -29,6 +29,7 @@ import {
   cancelPrescription,
   cancelServiceOrder,
   completeConsultationVisit,
+  completeServiceOrderProcedure,
   createConsultation,
   createPrescription,
   createServiceOrder,
@@ -40,7 +41,14 @@ import {
   updateConsultation,
   updateDiagnosis,
 } from '../services/consultationsService';
+import {
+  authorizeEmergencyException,
+  getVisitPaymentGates,
+} from '../services/financeService';
+import { createAdmissionRequest, getWardsAndBeds, listAdmissionRequests } from '../services/operationsService';
+import { acknowledgeCriticalResult } from '../services/diagnosticsService';
 import StatusBadge from '../components/common/StatusBadge';
+import PaymentGateBadge from '../components/common/PaymentGateBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import ConfirmationModal from '../components/common/ConfirmationModal';
@@ -97,6 +105,10 @@ export default function DoctorConsultationPage() {
   const canOrderServices = hasPermission(user, 'orders.create');
 
   const [workspace, setWorkspace] = useState(null);
+  const [gateSummary, setGateSummary] = useState(null);
+  const [emergReason, setEmergReason] = useState('');
+  const [authorizingEmergency, setAuthorizingEmergency] = useState(false);
+  const [completingOrderId, setCompletingOrderId] = useState(null);
   const [catalogs, setCatalogs] = useState({ diagnoses: [], drugs: [], services: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -171,6 +183,19 @@ export default function DoctorConsultationPage() {
   const [dischargeStatus, setDischargeStatus] = useState('recovered');
   const [completingVisit, setCompletingVisit] = useState(false);
 
+  // Stage 9: Doctor Inpatient Admission Request
+  const [wardsList, setWardsList] = useState([]);
+  const [visitAdmissionRequests, setVisitAdmissionRequests] = useState([]);
+  const [admReqForm, setAdmReqForm] = useState({
+    requested_ward_id: '',
+    priority: 'routine',
+    admission_reason: '',
+    provisional_diagnosis: '',
+    clinical_notes: '',
+  });
+  const [requestingAdmission, setRequestingAdmission] = useState(false);
+  const [ackingReportId, setAckingReportId] = useState(null);
+
   // Released diagnostic report modal
   const [reportModal, setReportModal] = useState({
     open: false,
@@ -200,12 +225,18 @@ export default function DoctorConsultationPage() {
     setLoading(true);
     setError(null);
     try {
-      const [ws, cat] = await Promise.all([
+      const [ws, cat, gates, wb, admReqs] = await Promise.all([
         getVisitClinicalWorkspace(visitId),
         getClinicalCatalogs().catch(() => ({ diagnoses: [], drugs: [], services: [] })),
+        getVisitPaymentGates(visitId).catch(() => null),
+        getWardsAndBeds().catch(() => ({ wards: [] })),
+        listAdmissionRequests({ visit_id: visitId }).catch(() => []),
       ]);
       setWorkspace(ws);
       setCatalogs(cat || { diagnoses: [], drugs: [], services: [] });
+      setGateSummary(gates);
+      setWardsList(wb?.wards || []);
+      setVisitAdmissionRequests(admReqs || []);
     } catch (err) {
       setError(getApiErrorMessage(err, 'Could not load consultation workspace.'));
     } finally {
@@ -519,6 +550,40 @@ export default function DoctorConsultationPage() {
     }
   };
 
+  const handleCompleteProcedureOrder = async (orderId) => {
+    setCompletingOrderId(orderId);
+    setError(null);
+    try {
+      await completeServiceOrderProcedure(orderId, {});
+      setFeedback(`Service order #${orderId} delivered and marked completed.`);
+      await loadWorkspace();
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Could not complete procedure order (verify payment clearance).'));
+    } finally {
+      setCompletingOrderId(null);
+    }
+  };
+
+  const handleAuthorizeEmergency = async (e) => {
+    e.preventDefault();
+    if (!emergReason || emergReason.trim().length < 5) {
+      setError('Emergency clinical justification must be at least 5 characters.');
+      return;
+    }
+    setAuthorizingEmergency(true);
+    setError(null);
+    try {
+      await authorizeEmergencyException(visitId, { reason: emergReason.trim() });
+      setEmergReason('');
+      setFeedback('Emergency clinical exception authorized and logged for finance follow-up.');
+      await loadWorkspace();
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Failed to authorize emergency clinical exception.'));
+    } finally {
+      setAuthorizingEmergency(false);
+    }
+  };
+
   const handleCompleteVisit = async () => {
     setCompletingVisit(true);
     setError(null);
@@ -558,6 +623,14 @@ export default function DoctorConsultationPage() {
   const vBadge = getVisitBadgeProps(visit.status);
   const isClosed = ['completed', 'cancelled'].includes(visit.status);
   const latestTriage = visit.triage_history?.[0] || null;
+  const consultationGate = gateSummary?.consultation_gate || null;
+  const isConsultationBlocked = Boolean(
+    gateSummary?.visit?.payment_gate_enforced &&
+    consultationGate &&
+    consultationGate.cleared === false
+  );
+  const gateOrderMap = new Map((gateSummary?.service_orders || []).map((g) => [Number(g.id), g]));
+  const gateRxMap = new Map((gateSummary?.prescriptions || []).map((g) => [Number(g.id), g]));
   const filteredServices = filterServicesByType(catalogs.services || [], serviceTypeFilter);
   const diagTerm = diagSearch.trim().toLowerCase();
   const filteredDiagnoses = (catalogs.diagnoses || []).filter(
@@ -635,12 +708,14 @@ export default function DoctorConsultationPage() {
             </select>
             <button
               type="button"
-              disabled={completingVisit || consultations.length === 0}
+              disabled={completingVisit || consultations.length === 0 || isConsultationBlocked}
               onClick={handleCompleteVisit}
               title={
-                consultations.length === 0
-                  ? 'Save a consultation note before completing visit'
-                  : 'Complete consultation and close visit'
+                isConsultationBlocked
+                  ? consultationGate?.block_reason || 'Consultation payment clearance required'
+                  : consultations.length === 0
+                    ? 'Save a consultation note before completing visit'
+                    : 'Complete consultation and close visit'
               }
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
             >
@@ -858,6 +933,82 @@ export default function DoctorConsultationPage() {
       {/* TAB 1: CONSULTATIONS & DIAGNOSES */}
       {activeTab === 'consultation' && (
         <div className="space-y-6">
+          {consultationGate && (
+            <div
+              className={`rounded-xl border p-4 space-y-2.5 text-xs ${
+                isConsultationBlocked
+                  ? 'border-amber-300 bg-amber-50 text-amber-950'
+                  : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Lock className="h-4 w-4" />
+                  <span className="font-semibold">
+                    Doctor Consultation Individual Payment Gate
+                  </span>
+                  <PaymentGateBadge status={consultationGate.payment_gate_status || consultationGate.status} />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={loadWorkspace}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Refresh Clearance
+                  </button>
+                  {isConsultationBlocked && (
+                    <Link
+                      to={`/billing?visit_id=${visit.id}`}
+                      className="rounded-lg bg-blue-600 px-3 py-1 font-semibold text-white hover:bg-blue-700"
+                    >
+                      Invoice &amp; Collect Payment
+                    </Link>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-4 text-[11px]">
+                <span>
+                  Patient Share: <strong>{formatRwf(consultationGate.patient_responsibility || 0)}</strong>
+                </span>
+                <span>
+                  Insurer Share: <strong>{formatRwf(consultationGate.insurer_responsibility || 0)}</strong>
+                </span>
+                <span>
+                  Paid: <strong>{formatRwf(consultationGate.patient_paid ?? consultationGate.patient_paid_allocated ?? 0)}</strong>
+                </span>
+                <span>
+                  Balance Due: <strong>{formatRwf(consultationGate.balance_due || 0)}</strong>
+                </span>
+              </div>
+              {isConsultationBlocked && (
+                <p className="font-medium text-amber-900">
+                  Blocked: {consultationGate.block_reason || 'Consultation fee requires payment clearance before clinical consultation delivery.'}
+                </p>
+              )}
+              {isConsultationBlocked && (canCreateConsultation || canUpdateConsultation) && !isClosed && (
+                <form onSubmit={handleAuthorizeEmergency} className="flex flex-wrap items-center gap-2 pt-2 border-t border-amber-200">
+                  <input
+                    type="text"
+                    required
+                    minLength={5}
+                    value={emergReason}
+                    onChange={(e) => setEmergReason(e.target.value)}
+                    placeholder="Document emergency clinical justification (min 5 chars)..."
+                    className="flex-1 min-w-[240px] rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs text-slate-900"
+                  />
+                  <button
+                    type="submit"
+                    disabled={authorizingEmergency}
+                    className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    {authorizingEmergency ? 'Authorizing...' : 'Authorize Emergency Exception'}
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
           {(canCreateConsultation || (editingConsultationId && canUpdateConsultation)) && !isClosed && (
             <form
               onSubmit={(e) => handleSaveConsultation(e, 'draft')}
@@ -1136,7 +1287,8 @@ export default function DoctorConsultationPage() {
               <div className="flex flex-wrap justify-end gap-2.5">
                 <button
                   type="submit"
-                  disabled={savingConsult}
+                  disabled={savingConsult || isConsultationBlocked}
+                  title={isConsultationBlocked ? consultationGate?.block_reason || 'Consultation payment clearance required' : undefined}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-60"
                 >
                   <FilePlus2 className="h-4 w-4" />
@@ -1149,7 +1301,8 @@ export default function DoctorConsultationPage() {
                 {!editingConsultationId && canUpdateConsultation && (
                   <button
                     type="button"
-                    disabled={savingConsult}
+                    disabled={savingConsult || isConsultationBlocked}
+                    title={isConsultationBlocked ? consultationGate?.block_reason || 'Consultation payment clearance required' : undefined}
                     onClick={() => handleSaveConsultation(null, 'finalized')}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-60"
                   >
@@ -1702,27 +1855,40 @@ export default function DoctorConsultationPage() {
                           />
                         </div>
                       </td>
-                      <td className="px-4 py-3">
-                        <StatusBadge
-                          label={
-                            pr.status === 'partially_dispensed'
-                              ? 'Partially Dispensed'
-                              : pr.status === 'dispensed'
-                                ? 'Dispensed'
-                                : pr.status === 'cancelled'
-                                  ? 'Cancelled'
-                                  : 'Prescribed'
-                          }
-                          tone={
-                            pr.status === 'dispensed'
-                              ? 'emerald'
-                              : pr.status === 'partially_dispensed'
-                                ? 'indigo'
-                                : pr.status === 'cancelled'
-                                  ? 'red'
-                                  : 'blue'
-                          }
-                        />
+                       <td className="px-4 py-3">
+                         <div className="flex flex-wrap items-center gap-1.5">
+                           <StatusBadge
+                             label={
+                               pr.status === 'partially_dispensed'
+                                 ? 'Partially Dispensed'
+                                 : pr.status === 'dispensed'
+                                   ? 'Dispensed'
+                                   : pr.status === 'cancelled'
+                                     ? 'Cancelled'
+                                     : 'Prescribed'
+                             }
+                             tone={
+                               pr.status === 'dispensed'
+                                 ? 'emerald'
+                                 : pr.status === 'partially_dispensed'
+                                   ? 'indigo'
+                                   : pr.status === 'cancelled'
+                                     ? 'red'
+                                     : 'blue'
+                             }
+                           />
+                           {pr.status !== 'cancelled' && (
+                             <PaymentGateBadge
+                               status={gateRxMap.get(Number(pr.id))?.payment_gate_status || pr.payment_gate_status}
+                             />
+                           )}
+                         </div>
+                         {gateRxMap.get(Number(pr.id)) && pr.status !== 'cancelled' && (
+                           <p className="mt-1 text-[11px] text-slate-500">
+                             Patient: {formatRwf(gateRxMap.get(Number(pr.id)).patient_responsibility || 0)} · Insurer:{' '}
+                             {formatRwf(gateRxMap.get(Number(pr.id)).insurer_responsibility || 0)}
+                           </p>
+                         )}
                         {pr.dispensed_by_name && pr.status !== 'cancelled' && (
                           <p className="mt-1 text-[11px] text-slate-500">
                             By {pr.dispensed_by_name}
@@ -1936,10 +2102,24 @@ export default function DoctorConsultationPage() {
                                   : 'amber'
                             }
                           />
+                          {o.status !== 'cancelled' && (
+                            <PaymentGateBadge
+                              status={gateOrderMap.get(Number(o.id))?.payment_gate_status || o.payment_gate_status}
+                            />
+                          )}
                           {o.abnormal_flag && o.abnormal_flag !== 'normal' && (
                             <StatusBadge label={String(o.abnormal_flag).toUpperCase()} tone="red" />
                           )}
                         </div>
+                        {gateOrderMap.get(Number(o.id)) && o.status !== 'cancelled' && (
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            Patient: {formatRwf(gateOrderMap.get(Number(o.id)).patient_responsibility || 0)} · Insurer:{' '}
+                            {formatRwf(gateOrderMap.get(Number(o.id)).insurer_responsibility || 0)}
+                            {gateOrderMap.get(Number(o.id)).cleared === false && gateOrderMap.get(Number(o.id)).block_reason
+                              ? ` · ${gateOrderMap.get(Number(o.id)).block_reason}`
+                              : ''}
+                          </p>
+                        )}
                         {o.specimen_collection_status === 'rejected' && o.specimen_rejection_reason && (
                           <p className="mt-1 text-[11px] text-red-600">
                             Specimen rejected: {o.specimen_rejection_reason}
@@ -1974,6 +2154,56 @@ export default function DoctorConsultationPage() {
                             View Released Report
                           </button>
                         )}
+                        {o.result_status === 'released' && o.abnormal_flag === 'critical' && !o.critical_acknowledged_at && o.report_id && (
+                          <button
+                            type="button"
+                            disabled={ackingReportId === o.report_id}
+                            onClick={async () => {
+                              setAckingReportId(o.report_id);
+                              try {
+                                await acknowledgeCriticalResult(o.report_id, {
+                                  escalation_notes: 'Critical result reviewed in doctor consultation workspace',
+                                });
+                                setFeedback('Critical diagnostic finding acknowledged and logged.');
+                                await loadWorkspace();
+                              } catch (err) {
+                                setError(getApiErrorMessage(err, 'Failed to acknowledge critical result.'));
+                              } finally {
+                                setAckingReportId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded bg-red-600 px-2.5 py-1 text-white font-semibold hover:bg-red-700"
+                          >
+                            <AlertTriangle className="h-3 w-3" />
+                            {ackingReportId === o.report_id ? 'Acknowledging...' : 'Acknowledge Critical'}
+                          </button>
+                        )}
+                        {o.result_status === 'released' && o.critical_acknowledged_at && (
+                          <span className="inline-flex items-center rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 border border-emerald-200">
+                            Critical Ack ✓
+                          </span>
+                        )}
+                        {!['lab', 'imaging'].includes(String(o.service_type || '').toLowerCase()) &&
+                          o.status === 'ordered' &&
+                          !isClosed && (
+                            <button
+                              type="button"
+                              disabled={
+                                completingOrderId === o.id ||
+                                gateOrderMap.get(Number(o.id))?.cleared === false
+                              }
+                              title={
+                                gateOrderMap.get(Number(o.id))?.cleared === false
+                                  ? gateOrderMap.get(Number(o.id))?.block_reason || 'Payment clearance required'
+                                  : 'Deliver and complete procedure'
+                              }
+                              onClick={() => handleCompleteProcedureOrder(o.id)}
+                              className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-emerald-700 font-medium hover:bg-emerald-100 disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="h-3 w-3" />
+                              {completingOrderId === o.id ? 'Completing...' : 'Complete Procedure'}
+                            </button>
+                          )}
                         {canOrderServices && !isClosed && o.status === 'ordered' && (!o.workflow_stage || o.workflow_stage === 'pending') && (
                           <button
                             type="button"
@@ -2067,6 +2297,110 @@ export default function DoctorConsultationPage() {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Stage 9: Doctor Inpatient Admission Request Panel */}
+      {(canCreateConsultation || canUpdateConsultation) && !isClosed && (
+        <div className="rounded-xl border border-indigo-200 bg-white p-5 shadow-xs space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Inpatient Admission Request (Ward &amp; Bed Assignment)</h2>
+              <p className="text-slate-500">Request inpatient admission for ward review and concurrency-safe bed assignment.</p>
+            </div>
+            {visitAdmissionRequests.length > 0 && (
+              <StatusBadge
+                label={`Latest Request: ${visitAdmissionRequests[0].status.toUpperCase()}`}
+                tone={visitAdmissionRequests[0].status === 'admitted' ? 'emerald' : visitAdmissionRequests[0].status === 'rejected' ? 'red' : 'amber'}
+              />
+            )}
+          </div>
+          {!visitAdmissionRequests.some((r) => r.status === 'requested' || r.status === 'admitted') ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!admReqForm.admission_reason.trim()) return;
+                setRequestingAdmission(true);
+                setError(null);
+                try {
+                  await createAdmissionRequest({
+                    visit_id: Number(visitId),
+                    consultation_id: consultations[0]?.id || undefined,
+                    preferred_ward_id: admReqForm.requested_ward_id ? Number(admReqForm.requested_ward_id) : undefined,
+                    urgency: admReqForm.priority,
+                    admission_reason: admReqForm.admission_reason.trim(),
+                    provisional_diagnosis: admReqForm.provisional_diagnosis.trim() || undefined,
+                    clinical_notes: admReqForm.clinical_notes.trim() || undefined,
+                  });
+                  setAdmReqForm({
+                    requested_ward_id: '',
+                    priority: 'routine',
+                    admission_reason: '',
+                    provisional_diagnosis: '',
+                    clinical_notes: '',
+                  });
+                  setFeedback('Inpatient admission request sent to Inpatient Admissions & Ward Management.');
+                  await loadWorkspace();
+                } catch (err) {
+                  setError(getApiErrorMessage(err, 'Failed to request inpatient admission.'));
+                } finally {
+                  setRequestingAdmission(false);
+                }
+              }}
+              className="grid grid-cols-1 gap-3 sm:grid-cols-4"
+            >
+              <select
+                aria-label="Preferred ward"
+                value={admReqForm.requested_ward_id}
+                onChange={(e) => setAdmReqForm((p) => ({ ...p, requested_ward_id: e.target.value }))}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2"
+              >
+                <option value="">Any Active Ward</option>
+                {wardsList.map((w) => (
+                  <option key={w.id} value={w.id}>{w.ward_name} ({w.ward_type})</option>
+                ))}
+              </select>
+              <select
+                aria-label="Admission priority"
+                value={admReqForm.priority}
+                onChange={(e) => setAdmReqForm((p) => ({ ...p, priority: e.target.value }))}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2"
+              >
+                <option value="routine">Routine Admission</option>
+                <option value="urgent">Urgent Admission</option>
+                <option value="emergency">Emergency Admission</option>
+              </select>
+              <input
+                type="text"
+                required
+                minLength={3}
+                placeholder="Admission Reason (required) *"
+                value={admReqForm.admission_reason}
+                onChange={(e) => setAdmReqForm((p) => ({ ...p, admission_reason: e.target.value }))}
+                className="rounded-lg border border-slate-300 px-3 py-2"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="Provisional Dx"
+                  value={admReqForm.provisional_diagnosis}
+                  onChange={(e) => setAdmReqForm((p) => ({ ...p, provisional_diagnosis: e.target.value }))}
+                  className="flex-1 rounded-lg border border-slate-300 px-3 py-2"
+                />
+                <button
+                  type="submit"
+                  disabled={requestingAdmission}
+                  className="rounded-lg bg-indigo-600 px-3.5 py-2 font-semibold text-white hover:bg-indigo-700 disabled:opacity-60 whitespace-nowrap"
+                >
+                  {requestingAdmission ? 'Sending...' : 'Request Admission'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="rounded-lg bg-indigo-50/70 border border-indigo-100 px-3 py-2 text-slate-700">
+              Active inpatient admission request recorded ({visitAdmissionRequests[0].admission_reason}) — Status: <strong>{visitAdmissionRequests[0].status}</strong>.
+            </div>
+          )}
         </div>
       )}
 
@@ -2312,7 +2646,25 @@ export default function DoctorConsultationPage() {
                   <p>Entered by: {reportModal.data.report.entered_by_name || 'Specialist'} ({formatDateTime(reportModal.data.report.entered_at)})</p>
                   <p>Verified by: {reportModal.data.report.verified_by_name || 'Reviewer'} ({formatDateTime(reportModal.data.report.verified_at)})</p>
                   <p>Released by: {reportModal.data.report.released_by_name || 'Authorizer'} ({formatDateTime(reportModal.data.report.released_at)})</p>
+                  {reportModal.data.report.critical_acknowledged_at && (
+                    <p className="text-emerald-700 font-semibold">
+                      Critical Result Acknowledged by {reportModal.data.report.critical_acknowledged_by_name || 'Clinician'} ({formatDateTime(reportModal.data.report.critical_acknowledged_at)})
+                    </p>
+                  )}
                 </div>
+
+                {reportModal.data.amendments?.length > 0 && (
+                  <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-1.5">
+                    <p className="font-semibold text-indigo-950">Formal Post-Release Amendments ({reportModal.data.amendments.length})</p>
+                    {reportModal.data.amendments.map((amd) => (
+                      <div key={amd.id} className="rounded bg-white p-2 border border-indigo-100 text-[11px]">
+                        <p className="font-semibold text-slate-800">Reason: {amd.amendment_reason} — by {amd.amended_by_name}</p>
+                        <p className="text-slate-500">Original: {amd.previous_result_text || '—'}</p>
+                        <p className="text-slate-900">Amended: {amd.amended_result_text || '—'}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>

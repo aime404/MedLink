@@ -17,14 +17,17 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { hasPermission } from '../utils/permissions';
 import {
+  adjustDrugStock,
   getPharmacyDashboard,
   listDispensations,
   listDrugsInventory,
   listPharmacyPrescriptions,
+  listStockMovements,
   reverseDispensation,
 } from '../services/pharmacyService';
 import StatCard from '../components/common/StatCard';
 import StatusBadge from '../components/common/StatusBadge';
+import PaymentGateBadge from '../components/common/PaymentGateBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import EmptyState from '../components/common/EmptyState';
@@ -44,6 +47,7 @@ function getApiErrorMessage(err, fallback) {
 export default function PharmacyPage() {
   const { user } = useAuth();
   const canDispense = hasPermission(user, 'pharmacy.dispense');
+  const canManageStock = hasPermission(user, 'pharmacy.stock.manage');
 
   const [activeTab, setActiveTab] = useState('queue');
   const [dashboard, setDashboard] = useState(null);
@@ -72,6 +76,16 @@ export default function PharmacyPage() {
   // Inventory state
   const [drugs, setDrugs] = useState([]);
   const [drugSearch, setDrugSearch] = useState('');
+  const [movements, setMovements] = useState([]);
+  const [stockForm, setStockForm] = useState({
+    drug_id: '',
+    movement_type: 'restock',
+    quantity_change: '',
+    batch_number: '',
+    expiry_date: '',
+    reason: '',
+  });
+  const [adjustingStock, setAdjustingStock] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -131,14 +145,48 @@ export default function PharmacyPage() {
     setLoading(true);
     setError(null);
     try {
-      const data = await listDrugsInventory({ search: drugSearch.trim() || undefined });
+      const [data, movs] = await Promise.all([
+        listDrugsInventory({ search: drugSearch.trim() || undefined }),
+        listStockMovements().catch(() => []),
+      ]);
       setDrugs(data?.drugs || []);
+      setMovements(movs || []);
     } catch (err) {
       setError(getApiErrorMessage(err, 'Failed to load drug stock inventory.'));
     } finally {
       setLoading(false);
     }
   }, [drugSearch]);
+
+  const handleAdjustStock = async (e) => {
+    e.preventDefault();
+    if (!stockForm.drug_id || !stockForm.quantity_change) return;
+    setAdjustingStock(true);
+    setError(null);
+    try {
+      await adjustDrugStock(Number(stockForm.drug_id), {
+        movement_type: stockForm.movement_type,
+        quantity_delta: Number(stockForm.quantity_change),
+        batch_number: stockForm.batch_number.trim() || undefined,
+        expiry_date: stockForm.expiry_date || undefined,
+        reason: stockForm.reason.trim(),
+      });
+      setStockForm({
+        drug_id: '',
+        movement_type: 'restock',
+        quantity_change: '',
+        batch_number: '',
+        expiry_date: '',
+        reason: '',
+      });
+      setFeedback({ type: 'success', message: 'Drug stock movement recorded and inventory updated.' });
+      await loadDrugs();
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Failed to record stock movement.'));
+    } finally {
+      setAdjustingStock(false);
+    }
+  };
 
   useEffect(() => {
     if (activeTab === 'queue') {
@@ -436,8 +484,15 @@ export default function PharmacyPage() {
                             <p className="font-medium text-slate-800">{rx.prescribed_by_name || 'Clinician'}</p>
                             <p className="text-[11px] text-slate-400">{formatDateTime(rx.created_at)}</p>
                           </td>
-                          <td className="px-4 py-3">
-                            <StatusBadge label={badge.label} tone={badge.tone} />
+                          <td className="px-4 py-3 space-y-1">
+                            <div>
+                              <StatusBadge label={badge.label} tone={badge.tone} />
+                            </div>
+                            {rx.payment_gate_enforced && rx.status !== 'cancelled' && (
+                              <div>
+                                <PaymentGateBadge status={rx.payment_gate_status} />
+                              </div>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap">
                             <Link
@@ -625,6 +680,75 @@ export default function PharmacyPage() {
       {/* TAB 3: DRUG INVENTORY */}
       {activeTab === 'inventory' && (
         <div className="space-y-4">
+          {canManageStock && (
+            <form onSubmit={handleAdjustStock} className="rounded-xl border border-blue-200 bg-white p-4 shadow-xs space-y-3">
+              <div className="text-sm font-semibold text-slate-900">Record Stock Movement (Restock / Return / Adjustment)</div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-6">
+                <select
+                  required
+                  aria-label="Stock medication"
+                  value={stockForm.drug_id}
+                  onChange={(e) => setStockForm((p) => ({ ...p, drug_id: e.target.value }))}
+                  className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                >
+                  <option value="">Select Medication...</option>
+                  {drugs.map((d) => (
+                    <option key={d.id} value={d.id}>{d.name} (Stock: {d.stock_qty})</option>
+                  ))}
+                </select>
+                <select
+                  value={stockForm.movement_type}
+                  onChange={(e) => setStockForm((p) => ({ ...p, movement_type: e.target.value }))}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                >
+                  <option value="restock">Restock (+)</option>
+                  <option value="return">Ward Return (+)</option>
+                  <option value="adjustment">Audit / Expiry Adjustment (+/-)</option>
+                </select>
+                <input
+                  type="number"
+                  required
+                  placeholder="Qty (+/-)"
+                  value={stockForm.quantity_change}
+                  onChange={(e) => setStockForm((p) => ({ ...p, quantity_change: e.target.value }))}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+                <input
+                  type="text"
+                  placeholder="Batch / Lot #"
+                  value={stockForm.batch_number}
+                  onChange={(e) => setStockForm((p) => ({ ...p, batch_number: e.target.value }))}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+                <input
+                  type="date"
+                  aria-label="Expiry date"
+                  value={stockForm.expiry_date}
+                  onChange={(e) => setStockForm((p) => ({ ...p, expiry_date: e.target.value }))}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  type="text"
+                  required
+                  minLength={3}
+                  placeholder="Documented stock movement reason (invoice #, audit ref, expiry write-off)..."
+                  value={stockForm.reason}
+                  onChange={(e) => setStockForm((p) => ({ ...p, reason: e.target.value }))}
+                  className="flex-1 min-w-[240px] rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={adjustingStock}
+                  className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  {adjustingStock ? 'Saving...' : 'Post Stock Movement'}
+                </button>
+              </div>
+            </form>
+          )}
+
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="relative max-w-md">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -654,26 +778,79 @@ export default function PharmacyPage() {
                     <tr>
                       <th className="px-4 py-3">Code</th>
                       <th className="px-4 py-3">Medication Name</th>
-                      <th className="px-4 py-3">Unit</th>
+                      <th className="px-4 py-3">Batch &amp; Expiry</th>
                       <th className="px-4 py-3">Unit Price (RWF)</th>
-                      <th className="px-4 py-3">Available Stock</th>
+                      <th className="px-4 py-3">Available Stock &amp; Alerts</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {drugs.map((dr) => (
                       <tr key={dr.id} className="hover:bg-slate-50/70">
                         <td className="px-4 py-3 font-mono text-xs text-slate-600">{dr.code || '—'}</td>
-                        <td className="px-4 py-3 font-semibold text-slate-900">{dr.name}</td>
-                        <td className="px-4 py-3 text-xs text-slate-600">{dr.unit || '—'}</td>
+                        <td className="px-4 py-3 font-semibold text-slate-900">
+                          {dr.name}
+                          {dr.is_active === false && (
+                            <span className="ml-2 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">INACTIVE</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-600">
+                          <div>Batch: <span className="font-mono">{dr.batch_number || '—'}</span></div>
+                          <div>Expiry: {dr.expiry_date || '—'}</div>
+                        </td>
                         <td className="px-4 py-3 text-xs text-slate-700">{formatNumber(dr.unit_price)}</td>
                         <td className="px-4 py-3">
-                          <StatusBadge
-                            label={`${formatNumber(dr.stock_qty)} ${dr.unit || 'units'}`}
-                            tone={dr.stock_qty <= 20 ? 'red' : 'emerald'}
-                          />
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <StatusBadge
+                              label={`${formatNumber(dr.stock_qty)} ${dr.unit || 'units'}`}
+                              tone={dr.is_low_stock || dr.stock_qty <= 20 ? 'red' : 'emerald'}
+                            />
+                            {dr.is_expired && <StatusBadge label="EXPIRED — BLOCKED" tone="red" />}
+                            {!dr.is_expired && dr.expiring_soon && <StatusBadge label="Expiring ≤30d" tone="amber" />}
+                            {dr.is_low_stock && <StatusBadge label="Low Stock" tone="amber" />}
+                          </div>
                         </td>
                       </tr>
                     ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {movements.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+              <div className="border-b border-slate-200 bg-slate-50 px-5 py-3 text-xs font-semibold uppercase text-slate-600">
+                Recent Stock Movement Ledger ({movements.length})
+              </div>
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-slate-100 text-xs">
+                  <thead className="bg-white text-left text-slate-400">
+                    <tr>
+                      <th className="px-4 py-2">Timestamp</th>
+                      <th className="px-4 py-2">Medication</th>
+                      <th className="px-4 py-2">Type</th>
+                      <th className="px-4 py-2">Change / Balance</th>
+                      <th className="px-4 py-2">Reason &amp; Actor</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {movements.slice(0, 20).map((m) => {
+                      const delta = Number(m.quantity_delta ?? m.quantity_change ?? 0);
+                      return (
+                        <tr key={m.id}>
+                          <td className="px-4 py-2 text-slate-500">{formatDateTime(m.created_at)}</td>
+                          <td className="px-4 py-2 font-semibold text-slate-800">{m.drug_name}</td>
+                          <td className="px-4 py-2 uppercase font-mono text-slate-600">{m.movement_type}</td>
+                          <td className="px-4 py-2">
+                            <span className={delta >= 0 ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+                              {delta >= 0 ? `+${delta}` : delta}
+                            </span>{' '}
+                            (Bal: {m.balance_after ?? m.new_qty ?? '—'})
+                          </td>
+                          <td className="px-4 py-2 text-slate-600">{m.reason || '—'} · {m.performed_by_name || m.recorded_by_name || ''}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

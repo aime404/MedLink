@@ -124,6 +124,13 @@ router.post(
 );
 
 router.post(
+  '/service-orders/:id/complete',
+  authenticateUser,
+  requireAnyPermission('nursing.procedures.record', 'consultations.create', 'consultations.update', 'orders.create'),
+  consultationsController.completeServiceOrderProcedure
+);
+
+router.post(
   '/service-orders/:id/cancel',
   authenticateUser,
   requirePermission('orders.create'),

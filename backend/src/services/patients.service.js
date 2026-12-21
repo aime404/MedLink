@@ -964,6 +964,7 @@ async function getPatientHistory(
     includeInsuranceDetails = false,
     includeTriage = false,
     includeConsultations = false,
+    canInvestigateIncidents = false,
   } = {}
 ) {
   const [patientRows] = await pool.execute(
@@ -1084,14 +1085,29 @@ async function getPatientHistory(
   const [admissions] = await pool.execute(
     `SELECT
        adm.id,
+       adm.visit_id,
+       v.visit_no,
        adm.status,
        adm.admitted_at,
+       adm.admission_reason,
+       adm.admission_diagnosis,
+       adm.discharge_requested_at,
+       adm.discharged_at,
+       adm.discharge_diagnosis,
+       adm.discharge_summary,
+       adm.discharge_instructions,
+       adm.discharge_financial_status,
        b.bed_number,
        w.ward_name,
-       w.ward_type
+       w.ward_type,
+       u_adm.full_name AS admitting_doctor_name,
+       u_dis.full_name AS discharge_doctor_name
      FROM admissions adm
+     LEFT JOIN visits v ON v.id = adm.visit_id
      LEFT JOIN beds b ON b.id = adm.bed_id
      LEFT JOIN wards w ON w.id = b.ward_id
+     LEFT JOIN users u_adm ON u_adm.id = adm.admitting_doctor_id
+     LEFT JOIN users u_dis ON u_dis.id = adm.discharge_doctor_id
      WHERE adm.patient_id = ?
      ORDER BY adm.admitted_at DESC, adm.id DESC
      LIMIT 25`,
@@ -1153,6 +1169,9 @@ async function getPatientHistory(
        CASE WHEN dr.result_status = 'released' THEN dr.unit ELSE NULL END AS unit,
        CASE WHEN dr.result_status = 'released' THEN dr.reference_range ELSE NULL END AS reference_range,
        CASE WHEN dr.result_status = 'released' THEN dr.impression ELSE NULL END AS impression,
+       CASE WHEN dr.result_status = 'released' THEN dr.critical_notified_at ELSE NULL END AS critical_notified_at,
+       CASE WHEN dr.result_status = 'released' THEN dr.critical_acknowledged_at ELSE NULL END AS critical_acknowledged_at,
+       CASE WHEN dr.result_status = 'released' THEN dr.amendment_count ELSE 0 END AS amendment_count,
        so.created_at
      FROM service_orders so
      INNER JOIN visits v ON v.id = so.visit_id
@@ -1324,10 +1343,20 @@ async function getPatientHistory(
     }
   };
 
-  const [marRecords, nursingAssessments, referrals, consents, certificates, incidents] = await Promise.all([
+  const [
+    marRecords,
+    nursingAssessments,
+    referrals,
+    consents,
+    certificates,
+    rawIncidents,
+    bedTransfers,
+    admissionRequests,
+    reportAmendments,
+  ] = await Promise.all([
     includeConsultations || includeTriage
       ? safeOptionalRows(
-          `SELECT m.id, m.visit_id, m.dose_given, m.route, m.administration_status, m.notes, m.administered_at, d.name AS drug_name, u.full_name AS administered_by_name
+          `SELECT m.id, m.visit_id, m.admission_id, m.prescription_id, m.dose_given, m.route, m.administration_status, m.notes, m.administered_at, d.name AS drug_name, u.full_name AS administered_by_name
            FROM medication_administrations m
            JOIN drugs d ON d.id = m.drug_id
            JOIN users u ON u.id = m.administered_by
@@ -1337,23 +1366,31 @@ async function getPatientHistory(
       : Promise.resolve([]),
     includeConsultations || includeTriage
       ? safeOptionalRows(
-          `SELECT na.id, na.visit_id, na.assessment_type, na.findings, na.wound_site, na.care_provided, na.escalation_required, na.assessed_at, u.full_name AS assessed_by_name
+          `SELECT na.id, na.visit_id, na.admission_id, na.assessment_type, na.findings, na.wound_site, na.care_provided, na.care_plan,
+                  na.escalation_required, na.escalated_to_doctor_id, u_esc.full_name AS escalated_to_doctor_name,
+                  na.handover_to_user_id, u_ho.full_name AS handover_to_user_name,
+                  na.assessed_at, u.full_name AS assessed_by_name
            FROM nursing_assessments na
            JOIN users u ON u.id = na.assessed_by
+           LEFT JOIN users u_esc ON u_esc.id = na.escalated_to_doctor_id
+           LEFT JOIN users u_ho ON u_ho.id = na.handover_to_user_id
            WHERE na.patient_id = ? ORDER BY na.id DESC LIMIT 50`,
           [patientId]
         )
       : Promise.resolve([]),
     safeOptionalRows(
-      `SELECT t.id, t.visit_id, t.referral_scope, t.receiving_facility, t.urgency, t.reason, t.transfer_status, t.decided_at, td.name AS to_department_name
+      `SELECT t.id, t.visit_id, t.referral_scope, t.receiving_facility, t.urgency, t.reason, t.clinical_summary,
+              t.transfer_status, t.followup_notes, t.followup_recorded_at, t.decided_at,
+              fd.name AS from_department_name, td.name AS to_department_name
        FROM transfers t
+       LEFT JOIN departments fd ON fd.id = t.from_department_id
        LEFT JOIN departments td ON td.id = t.to_department_id
        WHERE COALESCE(t.patient_id, (SELECT v.patient_id FROM visits v WHERE v.id = t.visit_id LIMIT 1)) = ?
        ORDER BY t.id DESC LIMIT 30`,
       [patientId]
     ),
     safeOptionalRows(
-      `SELECT id, consent_no, visit_id, procedure_name, consent_status, refusal_reason, patient_or_guardian_name, signature_method, recorded_at
+      `SELECT id, consent_no, visit_id, service_order_id, procedure_name, consent_status, refusal_reason, patient_or_guardian_name, signature_method, recorded_at
        FROM patient_consents WHERE patient_id = ? ORDER BY id DESC LIMIT 30`,
       [patientId]
     ),
@@ -1365,12 +1402,68 @@ async function getPatientHistory(
     ),
     includeConsultations
       ? safeOptionalRows(
-          `SELECT id, incident_no, visit_id, incident_type, severity, investigation_status, reported_at
+          `SELECT id, incident_no, visit_id, incident_type, severity, description, investigation_status,
+                  investigation_findings, corrective_action, reported_at
            FROM clinical_incidents WHERE patient_id = ? ORDER BY id DESC LIMIT 30`,
           [patientId]
         )
       : Promise.resolve([]),
+    safeOptionalRows(
+      `SELECT bt.id, bt.admission_id, bt.transfer_reason, bt.transferred_at,
+              fb.bed_number AS from_bed_number, fw.ward_name AS from_ward_name,
+              tb.bed_number AS to_bed_number, tw.ward_name AS to_ward_name,
+              u.full_name AS transferred_by_name
+       FROM bed_transfers bt
+       JOIN admissions a ON a.id = bt.admission_id
+       LEFT JOIN beds fb ON fb.id = bt.from_bed_id
+       LEFT JOIN wards fw ON fw.id = fb.ward_id
+       JOIN beds tb ON tb.id = bt.to_bed_id
+       LEFT JOIN wards tw ON tw.id = tb.ward_id
+       LEFT JOIN users u ON u.id = bt.transferred_by
+       WHERE a.patient_id = ?
+       ORDER BY bt.id DESC LIMIT 50`,
+      [patientId]
+    ),
+    safeOptionalRows(
+      `SELECT ar.id, ar.visit_id, ar.urgency, ar.admission_reason, ar.provisional_diagnosis, ar.status, ar.created_at AS requested_at,
+              w.ward_name AS preferred_ward_name, u.full_name AS requested_by_name
+       FROM admission_requests ar
+       LEFT JOIN wards w ON w.id = ar.preferred_ward_id
+       LEFT JOIN users u ON u.id = ar.requested_by
+       WHERE ar.patient_id = ?
+       ORDER BY ar.id DESC LIMIT 30`,
+      [patientId]
+    ),
+    safeOptionalRows(
+      `SELECT dra.id, dra.service_order_id, dra.report_id,
+              dra.previous_result_text, dra.new_result_text AS amended_result_text,
+              dra.previous_numeric_value, dra.new_numeric_value AS amended_numeric_value,
+              dra.previous_abnormal_flag, dra.new_abnormal_flag AS amended_abnormal_flag,
+              dra.amendment_reason, dra.amended_at, u.full_name AS amended_by_name
+       FROM diagnostic_report_amendments dra
+       JOIN diagnostic_reports dr ON dr.id = dra.report_id
+       JOIN service_orders so ON so.id = dra.service_order_id
+       JOIN visits v ON v.id = so.visit_id
+       LEFT JOIN users u ON u.id = dra.amended_by
+       WHERE v.patient_id = ? AND dr.result_status = 'released'
+       ORDER BY dra.id DESC LIMIT 50`,
+      [patientId]
+    ),
   ]);
+
+  const incidents = rawIncidents.map((inc) => ({
+    id: Number(inc.id),
+    incident_no: inc.incident_no,
+    visit_id: inc.visit_id ? Number(inc.visit_id) : null,
+    incident_type: inc.incident_type,
+    severity: inc.severity,
+    description: inc.description || null,
+    investigation_status: inc.investigation_status,
+    investigation_findings: canInvestigateIncidents ? inc.investigation_findings || null : null,
+    corrective_action: canInvestigateIncidents ? inc.corrective_action || null : null,
+    investigation_restricted: !canInvestigateIncidents,
+    reported_at: inc.reported_at,
+  }));
 
   return {
     patient_id: Number(patientId),
@@ -1380,8 +1473,11 @@ async function getPatientHistory(
     consultations,
     appointments,
     admissions,
+    admission_requests: admissionRequests,
+    bed_transfers: bedTransfers,
     prescriptions,
     service_orders: serviceOrders,
+    diagnostic_report_amendments: reportAmendments,
     mar_records: marRecords,
     nursing_assessments: nursingAssessments,
     referrals,

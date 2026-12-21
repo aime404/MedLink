@@ -69,11 +69,25 @@ router.post(
   billingController.createInsurancePlan
 );
 
+router.put(
+  '/insurance-plans/:id',
+  authenticateUser,
+  requireAnyPermission('insurance.claims.manage', 'billing.manage', 'finance.approve'),
+  billingController.updateInsurancePlan
+);
+
 router.post(
   '/insurance-plans/:planId/rules',
   authenticateUser,
   requireAnyPermission('insurance.claims.manage', 'billing.manage', 'finance.approve'),
   billingController.createCoverageRule
+);
+
+router.put(
+  '/coverage-rules/:id',
+  authenticateUser,
+  requireAnyPermission('insurance.claims.manage', 'billing.manage', 'finance.approve'),
+  billingController.updateCoverageRule
 );
 
 // Insurance providers & patient memberships
@@ -94,7 +108,7 @@ router.post(
 router.get(
   '/patient-insurances',
   authenticateUser,
-  requireAnyPermission('insurance.view', 'finance.invoices.view', 'finance.invoices.create', 'billing.manage'),
+  requireAnyPermission('insurance.view', 'patients.insurance.manage', 'finance.invoices.view', 'finance.invoices.create', 'billing.manage'),
   billingController.listPatientInsurances
 );
 
@@ -130,7 +144,7 @@ router.patch(
 router.get(
   '/visits',
   authenticateUser,
-  requireAnyPermission('finance.invoices.create', 'billing.manage', 'finance.invoices.view'),
+  requireAnyPermission('finance.invoices.create', 'billing.manage', 'finance.invoices.view', 'finance.payments.collect'),
   billingController.listBillableVisits
 );
 
@@ -158,14 +172,14 @@ router.get(
 router.post(
   '/visits/:visitId/auto-invoice',
   authenticateUser,
-  requireAnyPermission('finance.invoices.create', 'billing.manage'),
+  requireAnyPermission('finance.invoices.create', 'billing.manage', 'finance.payments.collect'),
   billingController.autoGenerateVisitInvoice
 );
 
 router.get(
   '/visits/:visitId/chargeable-events',
   authenticateUser,
-  requireAnyPermission('finance.invoices.view', 'finance.invoices.create', 'billing.manage'),
+  requireAnyPermission('finance.invoices.view', 'finance.invoices.create', 'billing.manage', 'finance.payments.collect'),
   billingController.getVisitChargeableEvents
 );
 
@@ -187,7 +201,7 @@ router.get(
 router.post(
   '/invoices',
   authenticateUser,
-  requireAnyPermission('finance.invoices.create', 'billing.manage'),
+  requireAnyPermission('finance.invoices.create', 'billing.manage', 'finance.payments.collect'),
   billingController.createInvoice
 );
 

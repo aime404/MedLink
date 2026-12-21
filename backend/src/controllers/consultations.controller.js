@@ -540,6 +540,7 @@ async function createServiceOrder(req, res, next) {
       quantity,
       priority,
       clinicalNotes,
+      allowDuplicate: Boolean(req.body?.allow_duplicate),
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -636,10 +637,12 @@ async function completeConsultationVisit(req, res, next) {
 async function recordNursingProcedure(req, res, next) {
   try {
     const visitId = parsePositiveInt(req.params.visitId);
-    const serviceId = parsePositiveInt(req.body?.service_id);
-    if (!visitId || !serviceId) {
-      throw new AppError(400, 'Valid visitId and service_id are required.', 'VALIDATION_ERROR');
+    const serviceOrderId = req.body?.service_order_id ? parsePositiveInt(req.body.service_order_id) : null;
+    const serviceId = req.body?.service_id ? parsePositiveInt(req.body.service_id) : null;
+    if (!visitId || (!serviceId && !serviceOrderId)) {
+      throw new AppError(400, 'Valid visitId and service_id (or service_order_id) are required.', 'VALIDATION_ERROR');
     }
+    const mode = req.body?.mode === 'order' ? 'order' : 'deliver';
     let quantity = 1;
     if (req.body?.quantity !== undefined && req.body?.quantity !== null && req.body?.quantity !== '') {
       quantity = parsePositiveInt(req.body.quantity);
@@ -651,12 +654,35 @@ async function recordNursingProcedure(req, res, next) {
     const data = await billingEngineService.recordNursingProcedure({
       visitId,
       serviceId,
+      serviceOrderId,
+      mode,
       quantity,
       notes,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
     return res.status(201).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function completeServiceOrderProcedure(req, res, next) {
+  try {
+    const orderId = parsePositiveInt(req.params.id);
+    if (!orderId) {
+      throw new AppError(400, 'Invalid service order ID.', 'VALIDATION_ERROR');
+    }
+    const expectedVisitId = req.body?.visit_id ? parsePositiveInt(req.body.visit_id) : null;
+    const notes = req.body?.notes ? sanitizeString(req.body.notes, { maxLength: 500 }) : null;
+    const data = await billingEngineService.completeServiceOrderProcedure({
+      orderId,
+      expectedVisitId,
+      notes,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data });
   } catch (err) {
     return next(err);
   }
@@ -681,4 +707,5 @@ module.exports = {
   getReleasedServiceOrderReport,
   completeConsultationVisit,
   recordNursingProcedure,
+  completeServiceOrderProcedure,
 };

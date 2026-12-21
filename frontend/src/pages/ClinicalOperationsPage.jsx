@@ -3,6 +3,7 @@ import { GitFork, FileSignature, AlertTriangle, Award } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { hasPermission } from '../utils/permissions';
 import * as opsService from '../services/operationsService';
+import { getVisitOptions } from '../services/visitsService';
 
 const TABS = [
   { id: 'referrals', label: 'Referrals', icon: GitFork },
@@ -15,6 +16,8 @@ export default function ClinicalOperationsPage() {
   const { user } = useAuth();
   const [tab, setTab] = useState('referrals');
   const [referrals, setReferrals] = useState([]);
+  const [departments, setDepartments] = useState([]);
+  const [followupDrafts, setFollowupDrafts] = useState({});
   const [consents, setConsents] = useState([]);
   const [incidents, setIncidents] = useState([]);
   const [certificates, setCertificates] = useState([]);
@@ -36,7 +39,14 @@ export default function ClinicalOperationsPage() {
   const loadTab = useCallback(async () => {
     try {
       setError('');
-      if (tab === 'referrals') setReferrals(await opsService.listReferrals());
+      if (tab === 'referrals') {
+        const [refs, opts] = await Promise.all([
+          opsService.listReferrals(),
+          getVisitOptions().catch(() => ({ departments: [] })),
+        ]);
+        setReferrals(refs);
+        setDepartments(opts?.departments || []);
+      }
       if (tab === 'consents') setConsents(await opsService.listConsents());
       if (tab === 'incidents') setIncidents(await opsService.listIncidents());
       if (tab === 'certificates') setCertificates(await opsService.listCertificates());
@@ -168,30 +178,93 @@ export default function ClinicalOperationsPage() {
                 <option value="external">External Facility</option>
               </select>
               {refForm.referral_scope === 'internal' ? (
-                <input type="number" required placeholder="Destination Department ID" value={refForm.to_department_id} onChange={(e) => setRefForm({ ...refForm, to_department_id: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                departments.length > 0 ? (
+                  <select required value={refForm.to_department_id} onChange={(e) => setRefForm({ ...refForm, to_department_id: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+                    <option value="">Select Destination Department...</option>
+                    {departments.map((d) => (
+                      <option key={d.id} value={d.id}>{d.name}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input type="number" required placeholder="Destination Department ID" value={refForm.to_department_id} onChange={(e) => setRefForm({ ...refForm, to_department_id: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                )
               ) : (
                 <input type="text" required placeholder="Receiving Facility" value={refForm.receiving_facility} onChange={(e) => setRefForm({ ...refForm, receiving_facility: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               )}
-              <input type="text" required placeholder="Referral Reason" value={refForm.reason} onChange={(e) => setRefForm({ ...refForm, reason: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm md:col-span-2" />
+              <select value={refForm.urgency} onChange={(e) => setRefForm({ ...refForm, urgency: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+                <option value="routine">Routine</option>
+                <option value="urgent">Urgent</option>
+                <option value="emergency">Emergency</option>
+              </select>
+              <input type="text" required placeholder="Referral Reason & Clinical Summary" value={refForm.reason} onChange={(e) => setRefForm({ ...refForm, reason: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Create Referral</button>
             </form>
           )}
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
             <table className="min-w-full divide-y divide-slate-200 text-sm">
               <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
-                <tr><th className="px-4 py-2">Patient</th><th className="px-4 py-2">Scope</th><th className="px-4 py-2">Destination</th><th className="px-4 py-2">Reason</th><th className="px-4 py-2">Status</th></tr>
+                <tr>
+                  <th className="px-4 py-2">Patient</th>
+                  <th className="px-4 py-2">Scope / Urgency</th>
+                  <th className="px-4 py-2">Destination</th>
+                  <th className="px-4 py-2">Reason &amp; Follow-Up</th>
+                  <th className="px-4 py-2">Status</th>
+                  {canManageReferrals && <th className="px-4 py-2 text-right">Workflow</th>}
+                </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {referrals.map((r) => (
                   <tr key={r.id}>
                     <td className="px-4 py-2 font-medium">{r.patient_name}</td>
-                    <td className="px-4 py-2">{r.referral_scope}</td>
+                    <td className="px-4 py-2">{r.referral_scope} · <span className="uppercase text-xs font-semibold">{r.urgency}</span></td>
                     <td className="px-4 py-2">{r.to_department_name || r.receiving_facility || '-'}</td>
-                    <td className="px-4 py-2">{r.reason}</td>
-                    <td className="px-4 py-2">{r.transfer_status}</td>
+                    <td className="px-4 py-2 text-xs">
+                      <div>{r.reason}</div>
+                      {r.followup_notes && <div className="text-emerald-700 mt-0.5">Follow-up: {r.followup_notes}</div>}
+                    </td>
+                    <td className="px-4 py-2 font-medium">{r.transfer_status}</td>
+                    {canManageReferrals && (
+                      <td className="px-4 py-2 text-right space-y-1">
+                        {!['received', 'cancelled', 'rejected'].includes(r.transfer_status) && (
+                          <div className="flex flex-wrap justify-end items-center gap-1">
+                            <input
+                              type="text"
+                              placeholder="Follow-up note..."
+                              value={followupDrafts[r.id] || ''}
+                              onChange={(e) => setFollowupDrafts((p) => ({ ...p, [r.id]: e.target.value }))}
+                              className="rounded border border-slate-300 px-2 py-1 text-xs w-32"
+                            />
+                            {r.transfer_status === 'pending' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await opsService.updateReferralStatus(r.id, 'approved', followupDrafts[r.id] || undefined);
+                                  setFeedback('Referral approved.');
+                                  await loadTab();
+                                }}
+                                className="rounded bg-blue-50 border border-blue-200 px-2 py-1 text-xs text-blue-700 font-medium"
+                              >
+                                Approve
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await opsService.updateReferralStatus(r.id, 'received', followupDrafts[r.id] || undefined);
+                                setFeedback('Referral marked received with follow-up.');
+                                await loadTab();
+                              }}
+                              className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1 text-xs text-emerald-700 font-medium"
+                            >
+                              Complete / Received
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
-                {referrals.length === 0 && <tr><td colSpan={5} className="px-4 py-4 text-center text-slate-500">No referrals recorded.</td></tr>}
+                {referrals.length === 0 && <tr><td colSpan={6} className="px-4 py-4 text-center text-slate-500">No referrals recorded.</td></tr>}
               </tbody>
             </table>
           </div>
@@ -268,19 +341,45 @@ export default function ClinicalOperationsPage() {
           <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
             <table className="min-w-full divide-y divide-slate-200 text-sm">
               <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
-                <tr><th className="px-4 py-2">No</th><th className="px-4 py-2">Type</th><th className="px-4 py-2">Severity</th><th className="px-4 py-2">Status</th><th className="px-4 py-2">Reporter</th></tr>
+                <tr>
+                  <th className="px-4 py-2">ID / No</th>
+                  <th className="px-4 py-2">Type</th>
+                  <th className="px-4 py-2">Severity</th>
+                  <th className="px-4 py-2">Status</th>
+                  <th className="px-4 py-2">Investigation Findings</th>
+                  <th className="px-4 py-2">Reporter</th>
+                </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {incidents.map((i) => (
                   <tr key={i.id}>
-                    <td className="px-4 py-2 font-mono text-xs">{i.incident_no}</td>
+                    <td className="px-4 py-2 font-mono text-xs">#{i.id} · {i.incident_no}</td>
                     <td className="px-4 py-2">{i.incident_type}</td>
                     <td className="px-4 py-2">{i.severity}</td>
-                    <td className="px-4 py-2">{i.investigation_status}</td>
+                    <td className="px-4 py-2">
+                      {i.investigation_status}
+                      {i.investigation_status === 'closed' && (
+                        <span className="ml-1.5 inline-flex rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                          Immutable
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2 text-xs">
+                      {i.investigation_restricted ? (
+                        <span className="text-slate-400 italic">Restricted to authorized investigators</span>
+                      ) : i.investigation_findings ? (
+                        <div>
+                          <div>{i.investigation_findings}</div>
+                          {i.corrective_action && <div className="text-indigo-700">Action: {i.corrective_action}</div>}
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">Pending investigation</span>
+                      )}
+                    </td>
                     <td className="px-4 py-2">{i.reported_by_name}</td>
                   </tr>
                 ))}
-                {incidents.length === 0 && <tr><td colSpan={5} className="px-4 py-4 text-center text-slate-500">No incidents recorded.</td></tr>}
+                {incidents.length === 0 && <tr><td colSpan={6} className="px-4 py-4 text-center text-slate-500">No incidents recorded.</td></tr>}
               </tbody>
             </table>
           </div>

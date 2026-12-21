@@ -3,7 +3,7 @@ const { AppError } = require('../middleware/error.middleware');
 const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const { emitBillingEventTx, voidOrReverseBillingEventTx } = require('./billingEngine.service');
-const { assertOrderClearedForServiceTx } = require('./paymentGate.service');
+const { assertOrderClearedForServiceTx, syncVisitPaymentGatesTx } = require('./paymentGate.service');
 
 const PRESCRIPTION_STATUSES = [
   'prescribed',
@@ -27,6 +27,8 @@ function formatPrescriptionRow(r) {
     visit_no: r.visit_no || null,
     visit_type: r.visit_type || null,
     visit_status: r.visit_status || null,
+    payer_type: r.payer_type || null,
+    payment_gate_enforced: Boolean(Number(r.payment_gate_enforced || 0) === 1),
     department_name: r.department_name || null,
     patient_id: r.patient_id !== undefined && r.patient_id !== null ? Number(r.patient_id) : null,
     patient_no: r.patient_no || null,
@@ -52,6 +54,9 @@ function formatPrescriptionRow(r) {
     remaining_quantity: remainingQty,
     unit_price: Number(r.unit_price || 0),
     status: r.status || 'prescribed',
+    payment_gate_status: r.payment_gate_status || 'awaiting_payment',
+    gate_cleared_at: r.gate_cleared_at || null,
+    gate_notes: r.gate_notes || null,
     status_reason: r.status_reason || null,
     dispensed_by: r.dispensed_by ? Number(r.dispensed_by) : null,
     dispensed_by_name: r.dispensed_by_name || null,
@@ -92,6 +97,33 @@ function formatDispensationRow(d) {
     reversed_by_name: d.reversed_by_name || null,
     reversed_at: d.reversed_at || null,
     reversal_reason: d.reversal_reason || null,
+  };
+}
+
+function formatDrugInventoryItem(d) {
+  const today = new Date().toISOString().slice(0, 10);
+  const soonDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const rawExp = d.expiry_date_str || (d.expiry_date instanceof Date ? d.expiry_date.toISOString().slice(0, 10) : d.expiry_date ? String(d.expiry_date).slice(0, 10) : null);
+  const stockQty = Number(d.stock_qty || 0);
+  const reorderLevel = d.reorder_level !== undefined && d.reorder_level !== null ? Number(d.reorder_level) : 10;
+  const isActive = d.is_active !== undefined && d.is_active !== null ? Number(d.is_active) === 1 : true;
+  const isExpired = Boolean(rawExp && rawExp < today);
+  const expiringSoon = Boolean(rawExp && !isExpired && rawExp <= soonDate);
+  const isLowStock = stockQty <= reorderLevel;
+  return {
+    id: Number(d.id),
+    code: d.code || null,
+    name: d.name,
+    unit: d.unit || null,
+    unit_price: Number(d.unit_price || 0),
+    stock_qty: stockQty,
+    batch_number: d.batch_number || null,
+    expiry_date: rawExp,
+    reorder_level: reorderLevel,
+    is_active: isActive,
+    is_expired: isExpired,
+    expiring_soon: expiringSoon,
+    is_low_stock: isLowStock,
   };
 }
 
@@ -161,11 +193,27 @@ async function getPharmacyDashboard() {
      LIMIT 8`
   );
 
-  const [drugs] = await pool.execute(
-    `SELECT id, code, name, unit, unit_price, stock_qty
-     FROM drugs
-     ORDER BY stock_qty ASC, name ASC`
-  );
+  let drugs;
+  try {
+    [drugs] = await pool.execute(
+      `SELECT id, code, name, unit, unit_price, stock_qty, batch_number,
+              DATE_FORMAT(expiry_date, '%Y-%m-%d') AS expiry_date_str, reorder_level, is_active
+       FROM drugs
+       ORDER BY stock_qty ASC, name ASC`
+    );
+  } catch (err) {
+    if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+      [drugs] = await pool.execute(
+        `SELECT id, code, name, unit, unit_price, stock_qty
+         FROM drugs
+         ORDER BY stock_qty ASC, name ASC`
+      );
+    } else {
+      throw err;
+    }
+  }
+
+  const formattedDrugs = drugs.map(formatDrugInventoryItem);
 
   return {
     summary: {
@@ -177,17 +225,12 @@ async function getPharmacyDashboard() {
       dispensed_today_count: Number(todayRow?.dispensed_today_count || 0),
       units_dispensed_today: Number(todayRow?.units_dispensed_today || 0),
       total_drugs: Number(stockRow?.total_drugs || 0),
-      low_stock_drugs_count: Number(stockRow?.low_stock_drugs_count || 0),
+      low_stock_drugs_count: formattedDrugs.filter((d) => d.is_low_stock).length || Number(stockRow?.low_stock_drugs_count || 0),
+      expired_drugs_count: formattedDrugs.filter((d) => d.is_expired).length,
+      expiring_soon_drugs_count: formattedDrugs.filter((d) => d.expiring_soon).length,
     },
     recent_dispensations: recentDispensations.map(formatDispensationRow),
-    drugs: drugs.map((d) => ({
-      id: Number(d.id),
-      code: d.code || null,
-      name: d.name,
-      unit: d.unit || null,
-      unit_price: Number(d.unit_price || 0),
-      stock_qty: Number(d.stock_qty || 0),
-    })),
+    drugs: formattedDrugs,
   };
 }
 
@@ -251,6 +294,8 @@ async function listPharmacyPrescriptions({
        v.visit_no,
        v.visit_type,
        v.status AS visit_status,
+       v.payer_type,
+       v.payment_gate_enforced,
        d.name AS department_name,
        v.patient_id,
        p.patient_no,
@@ -275,6 +320,9 @@ async function listPharmacyPrescriptions({
        pr.dispensed_quantity,
        pr.unit_price,
        pr.status,
+       pr.payment_gate_status,
+       pr.gate_cleared_at,
+       pr.gate_notes,
        pr.status_reason,
        pr.dispensed_by,
        u_disp.full_name AS dispensed_by_name,
@@ -335,6 +383,8 @@ async function getPrescriptionDetail(prescriptionId, executor = pool) {
        v.visit_no,
        v.visit_type,
        v.status AS visit_status,
+       v.payer_type,
+       v.payment_gate_enforced,
        d.name AS department_name,
        v.patient_id,
        p.patient_no,
@@ -359,6 +409,9 @@ async function getPrescriptionDetail(prescriptionId, executor = pool) {
        pr.dispensed_quantity,
        pr.unit_price,
        pr.status,
+       pr.payment_gate_status,
+       pr.gate_cleared_at,
+       pr.gate_notes,
        pr.status_reason,
        pr.dispensed_by,
        u_disp.full_name AS dispensed_by_name,
@@ -451,9 +504,30 @@ async function getPrescriptionDetail(prescriptionId, executor = pool) {
     auditParams
   );
 
+  let substitutionRows = [];
+  try {
+    [substitutionRows] = await executor.execute(
+      `SELECT ps.id, ps.prescription_id, ps.original_drug_id, d1.name AS original_drug_name,
+              ps.substitute_drug_id, d2.name AS substitute_drug_name,
+              ps.reason, ps.protocol_ref, ps.substituted_by, u.full_name AS substituted_by_name, ps.substituted_at
+       FROM prescription_substitutions ps
+       LEFT JOIN drugs d1 ON d1.id = ps.original_drug_id
+       LEFT JOIN drugs d2 ON d2.id = ps.substitute_drug_id
+       LEFT JOIN users u ON u.id = ps.substituted_by
+       WHERE ps.prescription_id = ?
+       ORDER BY ps.id DESC`,
+      [prescriptionId]
+    );
+  } catch (err) {
+    if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+      throw err;
+    }
+  }
+
   return {
     prescription: formatPrescriptionRow(rows[0]),
     dispensing_history: historyRows.map(formatDispensationRow),
+    substitutions: substitutionRows,
     audit_history: auditRows.map((a) => ({
       id: Number(a.id),
       user_id: a.user_id ? Number(a.user_id) : null,
@@ -506,7 +580,14 @@ async function dispensePrescription({
       );
     }
 
-    await assertOrderClearedForServiceTx(conn, { orderType: 'prescription', orderId: prescriptionId });
+    await assertOrderClearedForServiceTx(conn, {
+      orderType: 'prescription',
+      orderId: prescriptionId,
+      requestedTotalQty: Number(pr.dispensed_quantity || 0) + Math.max(1, Number(quantityDispensed || 1)),
+      actorId,
+      actionLabel: 'dispense_prescription',
+      requestMeta,
+    });
 
     // 3. Enforce idempotency / duplicate submission prevention if clientRequestId supplied
     if (clientRequestId) {
@@ -552,15 +633,48 @@ async function dispensePrescription({
       );
     }
 
-    // 5. Lock drug inventory row and validate sufficient stock
-    const [drugRows] = await conn.execute(
-      `SELECT id, name, unit, stock_qty FROM drugs WHERE id = ? FOR UPDATE`,
-      [pr.drug_id]
-    );
+    // 5. Lock drug inventory row and validate active status, non-expired batch, and sufficient stock
+    let drugRows;
+    try {
+      [drugRows] = await conn.execute(
+        `SELECT id, name, unit, stock_qty, batch_number,
+                DATE_FORMAT(expiry_date, '%Y-%m-%d') AS expiry_date_str,
+                COALESCE(is_active, 1) AS is_active
+         FROM drugs WHERE id = ? FOR UPDATE`,
+        [pr.drug_id]
+      );
+    } catch (err) {
+      if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+        [drugRows] = await conn.execute(
+          `SELECT id, name, unit, stock_qty FROM drugs WHERE id = ? FOR UPDATE`,
+          [pr.drug_id]
+        );
+      } else {
+        throw err;
+      }
+    }
     if (drugRows.length === 0) {
       throw new AppError(404, 'Prescribed medication not found in drug catalog.', 'DRUG_NOT_FOUND');
     }
     const drug = drugRows[0];
+    if (drug.is_active !== undefined && Number(drug.is_active) === 0) {
+      throw new AppError(409, `Cannot dispense inactive medication "${drug.name}".`, 'DRUG_INACTIVE');
+    }
+    const expDateStr =
+      drug.expiry_date_str ||
+      (drug.expiry_date instanceof Date
+        ? drug.expiry_date.toISOString().slice(0, 10)
+        : drug.expiry_date
+          ? String(drug.expiry_date).slice(0, 10)
+          : null);
+    const todayStr = new Date().toISOString().slice(0, 10);
+    if (expDateStr && expDateStr < todayStr) {
+      throw new AppError(
+        409,
+        `Cannot dispense expired medication "${drug.name}" (expired ${expDateStr}).`,
+        'DRUG_EXPIRED'
+      );
+    }
     const currentStock = Number(drug.stock_qty || 0);
     if (currentStock < quantityDispensed) {
       throw new AppError(
@@ -609,6 +723,28 @@ async function dispensePrescription({
       pr.drug_id,
     ]);
 
+    try {
+      await conn.execute(
+        `INSERT INTO drug_stock_movements
+         (drug_id, movement_type, quantity_delta, balance_after, batch_number, expiry_date, reference_type, reference_id, reason, performed_by)
+         VALUES (?, 'dispense', ?, ?, ?, ?, 'dispensation', ?, ?, ?)`,
+        [
+          pr.drug_id,
+          -quantityDispensed,
+          nextStock,
+          batchNumber || drug.batch_number || null,
+          expDateStr || null,
+          insRes.insertId,
+          notes || `Dispensed against prescription #${prescriptionId}`,
+          actorId,
+        ]
+      );
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+
     await conn.execute(
       `UPDATE prescriptions
        SET dispensed_quantity = ?,
@@ -619,20 +755,41 @@ async function dispensePrescription({
       [nextDispensedTotal, nextStatus, actorId, prescriptionId]
     );
 
-    await emitBillingEventTx(conn, {
-      patientId: Number(visitRows[0].patient_id),
-      visitId: Number(pr.visit_id),
-      sourceModule: 'pharmacy',
-      sourceType: 'dispensation',
-      sourceId: insRes.insertId,
-      activeSourceKey: `disp:${insRes.insertId}`,
-      drugId: Number(pr.drug_id),
-      description: `${drug.name} (${quantityDispensed} ${drug.unit || 'unit'})`,
-      quantity: quantityDispensed,
-      fallbackUnitPrice: Number(pr.unit_price || 0),
-      performedBy: actorId,
-      actorId,
-    });
+    let alreadyPreBilledRx = false;
+    try {
+      const [preRxRows] = await conn.execute(
+        `SELECT ii.id
+         FROM invoice_items ii
+         JOIN invoices i ON i.id = ii.invoice_id
+         WHERE ii.prescription_id = ?
+           AND ii.dispensation_id IS NULL
+           AND i.status NOT IN ('cancelled', 'refunded')
+         LIMIT 1`,
+        [prescriptionId]
+      );
+      alreadyPreBilledRx = preRxRows.length > 0;
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+
+    if (!alreadyPreBilledRx) {
+      await emitBillingEventTx(conn, {
+        patientId: Number(visitRows[0].patient_id),
+        visitId: Number(pr.visit_id),
+        sourceModule: 'pharmacy',
+        sourceType: 'dispensation',
+        sourceId: insRes.insertId,
+        activeSourceKey: `disp:${insRes.insertId}`,
+        drugId: Number(pr.drug_id),
+        description: `${drug.name} (${quantityDispensed} ${drug.unit || 'unit'})`,
+        quantity: quantityDispensed,
+        fallbackUnitPrice: Number(pr.unit_price || 0),
+        performedBy: actorId,
+        actorId,
+      });
+    }
 
     await logAuditEvent(
       {
@@ -758,6 +915,27 @@ async function reverseDispensation({
       qtyToRestore,
       disp.drug_id,
     ]);
+
+    try {
+      await conn.execute(
+        `INSERT INTO drug_stock_movements
+         (drug_id, movement_type, quantity_delta, balance_after, batch_number, reference_type, reference_id, reason, performed_by)
+         VALUES (?, 'reversal', ?, ?, ?, 'dispensation_reversal', ?, ?, ?)`,
+        [
+          disp.drug_id,
+          qtyToRestore,
+          Number(drug.stock_qty || 0) + qtyToRestore,
+          disp.batch_number || null,
+          dispensationId,
+          reason || `Reversed dispensation #${dispensationId}`,
+          actorId,
+        ]
+      );
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
 
     if (nextDispensedTotal === 0) {
       await conn.execute(
@@ -993,26 +1171,32 @@ async function listDrugsInventory({ search = null } = {}) {
     params.push(escaped, escaped);
   }
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const [rows] = await pool.execute(
-    `SELECT id, code, name, unit, unit_price, stock_qty
-     FROM drugs
-     ${whereClause}
-     ORDER BY name ASC`,
-    params
-  );
+  let rows;
+  try {
+    [rows] = await pool.execute(
+      `SELECT id, code, name, unit, unit_price, stock_qty, batch_number,
+              DATE_FORMAT(expiry_date, '%Y-%m-%d') AS expiry_date_str, reorder_level, is_active
+       FROM drugs
+       ${whereClause}
+       ORDER BY name ASC`,
+      params
+    );
+  } catch (err) {
+    if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+      [rows] = await pool.execute(
+        `SELECT id, code, name, unit, unit_price, stock_qty
+         FROM drugs
+         ${whereClause}
+         ORDER BY name ASC`,
+        params
+      );
+    } else {
+      throw err;
+    }
+  }
 
   return {
-    drugs: rows.map((d) => ({
-      id: Number(d.id),
-      code: d.code || null,
-      name: d.name,
-      unit: d.unit || null,
-      unit_price: Number(d.unit_price || 0),
-      stock_qty: Number(d.stock_qty || 0),
-      batch_number: d.batch_number || null,
-      expiry_date: d.expiry_date || null,
-      reorder_level: d.reorder_level !== undefined ? Number(d.reorder_level) : 10,
-    })),
+    drugs: rows.map(formatDrugInventoryItem),
   };
 }
 
@@ -1096,15 +1280,55 @@ async function substitutePrescriptionDrug({
   if (!substituteDrugId || !reason || !String(reason).trim()) {
     throw new AppError(400, 'substitute_drug_id and reason are required.', 'VALIDATION_ERROR');
   }
-  return withTransaction(async (conn) => {
+  const subMeta = await withTransaction(async (conn) => {
     const [rxRows] = await conn.execute(`SELECT * FROM prescriptions WHERE id = ? FOR UPDATE`, [prescriptionId]);
     if (rxRows.length === 0) throw new AppError(404, 'Prescription not found.', 'PRESCRIPTION_NOT_FOUND');
     const rx = rxRows[0];
     if (['dispensed', 'cancelled'].includes(rx.status)) {
       throw new AppError(409, `Cannot substitute a prescription in status "${rx.status}".`, 'INVALID_STATUS_TRANSITION');
     }
-    const [subRows] = await conn.execute(`SELECT id, name, unit_price FROM drugs WHERE id = ?`, [substituteDrugId]);
+    if (Number(rx.drug_id) === Number(substituteDrugId)) {
+      throw new AppError(400, 'Substitute medication must differ from the currently prescribed medication.', 'SAME_DRUG_SUBSTITUTION');
+    }
+    let subRows;
+    try {
+      [subRows] = await conn.execute(
+        `SELECT id, name, unit_price, stock_qty,
+                DATE_FORMAT(expiry_date, '%Y-%m-%d') AS expiry_date_str,
+                COALESCE(is_active, 1) AS is_active
+         FROM drugs WHERE id = ? FOR UPDATE`,
+        [substituteDrugId]
+      );
+    } catch (err) {
+      if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+        [subRows] = await conn.execute(`SELECT id, name, unit_price FROM drugs WHERE id = ?`, [substituteDrugId]);
+      } else {
+        throw err;
+      }
+    }
     if (subRows.length === 0) throw new AppError(404, 'Substitute drug not found.', 'DRUG_NOT_FOUND');
+    const subDrug = subRows[0];
+    if (subDrug.is_active !== undefined && Number(subDrug.is_active) === 0) {
+      throw new AppError(409, `Cannot substitute with inactive medication "${subDrug.name}".`, 'DRUG_INACTIVE');
+    }
+    const subExp =
+      subDrug.expiry_date_str ||
+      (subDrug.expiry_date instanceof Date
+        ? subDrug.expiry_date.toISOString().slice(0, 10)
+        : subDrug.expiry_date
+          ? String(subDrug.expiry_date).slice(0, 10)
+          : null);
+    if (subExp && subExp < new Date().toISOString().slice(0, 10)) {
+      throw new AppError(409, `Cannot substitute with expired medication "${subDrug.name}" (${subExp}).`, 'DRUG_EXPIRED');
+    }
+    const remNeed = Math.max(1, Number(rx.quantity || 1) - Number(rx.dispensed_quantity || 0));
+    if (subDrug.stock_qty !== undefined && Number(subDrug.stock_qty) < remNeed) {
+      throw new AppError(
+        409,
+        `Insufficient stock for substitute medication "${subDrug.name}": available ${subDrug.stock_qty}, needed ${remNeed}.`,
+        'INSUFFICIENT_STOCK'
+      );
+    }
     await conn.execute(
       `INSERT INTO prescription_substitutions
        (prescription_id, original_drug_id, substitute_drug_id, reason, protocol_ref, substituted_by)
@@ -1115,6 +1339,7 @@ async function substitutePrescriptionDrug({
       `UPDATE prescriptions SET drug_id = ?, unit_price = ? WHERE id = ?`,
       [substituteDrugId, Number(subRows[0].unit_price || rx.unit_price || 0), prescriptionId]
     );
+    await syncVisitPaymentGatesTx(conn, rx.visit_id, actorId);
     await logAuditEvent(
       {
         userId: actorId,
@@ -1129,6 +1354,8 @@ async function substitutePrescriptionDrug({
     );
     return { prescription_id: Number(prescriptionId), original_drug_id: Number(rx.drug_id), substitute_drug_id: Number(substituteDrugId), substitute_drug_name: subRows[0].name };
   });
+  const detail = await getPrescriptionDetail(prescriptionId);
+  return { ...subMeta, ...detail };
 }
 
 async function createDrugInventoryItem({

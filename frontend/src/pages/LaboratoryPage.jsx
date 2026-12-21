@@ -21,6 +21,7 @@ import {
 } from '../services/diagnosticsService';
 import StatCard from '../components/common/StatCard';
 import StatusBadge from '../components/common/StatusBadge';
+import PaymentGateBadge from '../components/common/PaymentGateBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import EmptyState from '../components/common/EmptyState';
@@ -420,6 +421,11 @@ export default function LaboratoryPage({ defaultModality = 'lab' }) {
                         <div>
                           <StatusBadge label={wBadge.label} tone={wBadge.tone} />
                         </div>
+                        {o.payment_gate_enforced && (
+                          <div>
+                            <PaymentGateBadge status={o.payment_gate_status} />
+                          </div>
+                        )}
                         {fBadge && (
                           <div>
                             <StatusBadge label={`Flag: ${fBadge.label}`} tone={fBadge.tone} />

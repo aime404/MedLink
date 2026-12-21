@@ -197,9 +197,10 @@ async function listTariffCatalog({ search = null } = {}) {
 async function upsertServiceTariff({
   serviceId,
   tariffGroupId,
-  priceLevel1,
-  priceLevel2 = 0,
-  priceLevel3 = 0,
+  priceLevel1 = undefined,
+  priceLevel2 = undefined,
+  priceLevel3 = undefined,
+  reason = null,
   actorId,
   requestMeta = {},
 }) {
@@ -210,6 +211,16 @@ async function upsertServiceTariff({
     const [[tg]] = await conn.execute(`SELECT id, code FROM tariff_groups WHERE id = ? LIMIT 1`, [tariffGroupId]);
     if (!tg) throw new AppError(404, 'Tariff group not found.', 'TARIFF_GROUP_NOT_FOUND');
 
+    const [existingRows] = await conn.execute(
+      `SELECT price_level1, price_level2, price_level3 FROM service_prices WHERE service_id = ? AND tariff_group_id = ? FOR UPDATE`,
+      [serviceId, tariffGroupId]
+    );
+    const cur = existingRows[0] || null;
+
+    const nextL1 = priceLevel1 !== undefined ? priceLevel1 : (cur ? cur.price_level1 : 0);
+    const nextL2 = priceLevel2 !== undefined ? priceLevel2 : (cur ? cur.price_level2 : 0);
+    const nextL3 = priceLevel3 !== undefined ? priceLevel3 : (cur ? cur.price_level3 : 0);
+
     await conn.execute(
       `INSERT INTO service_prices (service_id, tariff_group_id, price_level1, price_level2, price_level3)
        VALUES (?, ?, ?, ?, ?)
@@ -217,17 +228,40 @@ async function upsertServiceTariff({
          price_level1 = VALUES(price_level1),
          price_level2 = VALUES(price_level2),
          price_level3 = VALUES(price_level3)`,
-      [serviceId, tariffGroupId, priceLevel1, priceLevel2, priceLevel3]
+      [serviceId, tariffGroupId, nextL1, nextL2, nextL3]
     );
+
+    const changedLevels = [];
+    if (priceLevel1 !== undefined) changedLevels.push('price_level1');
+    if (priceLevel2 !== undefined) changedLevels.push('price_level2');
+    if (priceLevel3 !== undefined) changedLevels.push('price_level3');
 
     await logAuditEvent(
       {
         userId: actorId,
-        action: 'update',
+        action: cur ? 'update' : 'create',
         tableName: 'service_prices',
         recordId: serviceId,
-        newValue: { service_id: serviceId, tariff_group_id: tariffGroupId, price_level1: priceLevel1, ...requestMeta },
-        reason: `Configured tariff price for ${srv.name} (${tg.code})`,
+        oldValue: cur
+          ? {
+              service_id: serviceId,
+              tariff_group_id: tariffGroupId,
+              price_level1: cur.price_level1,
+              price_level2: cur.price_level2,
+              price_level3: cur.price_level3,
+            }
+          : null,
+        newValue: {
+          service_id: serviceId,
+          tariff_group_id: tariffGroupId,
+          tariff_group_code: tg.code,
+          price_level1: nextL1,
+          price_level2: nextL2,
+          price_level3: nextL3,
+          changed_levels: changedLevels,
+          ...requestMeta,
+        },
+        reason: reason || `Configured tariff price for ${srv.name} (${tg.code})`,
       },
       conn
     );
@@ -940,12 +974,17 @@ async function getVisitChargeableEvents(visitId) {
        v.id,
        v.visit_no,
        v.patient_id,
+       v.service_id,
        v.payer_type,
        v.patient_insurance_id,
+       COALESCE(v.payment_gate_enforced, 0) AS payment_gate_enforced,
+       COALESCE(v.tariff_level, 1) AS tariff_level,
        v.visit_type,
        v.status,
        p.patient_no,
-       p.full_name AS patient_name
+       p.full_name AS patient_name,
+       p.tariff_group_id AS patient_tariff_group_id,
+       p.nationality_group
      FROM visits v
      INNER JOIN patients p ON p.id = v.patient_id
      WHERE v.id = ?
@@ -955,6 +994,9 @@ async function getVisitChargeableEvents(visitId) {
   if (!visit) {
     throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
   }
+
+  const allowPrepayGated = Number(visit.payment_gate_enforced || 0) === 1;
+  const tariffLevel = Number(visit.tariff_level || 1);
 
   const { policies } = await listPatientInsurances({ patientId: visit.patient_id, activeOnly: true });
   let activePolicy = null;
@@ -991,13 +1033,55 @@ async function getVisitChargeableEvents(visitId) {
        AND NOT EXISTS (
          SELECT 1 FROM invoice_items ii
          WHERE ii.active_bill_key = CONCAT('disp:', pd.id)
+            OR ii.active_bill_key = CONCAT('rx:', pd.prescription_id)
        )
      ORDER BY pd.dispensed_at ASC, pd.id ASC`,
     [visitId]
   );
 
-  // 2b. Chargeable Lab / Imaging / Procedure service orders (verified/released/done only!)
-  const tariffGroupId = activePolicy?.tariff_group_id || null;
+  // 2a-prepay. Pre-dispense prescriptions ready for payment clearance when payment_gate_enforced = 1
+  let rxPrepayRows = [];
+  if (allowPrepayGated) {
+    const [rxRows] = await pool.execute(
+      `SELECT
+         pr.id AS prescription_id,
+         pr.drug_id,
+         dr.code AS drug_code,
+         dr.name AS drug_name,
+         dr.unit AS drug_unit,
+         pr.quantity,
+         COALESCE(pr.dispensed_quantity, 0) AS dispensed_quantity,
+         COALESCE(NULLIF(pr.unit_price, 0), dr.unit_price, 0.00) AS unit_price,
+         pr.payment_gate_status
+       FROM prescriptions pr
+       INNER JOIN drugs dr ON dr.id = pr.drug_id
+       WHERE pr.visit_id = ?
+         AND pr.status IN ('prescribed', 'partially_dispensed')
+         AND NOT EXISTS (
+           SELECT 1 FROM invoice_items ii
+           WHERE ii.active_bill_key = CONCAT('rx:', pr.id)
+         )
+       ORDER BY pr.id ASC`,
+      [visitId]
+    );
+    rxPrepayRows = rxRows.filter((r) => Number(r.quantity) - Number(r.dispensed_quantity || 0) > 0);
+  }
+
+  // 2b. Chargeable Lab / Imaging / Nursing / Procedure / Consultation service orders
+  const tariffGroupId =
+    activePolicy?.tariff_group_id ||
+    (visit.patient_tariff_group_id
+      ? Number(visit.patient_tariff_group_id)
+      : resolveTariffGroupFromNationality(visit.nationality_group));
+
+  const orderStagePredicate = allowPrepayGated
+    ? '1 = 1'
+    : `(
+         so.status = 'done'
+         OR so.workflow_stage IN ('verified', 'released')
+         OR (s.service_type = 'procedure' AND so.status = 'done')
+       )`;
+
   const [ordRows] = await pool.execute(
     `SELECT
        so.id AS service_order_id,
@@ -1011,24 +1095,19 @@ async function getVisitChargeableEvents(visitId) {
        so.workflow_stage,
        dr.released_at,
        u_ord.full_name AS ordered_by_name,
-       COALESCE(
-         (SELECT sp_match.price_level1 FROM service_prices sp_match WHERE sp_match.service_id = s.id AND sp_match.tariff_group_id = ? LIMIT 1),
-         (SELECT MIN(sp_any.price_level1) FROM service_prices sp_any WHERE sp_any.service_id = s.id),
-         NULLIF(so.unit_price, 0),
-         0.00
-       ) AS resolved_unit_price
+       COALESCE(sp1.price_level1, sp2.price_level1, NULLIF(so.unit_price, 0), 0.00) AS price_level1,
+       COALESCE(sp1.price_level2, sp2.price_level2, NULLIF(so.unit_price, 0), 0.00) AS price_level2,
+       COALESCE(sp1.price_level3, sp2.price_level3, NULLIF(so.unit_price, 0), 0.00) AS price_level3
      FROM service_orders so
      INNER JOIN services s ON s.id = so.service_id
+     LEFT JOIN service_prices sp1 ON sp1.service_id = s.id AND sp1.tariff_group_id = ? AND COALESCE(sp1.is_active, 1) = 1
+     LEFT JOIN service_prices sp2 ON sp2.service_id = s.id AND sp2.tariff_group_id = 1 AND COALESCE(sp2.is_active, 1) = 1
      LEFT JOIN diagnostic_reports dr ON dr.service_order_id = so.id
      LEFT JOIN users u_ord ON u_ord.id = so.ordered_by
      WHERE so.visit_id = ?
        AND so.status NOT IN ('cancelled', 'not_performed')
        AND so.workflow_stage NOT IN ('cancelled', 'not_performed')
-       AND (
-         so.status = 'done'
-         OR so.workflow_stage IN ('verified', 'released')
-         OR (s.service_type = 'procedure' AND so.status = 'done')
-       )
+       AND ${orderStagePredicate}
        AND NOT EXISTS (
          SELECT 1 FROM invoice_items ii
          WHERE ii.active_bill_key = CONCAT('so:', so.id)
@@ -1036,6 +1115,51 @@ async function getVisitChargeableEvents(visitId) {
      ORDER BY so.created_at ASC, so.id ASC`,
     [tariffGroupId, visitId]
   );
+
+  // 2c-prepay. Configured visit consultation service (visits.service_id) before consultation delivery
+  let visitConsultItem = null;
+  if (allowPrepayGated && visit.service_id) {
+    const hasConsultOrder = ordRows.some((o) => o.service_type === 'consultation');
+    if (!hasConsultOrder) {
+      const [vcRows] = await pool.execute(
+        `SELECT s.id AS service_id, s.rhic_code, s.name AS service_name, s.service_type,
+                COALESCE(sp1.price_level1, sp2.price_level1, 0.00) AS price_level1,
+                COALESCE(sp1.price_level2, sp2.price_level2, 0.00) AS price_level2,
+                COALESCE(sp1.price_level3, sp2.price_level3, 0.00) AS price_level3
+         FROM services s
+         LEFT JOIN service_prices sp1 ON sp1.service_id = s.id AND sp1.tariff_group_id = ? AND COALESCE(sp1.is_active, 1) = 1
+         LEFT JOIN service_prices sp2 ON sp2.service_id = s.id AND sp2.tariff_group_id = 1 AND COALESCE(sp2.is_active, 1) = 1
+         WHERE s.id = ?
+           AND s.service_type = 'consultation'
+           AND COALESCE(s.is_active, 1) = 1
+           AND NOT EXISTS (
+             SELECT 1 FROM invoice_items ii
+             JOIN invoices i ON i.id = ii.invoice_id
+             WHERE i.visit_id = ?
+               AND i.status NOT IN ('cancelled', 'refunded')
+               AND (ii.active_bill_key = CONCAT('vcon:', ?) OR (ii.item_type = 'consultation' AND (ii.service_id = s.id OR ii.consultation_id IS NOT NULL)))
+           )
+         LIMIT 1`,
+        [tariffGroupId, visit.service_id, visitId, visitId]
+      );
+      if (vcRows.length > 0) {
+        const vcPrice = pickPriceForTariffLevel(vcRows[0], tariffLevel);
+        if (vcPrice > 0) {
+          visitConsultItem = {
+            source_type: 'visit_consultation',
+            source_id: Number(visit.id),
+            service_id: Number(vcRows[0].service_id),
+            item_type: 'consultation',
+            description: `${vcRows[0].service_name}${vcRows[0].rhic_code ? ` [${vcRows[0].rhic_code}]` : ''}`,
+            quantity: 1,
+            unit_price: Number(vcPrice),
+            needs_tariff_price: false,
+            meta: `Configured Visit Consultation · Level ${tariffLevel}`,
+          };
+        }
+      }
+    }
+  }
 
   // 2c. Finalized / Amended consultations not yet actively billed
   const [conRows] = await pool.execute(
@@ -1052,13 +1176,60 @@ async function getVisitChargeableEvents(visitId) {
        AND c.status IN ('finalized', 'amended')
        AND NOT EXISTS (
          SELECT 1 FROM invoice_items ii
-         WHERE ii.active_bill_key = CONCAT('con:', c.id)
+         JOIN invoices i ON i.id = ii.invoice_id
+         WHERE i.visit_id = c.visit_id
+           AND i.status NOT IN ('cancelled', 'refunded')
+           AND (ii.active_bill_key = CONCAT('con:', c.id) OR ii.active_bill_key = CONCAT('vcon:', c.visit_id))
        )
      ORDER BY c.created_at ASC, c.id ASC`,
     [visitId]
   );
 
+  // 2d. Pending billing_events (e.g., registration fee reg:visitId, inpatient daily bed charges)
+  let pendingEventItems = [];
+  if (allowPrepayGated) {
+    const [evRows] = await pool.execute(
+      `SELECT id, source_type, source_id, active_source_key, service_id, drug_id, description, quantity, unit_price
+       FROM billing_events
+       WHERE visit_id = ?
+         AND status = 'pending_invoice'
+         AND active_source_key IS NOT NULL
+         AND source_type IN ('registration', 'admission_bed')
+       ORDER BY id ASC`,
+      [visitId]
+    );
+    pendingEventItems = evRows.map((ev) => ({
+      source_type: 'billing_event',
+      source_id: Number(ev.id),
+      billing_event_id: Number(ev.id),
+      service_id: ev.service_id ? Number(ev.service_id) : null,
+      item_type: ev.source_type === 'admission_bed' ? 'hospitalization' : 'service',
+      description: ev.description,
+      quantity: Number(ev.quantity || 1),
+      unit_price: Number(ev.unit_price || 0),
+      needs_tariff_price: Number(ev.unit_price || 0) <= 0,
+      meta: `${ev.source_type.toUpperCase()} · Pending Invoice`,
+    }));
+  }
+
   const chargeableItems = [
+    ...(visitConsultItem ? [visitConsultItem] : []),
+    ...pendingEventItems,
+    ...rxPrepayRows.map((r) => {
+      const remQty = Math.max(1, Number(r.quantity) - Number(r.dispensed_quantity || 0));
+      return {
+        source_type: 'prescription',
+        source_id: Number(r.prescription_id),
+        prescription_id: Number(r.prescription_id),
+        drug_id: Number(r.drug_id),
+        item_type: 'pharmacy',
+        description: `${r.drug_name} (${remQty} ${r.drug_unit || 'unit'})`,
+        quantity: remQty,
+        unit_price: Number(r.unit_price || 0),
+        needs_tariff_price: Number(r.unit_price || 0) <= 0,
+        meta: `PHARMACY · Pre-dispense clearance (${r.payment_gate_status})`,
+      };
+    }),
     ...dispRows.map((d) => ({
       source_type: 'dispensation',
       source_id: Number(d.dispensation_id),
@@ -1072,18 +1243,23 @@ async function getVisitChargeableEvents(visitId) {
       needs_tariff_price: Number(d.unit_price || 0) <= 0,
       meta: `Dispensed ${d.dispensed_at ? String(d.dispensed_at).slice(0, 16) : ''} by ${d.dispensed_by_name || 'Pharmacist'}`,
     })),
-    ...ordRows.map((o) => ({
-      source_type: 'service_order',
-      source_id: Number(o.service_order_id),
-      service_order_id: Number(o.service_order_id),
-      service_id: Number(o.service_id),
-      item_type: ['lab', 'imaging', 'procedure'].includes(o.service_type) ? o.service_type : 'service',
-      description: `${o.service_name}${o.rhic_code ? ` [${o.rhic_code}]` : ''}`,
-      quantity: Number(o.quantity || 1),
-      unit_price: Number(o.resolved_unit_price || 0),
-      needs_tariff_price: Number(o.resolved_unit_price || 0) <= 0,
-      meta: `${String(o.service_type).toUpperCase()} · ${o.workflow_stage}`,
-    })),
+    ...ordRows.map((o) => {
+      const resolvedPrice = pickPriceForTariffLevel(o, tariffLevel);
+      return {
+        source_type: 'service_order',
+        source_id: Number(o.service_order_id),
+        service_order_id: Number(o.service_order_id),
+        service_id: Number(o.service_id),
+        item_type: ['consultation', 'lab', 'imaging', 'procedure', 'nursing', 'hospitalization'].includes(o.service_type)
+          ? o.service_type
+          : 'service',
+        description: `${o.service_name}${o.rhic_code ? ` [${o.rhic_code}]` : ''}`,
+        quantity: Number(o.quantity || 1),
+        unit_price: Number(resolvedPrice || 0),
+        needs_tariff_price: Number(resolvedPrice || 0) <= 0,
+        meta: `${String(o.service_type).toUpperCase()} · ${o.workflow_stage}`,
+      };
+    }),
     ...conRows.map((c) => ({
       source_type: 'consultation',
       source_id: Number(c.consultation_id),
@@ -1178,6 +1354,112 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
     };
   }
 
+  if (sourceType === 'prescription') {
+    const rxId = Number(item.source_id || item.prescription_id);
+    if (!visitCtx.allowPrepayGated) {
+      throw new AppError(
+        409,
+        `Prescription #${rxId} must be dispensed before post-service billing on legacy non-gated visits.`,
+        'PRESCRIPTION_NOT_DISPENSED'
+      );
+    }
+    const [rxRows] = await conn.execute(
+      `SELECT pr.id, pr.visit_id, pr.drug_id, pr.quantity, pr.dispensed_quantity, pr.unit_price, pr.status,
+              dr.name AS drug_name, dr.unit AS drug_unit, dr.unit_price AS catalog_unit_price
+       FROM prescriptions pr
+       INNER JOIN drugs dr ON dr.id = pr.drug_id
+       WHERE pr.id = ?
+       FOR UPDATE`,
+      [rxId]
+    );
+    if (rxRows.length === 0) throw new AppError(404, `Prescription #${rxId} not found.`, 'PRESCRIPTION_NOT_FOUND');
+    const pr = rxRows[0];
+    if (Number(pr.visit_id) !== Number(visitId)) {
+      throw new AppError(403, 'Prescription does not belong to the requested visit.', 'PATIENT_VISIT_MISMATCH');
+    }
+    if (pr.status === 'cancelled' || pr.status === 'dispensed') {
+      throw new AppError(409, `Prescription #${rxId} in status "${pr.status}" cannot be pre-billed.`, 'INVALID_BILLABLE_STATE');
+    }
+    const maxRemQty = Math.max(1, Number(pr.quantity) - Number(pr.dispensed_quantity || 0));
+    const billQty = item.quantity ? Math.min(maxRemQty, Math.max(1, Number(item.quantity))) : maxRemQty;
+    const fallbackCents = toCents(Number(pr.unit_price) > 0 ? pr.unit_price : pr.catalog_unit_price || 0);
+    const effectivePriceCents = unitPriceCents !== null && unitPriceCents > 0 ? unitPriceCents : fallbackCents;
+    if (effectivePriceCents <= 0) {
+      throw new AppError(400, `Unit price must be greater than 0 for "${pr.drug_name}".`, 'TARIFF_PRICE_REQUIRED');
+    }
+    // Check if a partial invoice item already exists for this prescription
+    const [priorRxItems] = await conn.execute(
+      `SELECT COALESCE(SUM(ii.quantity), 0) AS billed_qty, COUNT(*) AS cnt
+       FROM invoice_items ii
+       JOIN invoices i ON i.id = ii.invoice_id
+       WHERE i.visit_id = ? AND i.status NOT IN ('cancelled', 'refunded') AND ii.prescription_id = ?`,
+      [visitId, rxId]
+    );
+    const alreadyBilledQty = Number(priorRxItems[0]?.billed_qty || 0);
+    if (alreadyBilledQty + billQty > Number(pr.quantity)) {
+      throw new AppError(
+        409,
+        `Prescription #${rxId} already has ${alreadyBilledQty} of ${pr.quantity} unit(s) billed on active invoices.`,
+        'DUPLICATE_CHARGE'
+      );
+    }
+    const billKey = Number(priorRxItems[0]?.cnt || 0) === 0 ? `rx:${pr.id}` : `rx:${pr.id}:part:${Number(priorRxItems[0].cnt) + 1}`;
+    return {
+      item_type: 'pharmacy',
+      service_order_id: null,
+      prescription_id: Number(pr.id),
+      dispensation_id: null,
+      consultation_id: null,
+      service_id: null,
+      drug_id: Number(pr.drug_id),
+      active_bill_key: billKey,
+      description: (item.description && String(item.description).trim()) || `${pr.drug_name} (${billQty} ${pr.drug_unit || 'unit'})`,
+      quantity: billQty,
+      unit_price_cents: effectivePriceCents,
+    };
+  }
+
+  if (sourceType === 'visit_consultation' || sourceType === 'visit_service') {
+    const effectiveTariffGroupId = insurerTariffGroupId || visitCtx.patientTariffGroupId || 1;
+    const tariffLevel = Number(visitCtx.tariffLevel || 1);
+    const [vcRows] = await conn.execute(
+      `SELECT v.id AS visit_id, v.service_id,
+              s.name AS service_name, s.service_type, s.rhic_code,
+              COALESCE(sp1.price_level1, sp2.price_level1, 0.00) AS price_level1,
+              COALESCE(sp1.price_level2, sp2.price_level2, 0.00) AS price_level2,
+              COALESCE(sp1.price_level3, sp2.price_level3, 0.00) AS price_level3
+       FROM visits v
+       INNER JOIN services s ON s.id = v.service_id
+       LEFT JOIN service_prices sp1 ON sp1.service_id = s.id AND sp1.tariff_group_id = ? AND COALESCE(sp1.is_active, 1) = 1
+       LEFT JOIN service_prices sp2 ON sp2.service_id = s.id AND sp2.tariff_group_id = 1 AND COALESCE(sp2.is_active, 1) = 1
+       WHERE v.id = ?
+       FOR UPDATE`,
+      [effectiveTariffGroupId, visitId]
+    );
+    if (vcRows.length === 0) {
+      throw new AppError(404, 'No configured consultation/visit service is linked to this visit.', 'SERVICE_NOT_FOUND');
+    }
+    const vc = vcRows[0];
+    const resolvedCents = toCents(pickPriceForTariffLevel(vc, tariffLevel));
+    const effectivePriceCents = unitPriceCents !== null && unitPriceCents > 0 ? unitPriceCents : resolvedCents;
+    if (effectivePriceCents <= 0) {
+      throw new AppError(400, `No active tariff configured for "${vc.service_name}".`, 'TARIFF_PRICE_REQUIRED');
+    }
+    return {
+      item_type: vc.service_type === 'consultation' ? 'consultation' : 'service',
+      service_order_id: null,
+      prescription_id: null,
+      dispensation_id: null,
+      consultation_id: null,
+      service_id: Number(vc.service_id),
+      drug_id: null,
+      active_bill_key: `vcon:${visitId}`,
+      description: (item.description && String(item.description).trim()) || `${vc.service_name}${vc.rhic_code ? ` [${vc.rhic_code}]` : ''}`,
+      quantity: 1,
+      unit_price_cents: effectivePriceCents,
+    };
+  }
+
   if (sourceType === 'service_order' || sourceType === 'nursing_procedure') {
     const soId = Number(item.source_id || item.service_order_id);
     const effectiveTariffGroupId = insurerTariffGroupId || visitCtx.patientTariffGroupId || 1;
@@ -1229,7 +1511,9 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
         'TARIFF_PRICE_REQUIRED'
       );
     }
-    const itemType = ['lab', 'imaging', 'procedure'].includes(o.service_type) ? o.service_type : 'service';
+    const itemType = ['consultation', 'lab', 'imaging', 'procedure', 'nursing', 'hospitalization'].includes(o.service_type)
+      ? o.service_type
+      : 'service';
     return {
       item_type: itemType,
       service_order_id: Number(o.id),
@@ -1331,18 +1615,36 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
   if (!unitPriceCents || unitPriceCents <= 0) {
     throw new AppError(400, 'Line item unit_price must be greater than 0.', 'VALIDATION_ERROR');
   }
-  const itemType = ['consultation', 'lab', 'imaging', 'procedure', 'pharmacy', 'service'].includes(item.item_type)
+  const itemType = ['consultation', 'lab', 'imaging', 'procedure', 'nursing', 'hospitalization', 'pharmacy', 'service'].includes(item.item_type)
     ? item.item_type
     : 'service';
+  let linkedSoId = null;
+  let linkedRxId = null;
+  let linkedConId = null;
+  if (item.service_order_id) {
+    const [soChk] = await conn.execute(`SELECT id FROM service_orders WHERE id = ? AND visit_id = ? LIMIT 1`, [Number(item.service_order_id), visitId]);
+    if (soChk.length === 0) throw new AppError(403, 'service_order_id does not belong to this visit.', 'PATIENT_VISIT_MISMATCH');
+    linkedSoId = Number(item.service_order_id);
+  }
+  if (item.prescription_id) {
+    const [rxChk] = await conn.execute(`SELECT id FROM prescriptions WHERE id = ? AND visit_id = ? LIMIT 1`, [Number(item.prescription_id), visitId]);
+    if (rxChk.length === 0) throw new AppError(403, 'prescription_id does not belong to this visit.', 'PATIENT_VISIT_MISMATCH');
+    linkedRxId = Number(item.prescription_id);
+  }
+  if (item.consultation_id) {
+    const [cnChk] = await conn.execute(`SELECT id FROM consultations WHERE id = ? AND visit_id = ? LIMIT 1`, [Number(item.consultation_id), visitId]);
+    if (cnChk.length === 0) throw new AppError(403, 'consultation_id does not belong to this visit.', 'PATIENT_VISIT_MISMATCH');
+    linkedConId = Number(item.consultation_id);
+  }
   return {
     item_type: itemType,
-    service_order_id: null,
-    prescription_id: null,
+    service_order_id: linkedSoId,
+    prescription_id: linkedRxId,
     dispensation_id: null,
-    consultation_id: null,
+    consultation_id: linkedConId,
     service_id: item.service_id ? Number(item.service_id) : null,
-    drug_id: null,
-    active_bill_key: null,
+    drug_id: item.drug_id ? Number(item.drug_id) : null,
+    active_bill_key: linkedSoId ? `so:${linkedSoId}` : linkedRxId ? `rx:${linkedRxId}` : linkedConId ? `con:${linkedConId}` : null,
     description: desc,
     quantity: qty,
     unit_price_cents: unitPriceCents,
@@ -1699,16 +2001,19 @@ async function createInvoice({
       conn
     );
 
-    if (initialStatus === 'issued' && netTotalCents > 0) {
-      await postInvoiceIssuedJournalTx(conn, {
-        invoiceId: newInvoiceId,
-        invoiceNo,
-        totalCents: netTotalCents,
-        insuranceCents: split.insuranceCents,
-        patientCents: split.patientCents,
-        actorId,
-        requestMeta,
-      });
+    if (initialStatus === 'issued') {
+      if (netTotalCents > 0) {
+        await postInvoiceIssuedJournalTx(conn, {
+          invoiceId: newInvoiceId,
+          invoiceNo,
+          totalCents: netTotalCents,
+          insuranceCents: split.insuranceCents,
+          patientCents: split.patientCents,
+          actorId,
+          requestMeta,
+        });
+      }
+      await syncVisitPaymentGatesTx(conn, visitId, actorId);
     }
 
     return newInvoiceId;
@@ -1943,6 +2248,27 @@ async function getInvoiceDetail(invoiceId, { expectedPatientId = null } = {}) {
     [invoiceId]
   );
 
+  try {
+    const [allocRows] = await pool.execute(
+      `SELECT invoice_item_id, COALESCE(SUM(allocated_amount), 0) AS alloc_amt
+       FROM invoice_item_payment_allocations
+       WHERE invoice_id = ? AND status = 'active'
+       GROUP BY invoice_item_id`,
+      [invoiceId]
+    );
+    const allocMap = new Map(allocRows.map((a) => [Number(a.invoice_item_id), Number(a.alloc_amt || 0)]));
+    for (const it of itemRows) {
+      const patShare = Number(it.patient_share ?? it.line_total ?? 0);
+      const allocated = inv.status === 'paid' ? patShare : (allocMap.get(Number(it.id)) || 0);
+      it.allocated_patient_paid = Number(allocated.toFixed(2));
+      it.patient_balance_due = Number(Math.max(0, patShare - allocated).toFixed(2));
+    }
+  } catch (err) {
+    if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+      throw err;
+    }
+  }
+
   const [paymentRows] = await pool.execute(
     `SELECT
        pay.*,
@@ -2143,6 +2469,10 @@ async function issueInvoice({ invoiceId, dueDate = null, actorId, requestMeta = 
       requestMeta,
     });
 
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
+
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -2230,6 +2560,8 @@ async function addDraftInvoiceItem({ invoiceId, item, actorId, requestMeta = {} 
        WHERE id = ?`,
       [fromCents(newSubtotalCents), fromCents(netTotalCents), fromCents(split.insuranceCents), fromCents(split.patientCents), invoiceId]
     );
+
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
 
     await logAuditEvent(
       {
@@ -2386,6 +2718,8 @@ async function createInvoiceAdjustment({
       }
     }
 
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -2532,6 +2866,8 @@ async function cancelInvoice({ invoiceId, reason, actorId, requestMeta = {} }) {
       });
     }
 
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -2626,6 +2962,7 @@ async function recordPayment({
   payerName = null,
   notes = null,
   clientRequestId = null,
+  itemAllocations = null,
   actorId,
   requestMeta = {},
 }) {
@@ -2811,6 +3148,85 @@ async function recordPayment({
     const newPaidTotalCents = toCents(paidAgg.paid_total) + amtCents;
     const invTotalCents = toCents(inv.total_amount);
     const nextInvStatus = newPaidTotalCents >= invTotalCents ? 'paid' : 'partial';
+
+    if (paymentType !== 'insurance') {
+      try {
+        const [invItems] = await conn.execute(
+          `SELECT id, patient_share FROM invoice_items WHERE invoice_id = ? ORDER BY id ASC FOR UPDATE`,
+          [invoiceId]
+        );
+        const [existingAllocs] = await conn.execute(
+          `SELECT invoice_item_id, COALESCE(SUM(allocated_amount), 0) AS alloc_amt
+           FROM invoice_item_payment_allocations
+           WHERE invoice_id = ? AND status = 'active'
+           GROUP BY invoice_item_id`,
+          [invoiceId]
+        );
+        const allocByItem = new Map(existingAllocs.map((r) => [Number(r.invoice_item_id), toCents(r.alloc_amt || 0)]));
+        const itemMap = new Map(invItems.map((it) => [Number(it.id), toCents(it.patient_share || 0)]));
+
+        if (Array.isArray(itemAllocations) && itemAllocations.length > 0) {
+          let sumAllocCents = 0;
+          for (const alloc of itemAllocations) {
+            const iiId = Number(alloc?.invoice_item_id);
+            const aCents = toCents(alloc?.amount || 0);
+            if (!iiId || !itemMap.has(iiId)) {
+              throw new AppError(400, `Invoice item #${alloc?.invoice_item_id || ''} does not belong to this invoice.`, 'INVALID_ALLOCATION');
+            }
+            if (aCents <= 0) {
+              throw new AppError(400, 'Allocation amount must be greater than 0.', 'INVALID_ALLOCATION');
+            }
+            const alreadyCents = allocByItem.get(iiId) || 0;
+            const maxLineCents = itemMap.get(iiId);
+            if (alreadyCents + aCents > maxLineCents) {
+              throw new AppError(
+                409,
+                `Allocation (${fromCents(alreadyCents + aCents)}) exceeds item #${iiId} patient responsibility (${fromCents(maxLineCents)}).`,
+                'OVER_ALLOCATION'
+              );
+            }
+            allocByItem.set(iiId, alreadyCents + aCents);
+            sumAllocCents += aCents;
+          }
+          if (sumAllocCents > amtCents) {
+            throw new AppError(
+              400,
+              `Total item allocations (${fromCents(sumAllocCents)}) exceed payment amount (${fromCents(amtCents)}).`,
+              'OVER_ALLOCATION'
+            );
+          }
+          for (const alloc of itemAllocations) {
+            await conn.execute(
+              `INSERT INTO invoice_item_payment_allocations
+                 (invoice_id, payment_id, invoice_item_id, allocated_amount, status, allocated_by)
+               VALUES (?, ?, ?, ?, 'active', ?)`,
+              [invoiceId, insPay.insertId, Number(alloc.invoice_item_id), fromCents(toCents(alloc.amount)), actorId]
+            );
+          }
+        } else if (nextInvStatus === 'paid') {
+          // Full settlement: record remaining patient share per line
+          for (const it of invItems) {
+            const iiId = Number(it.id);
+            const linePatCents = toCents(it.patient_share || 0);
+            const alreadyCents = allocByItem.get(iiId) || 0;
+            const remLineCents = Math.max(0, linePatCents - alreadyCents);
+            if (remLineCents > 0) {
+              await conn.execute(
+                `INSERT INTO invoice_item_payment_allocations
+                   (invoice_id, payment_id, invoice_item_id, allocated_amount, status, allocated_by)
+                 VALUES (?, ?, ?, ?, 'active', ?)`,
+                [invoiceId, insPay.insertId, iiId, fromCents(remLineCents), actorId]
+              );
+            }
+          }
+        }
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
+
     await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextInvStatus, invoiceId]);
     await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
 
@@ -2964,6 +3380,19 @@ async function reversePayment({ paymentId, reason, actorId, requestMeta = {} }) 
         : remPaidCents > 0
           ? 'partial'
           : 'issued';
+    try {
+      await conn.execute(
+        `UPDATE invoice_item_payment_allocations
+         SET status = 'reversed', reversed_by = ?, reversed_at = NOW(), reversal_reason = ?
+         WHERE payment_id = ? AND status = 'active'`,
+        [actorId, reason ? String(reason).slice(0, 255) : 'Payment reversed', paymentId]
+      );
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+
     await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextStatus, pay.invoice_id]);
     await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
 

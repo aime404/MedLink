@@ -261,7 +261,7 @@ async function adjustStock(req, res, next) {
     const data = await pharmacyService.adjustDrugStock({
       drugId: Number(req.params.id),
       movementType: req.body.movement_type || 'restock',
-      quantityDelta: req.body.quantity_delta,
+      quantityDelta: req.body.quantity_delta ?? req.body.quantity_change,
       batchNumber: req.body.batch_number,
       expiryDate: req.body.expiry_date,
       reason: req.body.reason,

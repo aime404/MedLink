@@ -109,3 +109,53 @@ export async function updatePaymentMethod(id, payload) {
   const res = await apiClient.put(`/facility/payment-methods/${id}`, payload);
   return res.data?.data;
 }
+
+export async function listStores() {
+  const res = await apiClient.get('/facility/stores');
+  return res.data?.data || [];
+}
+
+export async function createStore(payload) {
+  const res = await apiClient.post('/facility/stores', payload);
+  return res.data?.data;
+}
+
+export async function updateStore(id, payload) {
+  const res = await apiClient.put(`/facility/stores/${id}`, payload);
+  return res.data?.data;
+}
+
+export async function listUnpricedServices(params = {}) {
+  const res = await apiClient.get('/facility/unpriced-services', { params });
+  return res.data?.data || { total_unpriced: 0, services: [] };
+}
+
+export async function listServicesCatalog(params = {}) {
+  const res = await apiClient.get('/facility/services-catalog', { params });
+  return res.data?.data || { items: [], pagination: { page: 1, limit: 25, total: 0, total_pages: 1 } };
+}
+
+export async function listDepartments(params = {}) {
+  const res = await apiClient.get('/admin/departments', { params });
+  return res.data?.data?.departments || [];
+}
+
+export async function listActiveUsers(params = {}) {
+  const res = await apiClient.get('/admin/users', { params: { is_active: true, limit: 100, ...params } });
+  return res.data?.data?.users || [];
+}
+
+export async function updateStaffAssignment(id, payload) {
+  const res = await apiClient.put(`/facility/staff-assignments/${id}`, payload);
+  return res.data?.data;
+}
+
+export async function updateStaffSchedule(id, payload) {
+  const res = await apiClient.put(`/facility/staff-schedules/${id}`, payload);
+  return res.data?.data;
+}
+
+export async function updateDepartmentService(id, payload) {
+  const res = await apiClient.put(`/facility/department-services/${id}`, payload);
+  return res.data?.data;
+}

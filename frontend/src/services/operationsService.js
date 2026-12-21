@@ -10,6 +10,21 @@ export async function listAdmissions(params = {}) {
   return res.data?.data || [];
 }
 
+export async function listAdmissionRequests(params = {}) {
+  const res = await apiClient.get('/operations/admission-requests', { params });
+  return res.data?.data || [];
+}
+
+export async function createAdmissionRequest(payload) {
+  const res = await apiClient.post('/operations/admission-requests', payload);
+  return res.data?.data;
+}
+
+export async function reviewAdmissionRequest(id, payload) {
+  const res = await apiClient.post(`/operations/admission-requests/${id}/review`, payload);
+  return res.data?.data;
+}
+
 export async function getAdmissionDetail(id) {
   const res = await apiClient.get(`/operations/admissions/${id}`);
   return res.data?.data;
@@ -35,9 +50,24 @@ export async function dischargeAdmission(admissionId, payload) {
   return res.data?.data;
 }
 
+export async function requestAdmissionDischarge(admissionId, payload = {}) {
+  const res = await apiClient.post(`/operations/admissions/${admissionId}/request-discharge`, payload);
+  return res.data?.data;
+}
+
+export async function listVisitMar(visitId) {
+  const res = await apiClient.get(`/operations/visits/${visitId}/mar`);
+  return res.data?.data || [];
+}
+
 export async function recordMar(visitId, payload) {
   const res = await apiClient.post(`/operations/visits/${visitId}/mar`, payload);
   return res.data?.data;
+}
+
+export async function listVisitNursingAssessments(visitId) {
+  const res = await apiClient.get(`/operations/visits/${visitId}/nursing-assessments`);
+  return res.data?.data || [];
 }
 
 export async function recordNursingAssessment(visitId, payload) {
@@ -55,8 +85,10 @@ export async function createReferral(payload) {
   return res.data?.data;
 }
 
-export async function updateReferralStatus(id, status) {
-  const res = await apiClient.patch(`/operations/referrals/${id}/status`, { status });
+export async function updateReferralStatus(id, status, followupNotes = undefined) {
+  const body = { status };
+  if (followupNotes !== undefined) body.followup_notes = followupNotes;
+  const res = await apiClient.patch(`/operations/referrals/${id}/status`, body);
   return res.data?.data;
 }
 
@@ -98,4 +130,32 @@ export async function issueCertificate(payload) {
 export async function getOperationalReportsSummary() {
   const res = await apiClient.get('/operations/reports/summary');
   return res.data?.data;
+}
+
+export async function getManagementOperationsOverview(params = {}) {
+  const res = await apiClient.get('/hospital-ops/management/overview', { params });
+  return res.data?.data;
+}
+
+export async function getManagementDepartmentPerformance(params = {}) {
+  const res = await apiClient.get('/hospital-ops/management/departments', { params });
+  return res.data?.data;
+}
+
+export async function getManagementStaffWorkload(params = {}) {
+  const res = await apiClient.get('/hospital-ops/management/staff-workload', { params });
+  return res.data?.data;
+}
+
+export async function getManagementResources(params = {}) {
+  const res = await apiClient.get('/hospital-ops/management/resources', { params });
+  return res.data?.data;
+}
+
+export async function exportManagementOperationsCsv(params = {}) {
+  const res = await apiClient.get('/hospital-ops/management/export', {
+    params: { ...params, format: 'csv' },
+    responseType: 'blob',
+  });
+  return res.data;
 }

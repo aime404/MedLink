@@ -2,6 +2,7 @@ const express = require('express');
 const { authenticateUser, requireAnyPermission, requirePermission } = require('../middleware/auth.middleware');
 const { mfaVerifyRateLimiter } = require('../middleware/rateLimit.middleware');
 const financeController = require('../controllers/finance.controller');
+const managementFinanceController = require('../controllers/managementFinance.controller');
 
 const router = express.Router();
 
@@ -224,11 +225,15 @@ router.get(
   authenticateUser,
   requireAnyPermission(
     'visits.view',
+    'triage.view',
+    'nursing.procedures.record',
     'consultations.view',
     'lab.view',
+    'imaging.view',
     'pharmacy.view',
     'finance.invoices.view',
     'finance.payments.collect',
+    'billing.manage',
     'finance.approve'
   ),
   financeController.getVisitPaymentGateSummary
@@ -236,8 +241,20 @@ router.get(
 router.post(
   '/visits/:visitId/emergency-exception',
   authenticateUser,
-  requireAnyPermission('consultations.create', 'triage.record', 'billing.clearance.approve', 'finance.approve'),
+  requireAnyPermission('consultations.create', 'consultations.update', 'triage.record'),
   financeController.authorizeEmergencyException
+);
+router.get(
+  '/emergency-exceptions',
+  authenticateUser,
+  requireAnyPermission('finance.invoices.view', 'finance.approve', 'billing.manage', 'consultations.view', 'reports.view'),
+  financeController.listEmergencyExceptionFollowups
+);
+router.post(
+  '/emergency-exceptions/:visitId/resolve',
+  authenticateUser,
+  requireAnyPermission('billing.manage', 'finance.approve'),
+  financeController.resolveEmergencyExceptionFollowup
 );
 router.post(
   '/visits/:visitId/sync-gates',
@@ -251,6 +268,32 @@ router.get(
   authenticateUser,
   requireAnyPermission('billing.tariffs.manage', 'billing.manage', 'finance.approve', 'reports.view'),
   financeController.listTariffImports
+);
+
+// Stage 10 — Management Finance Dashboards
+router.get(
+  '/management/overview',
+  authenticateUser,
+  requireAnyPermission('reports.view', 'finance.approve', 'billing.manage'),
+  managementFinanceController.getOverview
+);
+router.get(
+  '/management/patient-ar',
+  authenticateUser,
+  requireAnyPermission('reports.view', 'finance.approve', 'billing.manage'),
+  managementFinanceController.getPatientAr
+);
+router.get(
+  '/management/insurance-receivables',
+  authenticateUser,
+  requireAnyPermission('reports.view', 'finance.approve', 'billing.manage', 'insurance.view'),
+  managementFinanceController.getInsuranceReceivables
+);
+router.get(
+  '/management/cashier-performance',
+  authenticateUser,
+  requireAnyPermission('reports.view', 'finance.approve', 'billing.manage', 'finance.payments.collect', 'finance.shifts.manage'),
+  managementFinanceController.getCashierPerformance
 );
 
 module.exports = router;

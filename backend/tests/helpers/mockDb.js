@@ -163,6 +163,17 @@ function createMockDatabase() {
       wards: 1,
       beds: 1,
       admissions: 1,
+      admission_requests: 1,
+      bed_transfers: 1,
+      inpatient_notes: 1,
+      nursing_assessments: 1,
+      medication_administrations: 1,
+      diagnostic_report_amendments: 1,
+      drug_stock_movements: 1,
+      prescription_substitutions: 1,
+      transfers: 1,
+      patient_consents: 1,
+      clinical_incidents: 1,
     },
     users: [
       {
@@ -402,6 +413,20 @@ function createMockDatabase() {
     patient_insurances: [],
     patient_documents: [],
     revoked_tokens: [],
+    wards: [],
+    beds: [],
+    admissions: [],
+    admission_requests: [],
+    bed_transfers: [],
+    inpatient_notes: [],
+    nursing_assessments: [],
+    medication_administrations: [],
+    diagnostic_report_amendments: [],
+    drug_stock_movements: [],
+    prescription_substitutions: [],
+    transfers: [],
+    patient_consents: [],
+    clinical_incidents: [],
   };
 
   function runQuery(targetState, rawSql, params = []) {
@@ -3071,7 +3096,14 @@ function createMockDatabase() {
       }]];
     }
 
-    if (sql.includes('FROM service_orders so') && sql.includes('WHERE so.visit_id = ?') && !sql.includes('resolved_unit_price')) {
+    if (
+      sql.includes('FROM service_orders so') &&
+      sql.includes('WHERE so.visit_id = ?') &&
+      !sql.includes('resolved_unit_price') &&
+      !sql.includes('AS price_level3') &&
+      !sql.includes('SELECT id, payment_gate_status') &&
+      !sql.includes("s.service_type = 'consultation'")
+    ) {
       const vid = Number(params[0]);
       return [
         targetState.service_orders
@@ -3124,17 +3156,18 @@ function createMockDatabase() {
     if (sql.startsWith('INSERT INTO service_orders (')) {
       const id = targetState.nextIds.service_orders++;
       const isDirectDone = sql.includes("'done'") && sql.includes("'released'");
+      const hasNullConsultation = sql.includes('VALUES (?, NULL,');
       targetState.service_orders.push({
         id,
         visit_id: Number(params[0]),
-        consultation_id: isDirectDone ? null : (params[1] ? Number(params[1]) : null),
-        service_id: Number(isDirectDone ? params[1] : params[2]),
-        ordered_by: Number(isDirectDone ? params[2] : params[3]),
-        quantity: Number(isDirectDone ? params[3] : params[4]),
-        unit_price: Number(isDirectDone ? params[4] : params[5]),
+        consultation_id: hasNullConsultation ? null : (params[1] ? Number(params[1]) : null),
+        service_id: Number(hasNullConsultation ? params[1] : params[2]),
+        ordered_by: Number(hasNullConsultation ? params[2] : params[3]),
+        quantity: Number(hasNullConsultation ? params[3] : params[4]),
+        unit_price: Number(hasNullConsultation ? params[4] : params[5]),
         status: isDirectDone ? 'done' : 'ordered',
-        priority: isDirectDone ? 'routine' : (params[6] || 'routine'),
-        clinical_notes: (isDirectDone ? params[5] : params[7]) || null,
+        priority: hasNullConsultation ? 'routine' : (params[6] || 'routine'),
+        clinical_notes: (hasNullConsultation ? params[5] : params[7]) || null,
         workflow_stage: isDirectDone ? 'released' : 'pending',
         not_performed_reason: null,
         result_text: isDirectDone ? params[6] : null,
@@ -3867,6 +3900,29 @@ function createMockDatabase() {
           released_by: null,
           released_at: null,
         });
+      } else if (sql.includes("'Imaging examination completed")) {
+        targetState.diagnostic_reports.push({
+          id,
+          service_order_id: Number(params[0]),
+          modality: 'imaging',
+          specimen_id: null,
+          result_status: 'draft',
+          numeric_value: null,
+          unit: null,
+          reference_range: null,
+          abnormal_flag: 'normal',
+          result_text: 'Imaging examination completed — findings pending',
+          impression: null,
+          scheduled_for: null,
+          result_notes: params[1],
+          entered_by: Number(params[2]),
+          entered_at: new Date().toISOString(),
+          verified_by: null,
+          verified_at: null,
+          verification_notes: null,
+          released_by: null,
+          released_at: null,
+        });
       } else {
         targetState.diagnostic_reports.push({
           id,
@@ -4307,7 +4363,35 @@ function createMockDatabase() {
     if (sql.includes('SELECT id, name FROM services WHERE id = ?')) {
       return [targetState.services.filter((s) => s.id === Number(params[0]))];
     }
-    if (sql.includes('FROM services s LEFT JOIN service_prices sp')) {
+    if (sql.includes('SELECT price_level1, price_level2, price_level3 FROM service_prices')) {
+      return [targetState.service_prices.filter((sp) => sp.service_id === Number(params[0]) && sp.tariff_group_id === Number(params[1]))];
+    }
+    if (sql.includes('FROM services s LEFT JOIN service_prices sp1') && sql.includes("AND s.service_type = 'consultation'")) {
+      const tgId = Number(params[0]);
+      const sid = Number(params[1]);
+      const vid = Number(params[2]);
+      const s = targetState.services.find((x) => x.id === sid && x.service_type === 'consultation' && (x.is_active ?? 1) === 1);
+      if (!s) return [[]];
+      const alreadyBilled = targetState.invoice_items.some((ii) => {
+        const inv = targetState.invoices.find((i) => i.id === ii.invoice_id);
+        if (!inv || inv.visit_id !== vid || ['cancelled', 'refunded'].includes(inv.status)) return false;
+        return ii.active_bill_key === `vcon:${vid}` || (ii.item_type === 'consultation' && (Number(ii.service_id) === s.id || Boolean(ii.consultation_id)));
+      });
+      if (alreadyBilled) return [[]];
+      const sp1 = targetState.service_prices.find((sp) => sp.service_id === s.id && sp.tariff_group_id === tgId && (sp.is_active ?? 1) === 1);
+      const sp2 = targetState.service_prices.find((sp) => sp.service_id === s.id && sp.tariff_group_id === 1 && (sp.is_active ?? 1) === 1);
+      const sp = sp1 || sp2 || {};
+      return [[{
+        service_id: s.id,
+        rhic_code: s.rhic_code,
+        service_name: s.name,
+        service_type: s.service_type,
+        price_level1: Number(sp.price_level1 || 0),
+        price_level2: Number(sp.price_level2 || 0),
+        price_level3: Number(sp.price_level3 || 0),
+      }]];
+    }
+    if (sql.includes('FROM services s LEFT JOIN service_prices sp') && !sql.includes('LEFT JOIN service_prices sp1')) {
       let srvList = [...targetState.services];
       if (sql.includes('s.name LIKE ?')) {
         const pat = params[0];
@@ -4641,11 +4725,44 @@ function createMockDatabase() {
     }
 
     // Chargeable events queries
-    if (sql.includes('v.payer_type, v.patient_insurance_id, v.visit_type, v.status, p.patient_no')) {
+    if (
+      sql.includes('v.payer_type, v.patient_insurance_id, v.visit_type, v.status, p.patient_no') ||
+      (sql.includes('COALESCE(v.payment_gate_enforced, 0) AS payment_gate_enforced') && sql.includes('p.patient_no') && sql.includes('FROM visits v INNER JOIN patients p'))
+    ) {
       const v = targetState.visits.find((x) => x.id === Number(params[0]));
       if (!v) return [[]];
       const p = targetState.patients.find((x) => x.id === v.patient_id) || {};
-      return [[{ ...v, patient_no: p.patient_no, patient_name: p.full_name }]];
+      return [[{
+        ...v,
+        payment_gate_enforced: targetState.enforcePaymentGates ? (v.payment_gate_enforced ?? 1) : 0,
+        tariff_level: v.tariff_level ?? 1,
+        patient_no: p.patient_no,
+        patient_name: p.full_name,
+        patient_tariff_group_id: p.tariff_group_id || null,
+        nationality_group: p.nationality_group || 'RWANDAN',
+      }]];
+    }
+    if (sql.includes('pr.id AS prescription_id') && sql.includes('FROM prescriptions pr INNER JOIN drugs dr') && sql.includes('NOT EXISTS')) {
+      const vid = Number(params[0]);
+      const activeKeys = new Set(targetState.invoice_items.map((ii) => ii.active_bill_key).filter(Boolean));
+      return [
+        targetState.prescriptions
+          .filter((pr) => pr.visit_id === vid && ['prescribed', 'partially_dispensed'].includes(pr.status) && !activeKeys.has(`rx:${pr.id}`))
+          .map((pr) => {
+            const dr = targetState.drugs.find((d) => d.id === pr.drug_id) || {};
+            return {
+              prescription_id: pr.id,
+              drug_id: pr.drug_id,
+              drug_code: dr.code,
+              drug_name: dr.name,
+              drug_unit: dr.unit,
+              quantity: pr.quantity,
+              dispensed_quantity: pr.dispensed_quantity || 0,
+              unit_price: Number(pr.unit_price || dr.unit_price || 0),
+              payment_gate_status: pr.payment_gate_status || 'awaiting_payment',
+            };
+          }),
+      ];
     }
     if (sql.includes('FROM prescription_dispensations pd INNER JOIN prescriptions pr') && sql.includes('WHERE pr.visit_id = ?')) {
       const vid = Number(params[0]);
@@ -4654,7 +4771,7 @@ function createMockDatabase() {
         targetState.prescription_dispensations
           .filter((pd) => {
             const pr = targetState.prescriptions.find((x) => x.id === pd.prescription_id);
-            return pr && pr.visit_id === vid && pd.status === 'recorded' && !activeKeys.has(`disp:${pd.id}`);
+            return pr && pr.visit_id === vid && pd.status === 'recorded' && !activeKeys.has(`disp:${pd.id}`) && !activeKeys.has(`rx:${pd.prescription_id}`);
           })
           .map((pd) => {
             const pr = targetState.prescriptions.find((x) => x.id === pd.prescription_id);
@@ -4675,9 +4792,13 @@ function createMockDatabase() {
           }),
       ];
     }
-    if (sql.includes('AS resolved_unit_price FROM service_orders so')) {
+    if (
+      sql.includes('AS resolved_unit_price FROM service_orders so') ||
+      (sql.includes('so.id AS service_order_id') && sql.includes('AS price_level3 FROM service_orders so'))
+    ) {
       const tgId = params[0] ? Number(params[0]) : null;
       const vid = Number(params[1]);
+      const allowPrepay = sql.includes('AND 1 = 1 AND');
       const activeKeys = new Set(targetState.invoice_items.map((ii) => ii.active_bill_key).filter(Boolean));
       return [
         targetState.service_orders
@@ -4686,7 +4807,7 @@ function createMockDatabase() {
               so.visit_id === vid &&
               !['cancelled', 'not_performed'].includes(so.status) &&
               !['cancelled', 'not_performed'].includes(so.workflow_stage) &&
-              (so.status === 'done' || ['verified', 'released'].includes(so.workflow_stage)) &&
+              (allowPrepay || so.status === 'done' || ['verified', 'released'].includes(so.workflow_stage)) &&
               !activeKeys.has(`so:${so.id}`)
           )
           .map((so) => {
@@ -4696,7 +4817,9 @@ function createMockDatabase() {
             const matchedSp = tgId ? targetState.service_prices.find((sp) => sp.service_id === s.id && sp.tariff_group_id === tgId) : null;
             const anySps = targetState.service_prices.filter((sp) => sp.service_id === s.id);
             const minSp = anySps.length > 0 ? Math.min(...anySps.map((x) => Number(x.price_level1))) : 0;
-            const resolved = matchedSp ? Number(matchedSp.price_level1) : minSp || Number(so.unit_price || 0);
+            const p1 = matchedSp ? Number(matchedSp.price_level1) : minSp || Number(so.unit_price || 0);
+            const p2 = matchedSp ? Number(matchedSp.price_level2 || p1) : p1;
+            const p3 = matchedSp ? Number(matchedSp.price_level3 || p2) : p2;
             return {
               service_order_id: so.id,
               service_id: so.service_id,
@@ -4709,9 +4832,45 @@ function createMockDatabase() {
               workflow_stage: so.workflow_stage,
               released_at: dr.released_at || null,
               ordered_by_name: ord ? ord.full_name : null,
-              resolved_unit_price: resolved,
+              resolved_unit_price: p1,
+              price_level1: p1,
+              price_level2: p2,
+              price_level3: p3,
             };
           }),
+      ];
+    }
+    if (sql.includes('SELECT s.id AS service_id') && sql.includes("AND s.service_type = 'consultation'") && sql.includes('NOT EXISTS')) {
+      const tgId = params[0] ? Number(params[0]) : null;
+      const srvId = Number(params[1]);
+      const vid = Number(params[2]);
+      const s = targetState.services.find((x) => x.id === srvId && x.service_type === 'consultation' && (x.is_active ?? 1) === 1);
+      if (!s) return [[]];
+      const already = targetState.invoice_items.some((ii) => {
+        const inv = targetState.invoices.find((i) => i.id === ii.invoice_id);
+        return inv && inv.visit_id === vid && !['cancelled', 'refunded'].includes(inv.status) &&
+          (ii.active_bill_key === `vcon:${vid}` || (ii.item_type === 'consultation' && (ii.service_id === s.id || ii.consultation_id)));
+      });
+      if (already) return [[]];
+      const matchedSp = tgId ? targetState.service_prices.find((sp) => sp.service_id === s.id && sp.tariff_group_id === tgId) : null;
+      const fbSp = targetState.service_prices.find((sp) => sp.service_id === s.id);
+      const sp = matchedSp || fbSp || {};
+      return [[{
+        service_id: s.id,
+        rhic_code: s.rhic_code,
+        service_name: s.name,
+        service_type: s.service_type,
+        price_level1: Number(sp.price_level1 || 0),
+        price_level2: Number(sp.price_level2 || sp.price_level1 || 0),
+        price_level3: Number(sp.price_level3 || sp.price_level2 || sp.price_level1 || 0),
+      }]];
+    }
+    if (sql.includes("source_type IN ('registration', 'admission_bed')") && sql.includes('FROM billing_events')) {
+      const vid = Number(params[0]);
+      return [
+        (targetState.billing_events || []).filter(
+          (ev) => ev.visit_id === vid && ev.status === 'pending_invoice' && ev.active_source_key && ['registration', 'admission_bed'].includes(ev.source_type)
+        ),
       ];
     }
     if (sql.includes('FROM consultations c LEFT JOIN users u_doc ON u_doc.id = c.doctor_id WHERE c.visit_id = ?')) {
@@ -4739,7 +4898,7 @@ function createMockDatabase() {
             const p = targetState.patients.find((x) => x.id === v.patient_id) || {};
             return {
               ...v,
-              payment_gate_enforced: v.payment_gate_enforced ?? 0,
+              payment_gate_enforced: targetState.enforcePaymentGates ? (v.payment_gate_enforced ?? 1) : 0,
               tariff_level: v.tariff_level ?? 1,
               patient_tariff_group_id: p.tariff_group_id ?? null,
               nationality_group: p.nationality_group ?? 'RWANDAN',
@@ -5666,11 +5825,23 @@ function createMockDatabase() {
       })];
     }
 
-    if (sql.includes('vq.department_id FROM visits v') && sql.includes('WHERE v.id = ?')) {
+    if (sql.includes('vq.department_id') && sql.includes('FROM visits v') && sql.includes('WHERE v.id = ? FOR UPDATE')) {
       const v = targetState.visits.find((x) => x.id === Number(params[0]));
       if (!v) return [[]];
+      const p = targetState.patients.find((x) => x.id === v.patient_id) || {};
       const vq = targetState.visit_queues.find((q) => q.visit_id === v.id);
-      return [[{ id: v.id, patient_id: v.patient_id, status: v.status, payment_gate_enforced: 0, department_id: vq?.department_id || null }]];
+      return [[{
+        ...v,
+        id: v.id,
+        patient_id: v.patient_id,
+        status: v.status,
+        payment_gate_enforced: targetState.enforcePaymentGates ? (v.payment_gate_enforced ?? 1) : 0,
+        is_emergency_exception: v.is_emergency_exception ?? 0,
+        tariff_level: v.tariff_level ?? 1,
+        nationality_group: p.nationality_group || 'RWANDAN',
+        patient_tariff_group_id: p.tariff_group_id || null,
+        department_id: vq?.department_id || null,
+      }]];
     }
     if (sql.includes('FROM services') && sql.includes('WHERE id = ? AND COALESCE(is_active, 1) = 1')) {
       const srv = targetState.services.find((s) => s.id === Number(params[0]) && (s.is_active ?? 1) === 1);
@@ -5761,10 +5932,14 @@ function createMockDatabase() {
         ...pi,
         insurer_name: ins.name,
         ins_name: ins.name,
+        insurer_active: ins.is_active ?? 1,
+        tariff_group_id: ins.tariff_group_id ?? 1,
+        insurer_copay_percent: ins.copay_percent ?? 0,
         insurer_copay: ins.copay_percent ?? 0,
         ins_copay: ins.copay_percent ?? 0,
         requires_preauth_over_amount: ins.requires_preauth_over_amount ?? null,
         plan_name: ip.plan_name || null,
+        plan_copay_percent: ip.default_copay_percent ?? null,
         plan_copay: ip.default_copay_percent ?? null,
         default_copay_percent: ip.default_copay_percent ?? null,
         plan_annual_limit: ip.annual_limit ?? null,
@@ -5773,6 +5948,7 @@ function createMockDatabase() {
         per_visit_limit: ip.per_visit_limit ?? null,
         plan_deductible: ip.deductible_amount ?? 0,
         deductible_amount: ip.deductible_amount ?? 0,
+        plan_requires_preauth: ip.requires_preauthorization ?? 0,
         requires_preauthorization: ip.requires_preauthorization ?? 0,
         preauth_threshold_amount: ip.preauth_threshold_amount ?? null,
       }]];
@@ -6202,7 +6378,7 @@ function createMockDatabase() {
       }
       return [{ affectedRows: r ? 1 : 0 }];
     }
-    if (sql.includes('SELECT id, patient_id FROM visits WHERE id = ? LIMIT 1') || sql.includes('SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE')) {
+    if (sql.includes('SELECT id, patient_id FROM visits WHERE id = ?') || sql.includes('SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE')) {
       return [targetState.visits.filter((v) => v.id === Number(params[0]))];
     }
 
@@ -6303,7 +6479,7 @@ function createMockDatabase() {
       targetState.beds.push({ id, ward_id: Number(params[0]), bed_number: params[1], status: 'available', facility_id: null });
       return [{ insertId: id }];
     }
-    if (sql.includes('SELECT * FROM beds WHERE id = ? FOR UPDATE')) {
+    if (sql.includes('FROM beds WHERE id = ? FOR UPDATE')) {
       return [targetState.beds.filter((b) => b.id === Number(params[0]))];
     }
     if (sql.startsWith("UPDATE beds SET status = 'occupied'") || sql.startsWith("UPDATE beds SET status = 'available'")) {
@@ -6316,12 +6492,17 @@ function createMockDatabase() {
     }
     if (sql.startsWith('INSERT INTO admissions')) {
       const id = targetState.nextIds.admissions++;
+      const hasAdmittingDoc = sql.includes('admitting_doctor_id');
       targetState.admissions.push({
         id,
         patient_id: Number(params[0]),
         visit_id: Number(params[1]),
-        bed_id: Number(params[2]),
-        daily_bed_rate: Number(params[3]),
+        admitting_doctor_id: hasAdmittingDoc ? Number(params[2]) : null,
+        bed_id: Number(hasAdmittingDoc ? params[3] : params[2]),
+        daily_bed_rate: Number(hasAdmittingDoc ? params[4] : params[3]),
+        admission_reason: hasAdmittingDoc ? params[5] : null,
+        admission_diagnosis: hasAdmittingDoc ? params[6] : null,
+        admission_notes: hasAdmittingDoc ? params[7] : null,
         status: 'admitted',
         admitted_at: new Date().toISOString(),
         discharged_at: null,
@@ -6330,7 +6511,7 @@ function createMockDatabase() {
       });
       return [{ insertId: id }];
     }
-    if (sql.includes('FROM admissions a LEFT JOIN visits v')) {
+    if (sql.includes('FROM admissions a LEFT JOIN visits v') || sql.includes('FROM admissions a JOIN patients p ON p.id = a.patient_id JOIN visits v')) {
       let list = [...targetState.admissions];
       let idx = 0;
       if (sql.includes('a.visit_id = ?')) list = list.filter((a) => a.visit_id === Number(params[idx++]));
@@ -6440,6 +6621,319 @@ function createMockDatabase() {
     if (sql.includes('SELECT tariff_group_id, nationality_group FROM patients')) {
       return [[{ tariff_group_id: 2, nationality_group: 'RWANDAN' }]];
     }
+    if (sql.includes('p.nationality_group, p.tariff_group_id AS patient_tariff_group_id') && sql.includes('FROM visits v') && !sql.includes('FOR UPDATE')) {
+      const v = targetState.visits.find((x) => x.id === Number(params[0]));
+      if (!v) return [[]];
+      const p = targetState.patients.find((x) => x.id === v.patient_id) || {};
+      return [[{
+        ...v,
+        payment_gate_enforced: targetState.enforcePaymentGates ? (v.payment_gate_enforced ?? 1) : 0,
+        is_emergency_exception: v.is_emergency_exception ?? 0,
+        tariff_level: v.tariff_level ?? 1,
+        nationality_group: p.nationality_group || 'RWANDAN',
+        patient_tariff_group_id: p.tariff_group_id || null,
+      }]];
+    }
+    if (sql.includes('SELECT tariff_group_id, price_level1, price_level2, price_level3 FROM service_prices')) {
+      const srvId = Number(params[0]);
+      const tgId = Number(params[3]);
+      const sps = targetState.service_prices.filter((sp) => sp.service_id === srvId && (sp.is_active ?? 1) === 1);
+      const exact = sps.find((sp) => sp.tariff_group_id === tgId);
+      const g1 = sps.find((sp) => sp.tariff_group_id === 1);
+      const picked = exact || g1 || sps[0];
+      return [picked ? [picked] : []];
+    }
+    if (sql.includes("AND source_type = 'registration'") && sql.includes('FROM billing_events')) {
+      const vid = Number(params[0]);
+      return [
+        (targetState.billing_events || []).filter(
+          (ev) => ev.visit_id === vid && ev.source_type === 'registration' && !['cancelled', 'reversed', 'credited'].includes(ev.status) && Number(ev.unit_price) > 0
+        ).slice(0, 1),
+      ];
+    }
+    if (sql.includes('SELECT ii.id AS invoice_item_id, ii.invoice_id, ii.quantity') && sql.includes('FROM invoice_items ii JOIN invoices i')) {
+      const vid = Number(params[0]);
+      const rows = targetState.invoice_items
+        .map((ii) => {
+          const inv = targetState.invoices.find((i) => i.id === ii.invoice_id);
+          return inv ? { ii, inv } : null;
+        })
+        .filter(({ ii, inv } = {}) => {
+          if (!inv || inv.visit_id !== vid || ['draft', 'cancelled', 'refunded'].includes(inv.status)) return false;
+          if (sql.includes('ii.service_order_id = ? OR ii.active_bill_key = ?')) {
+            return Number(ii.service_order_id) === Number(params[1]) || ii.active_bill_key === params[2];
+          }
+          if (sql.includes('ii.prescription_id = ? OR ii.active_bill_key = ?')) {
+            return Number(ii.prescription_id) === Number(params[1]) || ii.active_bill_key === params[2];
+          }
+          if (sql.includes('ii.active_bill_key = ? OR ii.billing_event_id = ?')) {
+            return ii.active_bill_key === params[1] || Number(ii.billing_event_id) === Number(params[2]);
+          }
+          if (sql.includes('ii.service_order_id = ? OR ii.active_bill_key IN (?, ?)')) {
+            return Number(ii.service_order_id) === Number(params[1]) || [params[2], params[3]].includes(ii.active_bill_key) ||
+              (ii.item_type === 'consultation' && (Number(ii.service_id) === Number(params[4]) || Boolean(ii.consultation_id)));
+          }
+          if (sql.includes('ii.active_bill_key = ? OR (ii.item_type = \'consultation\'')) {
+            return ii.active_bill_key === params[1] ||
+              (ii.item_type === 'consultation' && (Number(ii.service_id) === Number(params[2]) || Boolean(ii.consultation_id)));
+          }
+          return false;
+        })
+        .map(({ ii, inv }) => ({
+          invoice_item_id: ii.id,
+          invoice_id: inv.id,
+          quantity: ii.quantity || 1,
+          unit_price: ii.unit_price,
+          line_total: ii.line_total,
+          insurance_share: ii.insurance_share ?? 0,
+          patient_share: ii.patient_share ?? ii.line_total,
+          active_bill_key: ii.active_bill_key || null,
+          invoice_no: inv.invoice_no,
+          invoice_status: inv.status,
+          total_amount: inv.total_amount,
+          patient_amount: inv.patient_amount,
+          insurance_amount: inv.insurance_amount,
+        }));
+      return [rows];
+    }
+    if (sql.includes('AS pat_paid FROM payments WHERE invoice_id IN') && sql.includes('GROUP BY invoice_id')) {
+      const ids = params.map(Number);
+      const map = new Map();
+      for (const p of targetState.payments) {
+        if (!ids.includes(Number(p.invoice_id))) continue;
+        if ((p.status || 'recorded') !== 'recorded') continue;
+        if (p.method === 'insurance' || p.payment_type === 'insurance') continue;
+        const dir = p.payment_direction === 'outflow' ? -1 : 1;
+        map.set(Number(p.invoice_id), (map.get(Number(p.invoice_id)) || 0) + dir * Number(p.amount || 0));
+      }
+      return [[...map.entries()].map(([invoice_id, pat_paid]) => ({ invoice_id, pat_paid }))];
+    }
+    if (sql.includes('dr.unit_price AS catalog_unit_price FROM prescriptions pr INNER JOIN drugs dr')) {
+      const rx = targetState.prescriptions.find((x) => x.id === Number(params[0]));
+      if (!rx) return [[]];
+      const dr = targetState.drugs.find((d) => d.id === rx.drug_id) || {};
+      return [[{ ...rx, drug_name: dr.name, drug_unit: dr.unit, catalog_unit_price: dr.unit_price || 0 }]];
+    }
+    if (sql.includes('SELECT COALESCE(SUM(ii.quantity), 0) AS billed_qty, COUNT(*) AS cnt FROM invoice_items ii')) {
+      const vid = Number(params[0]);
+      const rxId = Number(params[1]);
+      const matched = targetState.invoice_items.filter((ii) => {
+        const inv = targetState.invoices.find((i) => i.id === ii.invoice_id);
+        return inv && inv.visit_id === vid && !['cancelled', 'refunded'].includes(inv.status) && Number(ii.prescription_id) === rxId;
+      });
+      const billedQty = matched.reduce((s, ii) => s + Number(ii.quantity || 1), 0);
+      return [[{ billed_qty: billedQty, cnt: matched.length }]];
+    }
+    if (sql.includes('SELECT v.id AS visit_id, v.service_id') && sql.includes('FROM visits v INNER JOIN services s ON s.id = v.service_id')) {
+      const tgId = Number(params[0]);
+      const vid = Number(params[1]);
+      const v = targetState.visits.find((x) => x.id === vid);
+      if (!v || !v.service_id) return [[]];
+      const s = targetState.services.find((x) => x.id === Number(v.service_id));
+      if (!s) return [[]];
+      const sp1 = targetState.service_prices.find((sp) => sp.service_id === s.id && sp.tariff_group_id === tgId);
+      const sp2 = targetState.service_prices.find((sp) => sp.service_id === s.id && sp.tariff_group_id === 1);
+      const sp = sp1 || sp2 || {};
+      return [[{
+        visit_id: v.id,
+        service_id: s.id,
+        service_name: s.name,
+        service_type: s.service_type,
+        rhic_code: s.rhic_code,
+        price_level1: Number(sp.price_level1 || 0),
+        price_level2: Number(sp.price_level2 || sp.price_level1 || 0),
+        price_level3: Number(sp.price_level3 || sp.price_level2 || sp.price_level1 || 0),
+      }]];
+    }
+    if (sql.includes('SELECT so.*, s.name AS service_name, s.rhic_code, s.service_type, s.department_id') && sql.includes('FROM service_orders so')) {
+      const so = targetState.service_orders.find((x) => x.id === Number(params[0]));
+      if (!so) return [[]];
+      const s = targetState.services.find((x) => x.id === so.service_id) || {};
+      const v = targetState.visits.find((x) => x.id === so.visit_id) || {};
+      const vq = targetState.visit_queues.find((q) => q.visit_id === so.visit_id);
+      return [[{
+        ...so,
+        service_name: s.name,
+        rhic_code: s.rhic_code,
+        service_type: s.service_type,
+        department_id: s.department_id || null,
+        patient_id: v.patient_id,
+        visit_status: v.status,
+        visit_department_id: vq?.department_id || null,
+      }]];
+    }
+    if (sql.startsWith("UPDATE service_orders SET status = 'done', workflow_stage = 'released'")) {
+      const so = targetState.service_orders.find((x) => x.id === Number(params[3]));
+      if (so) {
+        so.status = 'done';
+        so.workflow_stage = 'released';
+        so.result_text = params[0] || so.result_text || params[1];
+        so.result_by = params[2];
+        so.result_at = new Date().toISOString();
+      }
+      return [{ affectedRows: so ? 1 : 0 }];
+    }
+    if (sql.includes('SELECT id FROM service_orders WHERE visit_id = ? AND service_id = ? AND status IN')) {
+      const matched = targetState.service_orders.filter(
+        (so) => so.visit_id === Number(params[0]) && so.service_id === Number(params[1]) && ['ordered', 'in_progress'].includes(so.status)
+      );
+      return [matched.slice(0, 1).map((so) => ({ id: so.id }))];
+    }
+    if (sql.startsWith("UPDATE service_orders SET payment_gate_status = 'emergency_exception'")) {
+      const so = targetState.service_orders.find((x) => x.id === Number(params[2]));
+      if (so) {
+        so.payment_gate_status = 'emergency_exception';
+        so.gate_cleared_by = params[0];
+        so.gate_cleared_at = new Date().toISOString();
+        so.gate_notes = params[1];
+      }
+      return [{ affectedRows: so ? 1 : 0 }];
+    }
+    if (sql.startsWith("UPDATE prescriptions SET payment_gate_status = 'emergency_exception'")) {
+      const rx = targetState.prescriptions.find((x) => x.id === Number(params[2]));
+      if (rx) {
+        rx.payment_gate_status = 'emergency_exception';
+        rx.gate_cleared_by = params[0];
+        rx.gate_cleared_at = new Date().toISOString();
+        rx.gate_notes = params[1];
+      }
+      return [{ affectedRows: rx ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE visits SET is_emergency_exception = 1')) {
+      const v = targetState.visits.find((x) => x.id === Number(params[2]));
+      if (v) {
+        v.is_emergency_exception = 1;
+        v.emergency_authorized_by = params[0];
+        v.emergency_authorized_at = new Date().toISOString();
+        v.emergency_reason = params[1];
+      }
+      return [{ affectedRows: v ? 1 : 0 }];
+    }
+    if (sql.includes('SELECT id, visit_id, service_id FROM service_orders WHERE id = ? AND visit_id = ? FOR UPDATE')) {
+      const so = targetState.service_orders.find((x) => x.id === Number(params[0]) && x.visit_id === Number(params[1]));
+      return [so ? [so] : []];
+    }
+    if (sql.includes('SELECT id, visit_id, drug_id FROM prescriptions WHERE id = ? AND visit_id = ? FOR UPDATE')) {
+      const rx = targetState.prescriptions.find((x) => x.id === Number(params[0]) && x.visit_id === Number(params[1]));
+      return [rx ? [rx] : []];
+    }
+    if (sql.includes('u_em.full_name AS emergency_authorized_by_name') && sql.includes('FROM visits v JOIN patients p')) {
+      const v = targetState.visits.find((x) => x.id === Number(params[0]));
+      if (!v) return [[]];
+      const p = targetState.patients.find((x) => x.id === v.patient_id) || {};
+      const tg = targetState.tariff_groups.find((g) => g.id === p.tariff_group_id) || {};
+      const u = v.emergency_authorized_by ? targetState.users.find((x) => x.id === v.emergency_authorized_by) : null;
+      return [[{
+        ...v,
+        payment_gate_enforced: targetState.enforcePaymentGates ? (v.payment_gate_enforced ?? 1) : 0,
+        is_emergency_exception: v.is_emergency_exception ?? 0,
+        emergency_authorized_by_name: u ? u.full_name : null,
+        patient_name: p.full_name,
+        patient_no: p.patient_no,
+        nationality_group: p.nationality_group || 'RWANDAN',
+        tariff_group_id: p.tariff_group_id || null,
+        tariff_group_name: tg.name || null,
+      }]];
+    }
+    if (sql.includes('so.payment_gate_status, so.gate_cleared_at, so.gate_notes') && sql.includes('FROM service_orders so JOIN services s')) {
+      const vid = Number(params[0]);
+      return [
+        targetState.service_orders
+          .filter((so) => so.visit_id === vid)
+          .map((so) => {
+            const s = targetState.services.find((x) => x.id === so.service_id) || {};
+            return { ...so, service_name: s.name, service_type: s.service_type, payment_gate_status: so.payment_gate_status || 'awaiting_payment' };
+          }),
+      ];
+    }
+    if (sql.includes('rx.payment_gate_status, rx.gate_cleared_at, rx.gate_notes') && sql.includes('FROM prescriptions rx JOIN drugs d')) {
+      const vid = Number(params[0]);
+      return [
+        targetState.prescriptions
+          .filter((rx) => rx.visit_id === vid)
+          .map((rx) => {
+            const d = targetState.drugs.find((x) => x.id === rx.drug_id) || {};
+            return { ...rx, drug_name: d.name, payment_gate_status: rx.payment_gate_status || 'awaiting_payment' };
+          }),
+      ];
+    }
+    if (sql.includes('o.payment_gate_status, o.gate_notes') && sql.includes('FROM service_orders o')) {
+      const so = targetState.service_orders.find((x) => x.id === Number(params[0]));
+      if (!so) return [[]];
+      const s = targetState.services.find((x) => x.id === so.service_id) || {};
+      return [[{ ...so, payment_gate_status: so.payment_gate_status || 'awaiting_payment', gate_notes: so.gate_notes || null, service_name: s.name, service_type: s.service_type }]];
+    }
+    if (sql.includes('rx.payment_gate_status, rx.gate_notes') && sql.includes('FROM prescriptions rx')) {
+      const rx = targetState.prescriptions.find((x) => x.id === Number(params[0]));
+      if (!rx) return [[]];
+      const dr = targetState.drugs.find((d) => d.id === rx.drug_id) || {};
+      return [[{ ...rx, payment_gate_status: rx.payment_gate_status || 'awaiting_payment', gate_notes: rx.gate_notes || null, drug_name: dr.name }]];
+    }
+    if (sql.includes("AND s.service_type = 'consultation'") && sql.includes('FROM service_orders so JOIN services s')) {
+      const vid = Number(params[0]);
+      const matches = targetState.service_orders
+        .filter((so) => so.visit_id === vid && !['cancelled', 'not_performed'].includes(so.status))
+        .map((so) => ({ ...so, s: targetState.services.find((x) => x.id === so.service_id) }))
+        .filter((x) => x.s && x.s.service_type === 'consultation')
+        .map((x) => ({ ...x, payment_gate_status: x.payment_gate_status || 'awaiting_payment', gate_notes: x.gate_notes || null, service_name: x.s.name, service_type: x.s.service_type }));
+      return [matches.slice(0, 1)];
+    }
+    if (sql.includes('SELECT id, name, service_type FROM services WHERE id = ?')) {
+      const s = targetState.services.find((x) => x.id === Number(params[0]) && (x.is_active ?? 1) === 1);
+      return [s ? [s] : []];
+    }
+    if (sql.includes('SELECT id, payment_gate_status FROM service_orders WHERE visit_id = ?')) {
+      const vid = Number(params[0]);
+      return [
+        targetState.service_orders
+          .filter((so) => so.visit_id === vid && !['done', 'cancelled', 'not_performed'].includes(so.status) && so.payment_gate_status !== 'blocked')
+          .map((so) => ({ id: so.id, payment_gate_status: so.payment_gate_status || 'awaiting_payment' })),
+      ];
+    }
+    if (sql.includes('SELECT id, payment_gate_status FROM prescriptions WHERE visit_id = ?')) {
+      const vid = Number(params[0]);
+      return [
+        targetState.prescriptions
+          .filter((rx) => rx.visit_id === vid && !['dispensed', 'cancelled'].includes(rx.status) && rx.payment_gate_status !== 'blocked')
+          .map((rx) => ({ id: rx.id, payment_gate_status: rx.payment_gate_status || 'awaiting_payment' })),
+      ];
+    }
+    if (sql.startsWith('UPDATE service_orders SET payment_gate_status = ?')) {
+      if (params.length === 3) {
+        const so = targetState.service_orders.find((x) => x.id === Number(params[2]));
+        if (so && so.payment_gate_status !== 'blocked') {
+          so.payment_gate_status = params[0];
+          so.gate_cleared_by = so.gate_cleared_by || params[1] || null;
+          so.gate_cleared_at = so.gate_cleared_at || new Date().toISOString();
+        }
+      } else if (params.length === 5) {
+        const so = targetState.service_orders.find((x) => x.id === Number(params[4]));
+        if (so) {
+          so.payment_gate_status = params[0];
+          so.gate_cleared_by = params[1] ? (so.gate_cleared_by || params[2] || null) : null;
+          so.gate_cleared_at = params[3] ? (so.gate_cleared_at || new Date().toISOString()) : null;
+        }
+      }
+      return [{ affectedRows: 1 }];
+    }
+    if (sql.startsWith('UPDATE prescriptions SET payment_gate_status = ?')) {
+      if (params.length === 3) {
+        const rx = targetState.prescriptions.find((x) => x.id === Number(params[2]));
+        if (rx && rx.payment_gate_status !== 'blocked') {
+          rx.payment_gate_status = params[0];
+          rx.gate_cleared_by = rx.gate_cleared_by || params[1] || null;
+          rx.gate_cleared_at = rx.gate_cleared_at || new Date().toISOString();
+        }
+      } else if (params.length === 5) {
+        const rx = targetState.prescriptions.find((x) => x.id === Number(params[4]));
+        if (rx) {
+          rx.payment_gate_status = params[0];
+          rx.gate_cleared_by = params[1] ? (rx.gate_cleared_by || params[2] || null) : null;
+          rx.gate_cleared_at = params[3] ? (rx.gate_cleared_at || new Date().toISOString()) : null;
+        }
+      }
+      return [{ affectedRows: 1 }];
+    }
     if (sql.includes('v.payment_gate_enforced, v.is_emergency_exception') && sql.includes('JOIN visits v ON v.id = o.visit_id')) {
       return [[{ payment_gate_enforced: 0, is_emergency_exception: 0 }]];
     }
@@ -6452,19 +6946,636 @@ function createMockDatabase() {
     if (sql.includes('FROM chart_of_accounts WHERE account_code IN')) {
       return [[]];
     }
+    if (sql.includes('SELECT * FROM visits WHERE id = ?')) {
+      const v = targetState.visits.find((x) => x.id === Number(params[0]));
+      return [v ? [v] : []];
+    }
     if (sql.includes('FROM journal_entries WHERE source_type =')) {
       return [[]];
+    }
+    if (sql.includes('SELECT unit_price FROM drugs WHERE id = ?')) {
+      const dr = targetState.drugs.find((d) => d.id === Number(params[0]));
+      return [dr ? [{ unit_price: dr.unit_price || 0 }] : []];
+    }
+    if (sql.includes('FROM department_services ds') && sql.includes("s.service_type = 'consultation'")) {
+      const deptId = Number(params[0]);
+      const links = (targetState.department_services || []).filter(
+        (ds) => Number(ds.department_id) === deptId && (ds.is_active ?? 1) === 1
+      );
+      const rows = links
+        .map((ds) => targetState.services.find((s) => s.id === Number(ds.service_id)))
+        .filter((s) => s && s.service_type === 'consultation' && (s.is_active ?? 1) === 1)
+        .sort((a, b) => a.id - b.id)
+        .slice(0, 1)
+        .map((s) => ({ id: s.id }));
+      return [rows];
+    }
+    if (sql.includes('AS unbilled_events_amount') && sql.includes('AS unpaid_invoice_patient_balance')) {
+      const list = targetState.visits
+        .filter((v) => {
+          if (Number(v.is_emergency_exception) === 1) return true;
+          if (targetState.service_orders.some((so) => so.visit_id === v.id && so.payment_gate_status === 'emergency_exception')) return true;
+          if (targetState.prescriptions.some((rx) => rx.visit_id === v.id && rx.payment_gate_status === 'emergency_exception')) return true;
+          return false;
+        })
+        .map((v) => {
+          const p = targetState.patients.find((x) => x.id === v.patient_id) || {};
+          const u = v.emergency_authorized_by ? targetState.users.find((x) => x.id === v.emergency_authorized_by) : null;
+          const unbilled = (targetState.billing_events || [])
+            .filter((be) => be.visit_id === v.id && be.status === 'pending_invoice')
+            .reduce((s, be) => s + Number(be.gross_amount || 0), 0);
+          const unpaidInv = targetState.invoices
+            .filter((i) => i.visit_id === v.id && !['draft', 'cancelled', 'refunded'].includes(i.status))
+            .reduce((s, i) => {
+              const paid = targetState.payments
+                .filter((pay) => pay.invoice_id === i.id && (pay.status || 'recorded') === 'recorded' && pay.method !== 'insurance' && pay.payment_type !== 'insurance')
+                .reduce((ps, pay) => ps + (pay.payment_direction === 'outflow' ? -Number(pay.amount || 0) : Number(pay.amount || 0)), 0);
+              return s + Math.max(0, Number(i.patient_amount || 0) - paid);
+            }, 0);
+          return {
+            visit_id: v.id,
+            visit_no: v.visit_no,
+            patient_id: v.patient_id,
+            patient_no: p.patient_no || null,
+            patient_name: p.full_name || null,
+            payer_type: v.payer_type,
+            visit_status: v.status,
+            is_emergency_exception: v.is_emergency_exception ?? 0,
+            emergency_reason: v.emergency_reason || null,
+            emergency_authorized_at: v.emergency_authorized_at || null,
+            authorized_by_name: u ? u.full_name : null,
+            unbilled_events_amount: unbilled,
+            unpaid_invoice_patient_balance: unpaidInv,
+          };
+        });
+      return [list];
+    }
+
+    // ==================== STAGE 9 HOSPITAL OPERATIONS MOCK HANDLERS ====================
+    if (sql.includes('SELECT COALESCE(is_emergency_exception, 0) AS is_emergency_exception FROM visits WHERE id = ?')) {
+      const v = targetState.visits.find((x) => x.id === Number(params[0]));
+      return [v ? [{ is_emergency_exception: v.is_emergency_exception ?? 0 }] : []];
+    }
+    if (sql.includes('SELECT COALESCE(is_active, 1) AS is_active FROM services WHERE id = ?')) {
+      const s = targetState.services.find((x) => x.id === Number(params[0]));
+      return [s ? [{ is_active: s.is_active ?? 1 }] : []];
+    }
+    if (sql.includes('SELECT id, COALESCE(is_active, 1) AS is_active FROM departments WHERE id = ?')) {
+      const d = targetState.departments.find((x) => x.id === Number(params[0]));
+      return [d ? [{ id: d.id, is_active: d.is_active ?? 1 }] : []];
+    }
+    if (sql.includes('SELECT department_id, is_active FROM department_services WHERE service_id = ?')) {
+      return [(targetState.department_services || []).filter((ds) => Number(ds.service_id) === Number(params[0]))];
+    }
+    if (sql.includes('FROM service_orders WHERE visit_id = ? AND service_id = ? AND status = \'ordered\' AND workflow_stage = \'pending\'')) {
+      const matches = targetState.service_orders.filter(
+        (so) =>
+          so.visit_id === Number(params[0]) &&
+          so.service_id === Number(params[1]) &&
+          so.status === 'ordered' &&
+          (so.workflow_stage || 'pending') === 'pending' &&
+          (so.priority || 'routine') === params[2] &&
+          Number(so.quantity || 1) === Number(params[3]) &&
+          String(so.clinical_notes || '') === String(params[4] || '')
+      );
+      return [matches.slice(0, 1).map((m) => ({ id: m.id }))];
+    }
+    if (sql.includes('COALESCE(is_active, 1) AS is_active, expiry_date') && sql.includes('FROM drugs WHERE id = ?')) {
+      const dr = targetState.drugs.find((d) => d.id === Number(params[0]));
+      if (!dr) return [[]];
+      const today = new Date().toISOString().slice(0, 10);
+      return [[{
+        is_active: dr.is_active ?? 1,
+        expiry_date: dr.expiry_date || null,
+        is_expired: dr.expiry_date && String(dr.expiry_date).slice(0, 10) < today ? 1 : 0,
+      }]];
+    }
+    if (sql.startsWith('INSERT INTO drug_stock_movements')) {
+      const id = targetState.nextIds.drug_stock_movements++;
+      const isDisp = sql.includes("'dispense'");
+      const isRev = sql.includes("'reversal'");
+      targetState.drug_stock_movements.push({
+        id,
+        drug_id: Number(params[0]),
+        movement_type: isDisp ? 'dispense' : isRev ? 'reversal' : params[1],
+        quantity_delta: Number(isDisp || isRev ? params[1] : params[2]),
+        quantity_change: Number(isDisp || isRev ? params[1] : params[2]),
+        balance_after: Number(isDisp || isRev ? params[2] : params[3]),
+        created_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.includes('SELECT * FROM prescriptions WHERE id = ? FOR UPDATE') || sql.includes('SELECT id, visit_id, drug_id, quantity, dispensed_quantity, status FROM prescriptions WHERE id = ? FOR UPDATE')) {
+      const rx = targetState.prescriptions.find((p) => p.id === Number(params[0]));
+      return [rx ? [rx] : []];
+    }
+    if (sql.includes('FROM drugs WHERE id = ? FOR UPDATE') && (sql.includes('is_expired') || sql.includes('expiry_date_str'))) {
+      const dr = targetState.drugs.find((d) => d.id === Number(params[0]));
+      if (!dr) return [[]];
+      const today = new Date().toISOString().slice(0, 10);
+      const expStr = dr.expiry_date ? String(dr.expiry_date).slice(0, 10) : null;
+      return [[{
+        ...dr,
+        expiry_date_str: expStr,
+        is_active: dr.is_active ?? 1,
+        is_expired: expStr && expStr < today ? 1 : 0,
+      }]];
+    }
+    if (sql.startsWith('INSERT INTO prescription_substitutions')) {
+      const id = targetState.nextIds.prescription_substitutions++;
+      targetState.prescription_substitutions.push({
+        id,
+        prescription_id: Number(params[0]),
+        original_drug_id: Number(params[1]),
+        substitute_drug_id: Number(params[2]),
+        reason: params[3],
+        protocol_ref: params[4] || null,
+        substituted_by: Number(params[5] ?? params[4]),
+        substituted_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.startsWith('UPDATE prescriptions SET drug_id = ?, unit_price = ? WHERE id = ?')) {
+      const rx = targetState.prescriptions.find((p) => p.id === Number(params[2]));
+      if (rx) {
+        rx.drug_id = Number(params[0]);
+        rx.unit_price = Number(params[1]);
+      }
+      return [{ affectedRows: rx ? 1 : 0 }];
+    }
+    if (sql.includes('FROM prescription_substitutions ps')) {
+      return [
+        targetState.prescription_substitutions
+          .filter((ps) => ps.prescription_id === Number(params[0]))
+          .map((ps) => ({
+            ...ps,
+            original_drug_name: targetState.drugs.find((d) => d.id === ps.original_drug_id)?.name || null,
+            substitute_drug_name: targetState.drugs.find((d) => d.id === ps.substitute_drug_id)?.name || null,
+            substituted_by_name: targetState.users.find((u) => u.id === ps.substituted_by)?.full_name || null,
+          })),
+      ];
+    }
+    if (sql.startsWith('UPDATE diagnostic_reports SET patient_identity_verified =')) {
+      const dr = targetState.diagnostic_reports.find((r) => r.service_order_id === Number(params[2]));
+      if (dr) {
+        if (Number(params[0]) === 1) dr.patient_identity_verified = 1;
+        if (params[1]) dr.prep_safety_checklist = params[1];
+        dr.exam_started_at = dr.exam_started_at || new Date().toISOString();
+      }
+      return [{ affectedRows: dr ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE diagnostic_reports SET exam_started_at = COALESCE(exam_started_at, NOW()), exam_completed_at = NOW()')) {
+      const dr = targetState.diagnostic_reports.find((r) => r.service_order_id === Number(params[1]));
+      if (dr) {
+        dr.exam_started_at = dr.exam_started_at || new Date().toISOString();
+        dr.exam_completed_at = new Date().toISOString();
+        dr.exam_completed_by = Number(params[0]);
+      }
+      return [{ affectedRows: dr ? 1 : 0 }];
+    }
+    if (sql.includes('SELECT id, service_order_id, abnormal_flag, result_status, critical_acknowledged_at FROM diagnostic_reports WHERE id = ? FOR UPDATE') ||
+        sql.includes('SELECT * FROM diagnostic_reports WHERE id = ? FOR UPDATE')) {
+      return [targetState.diagnostic_reports.filter((r) => r.id === Number(params[0]))];
+    }
+    if (sql.startsWith('UPDATE diagnostic_reports SET critical_notified_at = COALESCE')) {
+      const dr = targetState.diagnostic_reports.find((r) => r.id === Number(params[2]));
+      if (dr) {
+        dr.critical_notified_at = dr.critical_notified_at || new Date().toISOString();
+        dr.critical_acknowledged_by = Number(params[0]);
+        dr.critical_acknowledged_at = new Date().toISOString();
+        dr.critical_escalation_notes = params[1];
+      }
+      return [{ affectedRows: dr ? 1 : 0 }];
+    }
+    if (sql.startsWith('INSERT INTO diagnostic_report_amendments')) {
+      const id = targetState.nextIds.diagnostic_report_amendments++;
+      targetState.diagnostic_report_amendments.push({
+        id,
+        report_id: Number(params[0]),
+        service_order_id: Number(params[1]),
+        previous_result_text: params[2],
+        previous_impression: params[3],
+        previous_numeric_value: params[4],
+        previous_abnormal_flag: params[5],
+        new_result_text: params[6],
+        new_impression: params[7],
+        new_numeric_value: params[8],
+        new_abnormal_flag: params[9],
+        amendment_reason: params[10],
+        amended_by: Number(params[11]),
+        amended_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.startsWith('UPDATE diagnostic_reports SET numeric_value = ?') && sql.includes('amendment_count = COALESCE(amendment_count, 0) + 1')) {
+      const dr = targetState.diagnostic_reports.find((r) => r.id === Number(params[9]));
+      if (dr) {
+        dr.numeric_value = params[0];
+        dr.unit = params[1];
+        dr.reference_range = params[2];
+        dr.abnormal_flag = params[3];
+        dr.result_text = params[4];
+        dr.impression = params[5];
+        dr.result_notes = params[6];
+        dr.amendment_count = Number(dr.amendment_count || 0) + 1;
+        dr.last_amended_by = Number(params[7]);
+        dr.last_amended_at = new Date().toISOString();
+        if (params[8] === 'critical') dr.critical_notified_at = dr.critical_notified_at || new Date().toISOString();
+      }
+      return [{ affectedRows: dr ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE service_orders SET result_text = ? WHERE id = ?')) {
+      const so = targetState.service_orders.find((x) => x.id === Number(params[1]));
+      if (so) so.result_text = params[0];
+      return [{ affectedRows: so ? 1 : 0 }];
+    }
+    if (sql.includes('FROM diagnostic_report_amendments dra')) {
+      return [
+        targetState.diagnostic_report_amendments
+          .filter((a) => a.report_id === Number(params[0]))
+          .sort((a, b) => b.id - a.id)
+          .map((a) => ({
+            ...a,
+            amended_by_name: targetState.users.find((u) => u.id === a.amended_by)?.full_name || null,
+          })),
+      ];
+    }
+
+    // Stage 9 Admission Requests, Inpatient Admissions, Bed Transfers, Nursing Assessments, MAR, Referrals, Consents & Incidents
+    if (sql.includes('SELECT id, is_active FROM wards WHERE id = ?')) {
+      return [targetState.wards.filter((w) => w.id === Number(params[0])).map((w) => ({ id: w.id, is_active: w.is_active ?? 1 }))];
+    }
+    if (sql.includes("SELECT id FROM admissions WHERE patient_id = ? AND status = 'admitted'")) {
+      return [targetState.admissions.filter((a) => a.patient_id === Number(params[0]) && a.status === 'admitted')];
+    }
+    if (sql.includes("SELECT id FROM admission_requests WHERE visit_id = ? AND status = 'requested'")) {
+      return [targetState.admission_requests.filter((r) => r.visit_id === Number(params[0]) && r.status === 'requested')];
+    }
+    if (sql.startsWith('INSERT INTO admission_requests')) {
+      const id = targetState.nextIds.admission_requests++;
+      targetState.admission_requests.push({
+        id,
+        request_no: params[0],
+        visit_id: Number(params[1]),
+        patient_id: Number(params[2]),
+        consultation_id: params[3] ? Number(params[3]) : null,
+        requested_by: Number(params[4]),
+        preferred_ward_id: params[5] ? Number(params[5]) : null,
+        urgency: params[6],
+        admission_reason: params[7],
+        provisional_diagnosis: params[8],
+        clinical_notes: params[9],
+        status: 'requested',
+        requested_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.includes('FROM admission_requests ar')) {
+      let list = [...targetState.admission_requests];
+      let idx = 0;
+      if (sql.includes('ar.id = ?')) list = list.filter((r) => r.id === Number(params[idx++]));
+      if (sql.includes('ar.status = ?')) list = list.filter((r) => r.status === params[idx++]);
+      if (sql.includes('ar.visit_id = ?')) list = list.filter((r) => r.visit_id === Number(params[idx++]));
+      if (sql.includes('ar.patient_id = ?')) list = list.filter((r) => r.patient_id === Number(params[idx++]));
+      return [
+        list.sort((a, b) => b.id - a.id).map((r) => ({
+          ...r,
+          visit_no: targetState.visits.find((v) => v.id === r.visit_id)?.visit_no || 'VIS',
+          patient_no: targetState.patients.find((p) => p.id === r.patient_id)?.patient_no || 'PT',
+          patient_name: targetState.patients.find((p) => p.id === r.patient_id)?.full_name || 'Patient',
+          preferred_ward_name: r.preferred_ward_id ? targetState.wards.find((w) => w.id === r.preferred_ward_id)?.ward_name || null : null,
+          requested_by_name: targetState.users.find((u) => u.id === r.requested_by)?.full_name || null,
+        })),
+      ];
+    }
+    if (sql.includes('SELECT * FROM admission_requests WHERE id = ? LIMIT 1') || sql.includes('SELECT * FROM admission_requests WHERE id = ? FOR UPDATE')) {
+      return [targetState.admission_requests.filter((r) => r.id === Number(params[0]))];
+    }
+    if (sql.startsWith("UPDATE admission_requests SET status = 'admitted'")) {
+      const r = targetState.admission_requests.find((x) => x.id === Number(params[3]));
+      if (r) {
+        r.status = 'admitted';
+        r.reviewed_by = Number(params[0]);
+        r.reviewed_at = new Date().toISOString();
+        r.review_notes = params[1];
+        r.admission_id = Number(params[2]);
+      }
+      return [{ affectedRows: r ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE admission_requests SET status =')) {
+      const r = targetState.admission_requests.find((x) => x.id === Number(params[3]));
+      if (r) {
+        r.status = params[0];
+        r.reviewed_by = Number(params[1]);
+        r.reviewed_at = new Date().toISOString();
+        r.review_notes = params[2];
+      }
+      return [{ affectedRows: r ? 1 : 0 }];
+    }
+    if (sql.includes('SELECT b.*, w.is_active AS ward_active, w.ward_name FROM beds b JOIN wards w')) {
+      const b = targetState.beds.find((x) => x.id === Number(params[0]));
+      if (!b) return [[]];
+      const w = targetState.wards.find((x) => x.id === b.ward_id) || {};
+      return [[{ ...b, ward_active: w.is_active ?? 1, ward_name: w.ward_name || 'Ward' }]];
+    }
+    if (sql.includes("SELECT id FROM admissions WHERE bed_id = ? AND status = 'admitted'")) {
+      return [targetState.admissions.filter((a) => a.bed_id === Number(params[0]) && a.status === 'admitted')];
+    }
+    if (sql.includes("SELECT id FROM admissions WHERE (visit_id = ? OR patient_id = ?) AND status = 'admitted'")) {
+      return [targetState.admissions.filter((a) => (a.visit_id === Number(params[0]) || a.patient_id === Number(params[1])) && a.status === 'admitted')];
+    }
+    if (sql.startsWith('INSERT INTO bed_transfers')) {
+      const id = targetState.nextIds.bed_transfers++;
+      targetState.bed_transfers.push({
+        id,
+        admission_id: Number(params[0]),
+        from_bed_id: params[1] ? Number(params[1]) : null,
+        to_bed_id: Number(params[2]),
+        transfer_reason: params[3],
+        transferred_by: Number(params[4]),
+        transferred_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.startsWith('INSERT INTO inpatient_notes')) {
+      const id = targetState.nextIds.inpatient_notes++;
+      targetState.inpatient_notes.push({
+        id,
+        admission_id: Number(params[0]),
+        note_type: sql.includes("'admission'") ? 'admission' : params[1],
+        clinical_note: sql.includes("'admission'") ? params[1] : params[2],
+        recorded_by: Number(sql.includes("'admission'") ? params[2] : params[3]),
+        recorded_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.startsWith("UPDATE visits SET visit_type = 'IPD'")) {
+      const v = targetState.visits.find((x) => x.id === Number(params[2]));
+      if (v) {
+        v.visit_type = 'IPD';
+        v.status = 'in_progress';
+        v.admitted_by = Number(params[0]);
+        v.bed_no = params[1];
+      }
+      return [{ affectedRows: v ? 1 : 0 }];
+    }
+    if (sql.includes('FROM admissions a JOIN patients p ON p.id = a.patient_id JOIN visits v ON v.id = a.visit_id')) {
+      const a = targetState.admissions.find((x) => x.id === Number(params[0]));
+      if (!a) return [[]];
+      const p = targetState.patients.find((x) => x.id === a.patient_id) || {};
+      const v = targetState.visits.find((x) => x.id === a.visit_id) || {};
+      const b = targetState.beds.find((x) => x.id === a.bed_id) || {};
+      const w = b.ward_id ? targetState.wards.find((x) => x.id === b.ward_id) || {} : {};
+      return [[{
+        ...a,
+        patient_no: p.patient_no,
+        patient_name: p.full_name,
+        allergies: p.allergies || null,
+        visit_no: v.visit_no,
+        visit_status: v.status,
+        bed_number: b.bed_number || null,
+        ward_name: w.ward_name || null,
+        ward_type: w.ward_type || 'general',
+      }]];
+    }
+    if (sql.includes('FROM inpatient_notes n') || sql.includes('FROM admission_notes an')) {
+      return [targetState.inpatient_notes.filter((n) => n.admission_id === Number(params[0]))];
+    }
+    if (sql.includes('FROM bed_transfers bt')) {
+      return [
+        targetState.bed_transfers
+          .filter((bt) => bt.admission_id === Number(params[0]))
+          .map((bt) => ({
+            ...bt,
+            from_bed_number: bt.from_bed_id ? targetState.beds.find((b) => b.id === bt.from_bed_id)?.bed_number || null : null,
+            to_bed_number: targetState.beds.find((b) => b.id === bt.to_bed_id)?.bed_number || null,
+          })),
+      ];
+    }
+    if (sql.includes('FROM medication_administrations m')) {
+      const byAdm = sql.includes('WHERE m.admission_id = ?');
+      return [
+        targetState.medication_administrations
+          .filter((m) => (byAdm ? m.admission_id === Number(params[0]) : m.visit_id === Number(params[0])))
+          .map((m) => ({
+            ...m,
+            drug_name: targetState.drugs.find((d) => d.id === m.drug_id)?.name || null,
+            administered_by_name: targetState.users.find((u) => u.id === m.administered_by)?.full_name || null,
+          })),
+      ];
+    }
+    if (sql.includes('FROM nursing_assessments na')) {
+      return [
+        targetState.nursing_assessments
+          .filter((na) => na.visit_id === Number(params[0]))
+          .map((na) => ({
+            ...na,
+            assessed_by_name: targetState.users.find((u) => u.id === na.assessed_by)?.full_name || null,
+          })),
+      ];
+    }
+    if (sql.includes('SELECT b.*, w.is_active AS ward_active FROM beds b JOIN wards w ON w.id = b.ward_id WHERE b.id IN')) {
+      const ids = params.map(Number);
+      return [
+        targetState.beds
+          .filter((b) => ids.includes(b.id))
+          .sort((a, b) => a.id - b.id)
+          .map((b) => ({ ...b, ward_active: targetState.wards.find((w) => w.id === b.ward_id)?.is_active ?? 1 })),
+      ];
+    }
+    if (sql.startsWith('UPDATE admissions SET bed_id = ? WHERE id = ?')) {
+      const a = targetState.admissions.find((x) => x.id === Number(params[1]));
+      if (a) a.bed_id = Number(params[0]);
+      return [{ affectedRows: a ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE visits SET bed_no = ? WHERE id = ?')) {
+      const v = targetState.visits.find((x) => x.id === Number(params[1]));
+      if (v) v.bed_no = params[0];
+      return [{ affectedRows: v ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE admissions SET discharge_requested_by = ?')) {
+      const a = targetState.admissions.find((x) => x.id === Number(params[2]));
+      if (a) {
+        a.discharge_requested_by = Number(params[0]);
+        a.discharge_requested_at = new Date().toISOString();
+        a.discharge_request_notes = params[1];
+      }
+      return [{ affectedRows: a ? 1 : 0 }];
+    }
+    if (sql.includes('SELECT payer_type, is_emergency_exception FROM visits WHERE id = ?')) {
+      const v = targetState.visits.find((x) => x.id === Number(params[0]));
+      return [v ? [{ payer_type: v.payer_type || 'self_pay', is_emergency_exception: v.is_emergency_exception ?? 0 }] : []];
+    }
+    if (sql.includes('SELECT COALESCE(SUM(patient_amount), 0) AS pat_resp FROM invoices')) {
+      const vid = Number(params[0]);
+      const patResp = targetState.invoices
+        .filter((i) => i.visit_id === vid && !['cancelled', 'refunded', 'draft'].includes(i.status))
+        .reduce((s, i) => s + Number(i.patient_amount || 0), 0);
+      return [[{ pat_resp: patResp }]];
+    }
+    if (sql.includes('AS paid_pat FROM payments p JOIN invoices i')) {
+      const vid = Number(params[0]);
+      const paidPat = targetState.payments
+        .filter((p) => {
+          const inv = targetState.invoices.find((i) => i.id === p.invoice_id);
+          return inv && inv.visit_id === vid && (p.status || 'recorded') === 'recorded' && ['patient', 'sponsor'].includes(p.payment_type || 'patient') && p.method !== 'insurance';
+        })
+        .reduce((s, p) => s + (p.payment_direction === 'outflow' ? -Number(p.amount || 0) : Number(p.amount || 0)), 0);
+      return [[{ paid_pat: paidPat }]];
+    }
+    if (sql.includes('SELECT COALESCE(SUM(gross_amount), 0) AS unbilled FROM billing_events')) {
+      const vid = Number(params[0]);
+      const unbilled = (targetState.billing_events || [])
+        .filter((be) => be.visit_id === vid && be.status === 'pending_invoice')
+        .reduce((s, be) => s + Number(be.gross_amount || 0), 0);
+      return [[{ unbilled }]];
+    }
+    if (sql.includes('SELECT COALESCE(SUM(i.patient_amount - COALESCE(paid.total_paid, 0)), 0) AS due')) {
+      return [[{ due: 0 }]];
+    }
+    if (sql.startsWith("UPDATE visits SET status = 'completed', discharged_at = NOW()")) {
+      const v = targetState.visits.find((x) => x.id === Number(params[0]));
+      if (v) v.status = 'completed';
+      return [{ affectedRows: v ? 1 : 0 }];
+    }
+    if (sql.startsWith("UPDATE visit_queues SET queue_status = 'completed' WHERE visit_id = ?")) {
+      const q = targetState.visit_queues.find((x) => x.visit_id === Number(params[0]));
+      if (q) q.queue_status = 'completed';
+      return [{ affectedRows: 1 }];
+    }
+    if (sql.includes('SELECT id, visit_id, patient_id FROM admissions WHERE id = ?')) {
+      return [targetState.admissions.filter((a) => a.id === Number(params[0]))];
+    }
+    if (sql.startsWith('INSERT INTO nursing_assessments')) {
+      const id = targetState.nextIds.nursing_assessments++;
+      targetState.nursing_assessments.push({
+        id,
+        visit_id: Number(params[0]),
+        patient_id: Number(params[1]),
+        admission_id: params[2] ? Number(params[2]) : null,
+        assessment_type: params[3],
+        findings: params[4],
+        wound_site: params[5],
+        care_provided: params[6],
+        care_plan: params[7],
+        escalation_required: Number(params[8]),
+        escalated_to_doctor_id: params[9] ? Number(params[9]) : null,
+        handover_to_user_id: params[10] ? Number(params[10]) : null,
+        assessed_by: Number(params[11]),
+        assessed_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.includes('SELECT id, visit_id, drug_id, status FROM prescriptions WHERE id = ?')) {
+      return [targetState.prescriptions.filter((p) => p.id === Number(params[0]))];
+    }
+    if (sql.includes('SELECT id, name FROM drugs WHERE id = ?')) {
+      return [targetState.drugs.filter((d) => d.id === Number(params[0]))];
+    }
+    if (sql.startsWith('INSERT INTO medication_administrations')) {
+      const id = targetState.nextIds.medication_administrations++;
+      targetState.medication_administrations.push({
+        id,
+        prescription_id: params[0] ? Number(params[0]) : null,
+        visit_id: Number(params[1]),
+        admission_id: params[2] ? Number(params[2]) : null,
+        patient_id: Number(params[3]),
+        drug_id: Number(params[4]),
+        dose_given: params[5],
+        route: params[6],
+        administration_status: params[7],
+        notes: params[8],
+        administered_by: Number(params[9]),
+        administered_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.includes('SELECT id, visit_id FROM service_orders WHERE id = ?')) {
+      return [targetState.service_orders.filter((so) => so.id === Number(params[0]))];
+    }
+    if (sql.startsWith('INSERT INTO patient_consents')) {
+      const id = targetState.nextIds.patient_consents++;
+      targetState.patient_consents.push({
+        id,
+        consent_no: params[0],
+        patient_id: Number(params[1]),
+        visit_id: params[2] ? Number(params[2]) : null,
+        service_order_id: params[3] ? Number(params[3]) : null,
+        procedure_name: params[4],
+        consent_status: params[5],
+        refusal_reason: params[6],
+        patient_or_guardian_name: params[7],
+        signature_method: params[8],
+        witness_user_id: params[9],
+        recorded_by: Number(params[10]),
+        recorded_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.startsWith('INSERT INTO clinical_incidents')) {
+      const id = targetState.nextIds.clinical_incidents++;
+      targetState.clinical_incidents.push({
+        id,
+        incident_no: params[0],
+        patient_id: params[1] ? Number(params[1]) : null,
+        visit_id: params[2] ? Number(params[2]) : null,
+        department_id: params[3] ? Number(params[3]) : null,
+        incident_type: params[4],
+        severity: params[5],
+        description: params[6],
+        immediate_action: params[7],
+        reported_by: Number(params[8]),
+        investigation_status: 'open',
+        investigation_findings: null,
+        corrective_action: null,
+        investigator_id: null,
+        reported_at: new Date().toISOString(),
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.includes('FROM clinical_incidents WHERE id = ? FOR UPDATE')) {
+      return [targetState.clinical_incidents.filter((i) => i.id === Number(params[0]))];
+    }
+    if (sql.startsWith('UPDATE clinical_incidents SET investigation_status = ?')) {
+      const inc = targetState.clinical_incidents.find((i) => i.id === Number(params[5] ?? params[4]));
+      if (inc) {
+        inc.investigation_status = params[0];
+        inc.investigator_id = Number(params[1]);
+        inc.investigation_findings = params[2];
+        inc.corrective_action = params[3];
+      }
+      return [{ affectedRows: inc ? 1 : 0 }];
+    }
+    if (sql.includes('FROM clinical_incidents ci')) {
+      return [
+        targetState.clinical_incidents.map((ci) => ({
+          ...ci,
+          reported_by_name: targetState.users.find((u) => u.id === ci.reported_by)?.full_name || null,
+          investigator_name: ci.investigator_id ? targetState.users.find((u) => u.id === ci.investigator_id)?.full_name || null : null,
+          patient_name: ci.patient_id ? targetState.patients.find((p) => p.id === ci.patient_id)?.full_name || null : null,
+        })),
+      ];
     }
 
     throw new Error(`Unmocked SQL query in test harness: ${sql}`);
   }
 
+  let activeTxOutOfBandAudits = null;
+
   const pool = {
     async execute(sql, params) {
-      return runQuery(state, sql, params);
+      const prevLen = state.audit_logs.length;
+      const res = runQuery(state, sql, params);
+      if (activeTxOutOfBandAudits && state.audit_logs.length > prevLen) {
+        activeTxOutOfBandAudits.push(...state.audit_logs.slice(prevLen));
+      }
+      return res;
     },
     async getConnection() {
       return {
+        async execute(sql, params) {
+          return runQuery(state, sql, params);
+        },
         async ping() {},
         release() {},
       };
@@ -6483,6 +7594,8 @@ function createMockDatabase() {
       await hook(state);
     }
     const snapshot = cloneState(state);
+    const prevOutOfBand = activeTxOutOfBandAudits;
+    activeTxOutOfBandAudits = [];
     const conn = {
       async execute(sql, params) {
         return runQuery(state, sql, params);
@@ -6491,9 +7604,15 @@ function createMockDatabase() {
     try {
       return await callback(conn);
     } catch (err) {
-      // Simulate InnoDB ROLLBACK
+      // Simulate InnoDB ROLLBACK while preserving out-of-transaction pool.execute audit logs
+      const survivedAudits = activeTxOutOfBandAudits || [];
       state = snapshot;
+      if (survivedAudits.length > 0) {
+        state.audit_logs.push(...survivedAudits);
+      }
       throw err;
+    } finally {
+      activeTxOutOfBandAudits = prevOutOfBand;
     }
   }
 

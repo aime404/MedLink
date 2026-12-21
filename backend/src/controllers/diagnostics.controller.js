@@ -402,9 +402,14 @@ async function startImagingExam(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid imaging order ID.', 'VALIDATION_ERROR');
     }
-    const notes = sanitizeString(req.body?.notes, { maxLength: 500 }) || null;
+    const body = req.body || {};
+    const notes = sanitizeString(body.notes, { maxLength: 500 }) || null;
+    const patientIdentityVerified = Boolean(body.patient_identity_verified);
+    const prepSafetyChecklist = sanitizeString(body.prep_safety_checklist, { maxLength: 1000 }) || null;
     const data = await diagnosticsService.startImagingExam({
       orderId,
+      patientIdentityVerified,
+      prepSafetyChecklist,
       notes,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
@@ -412,6 +417,29 @@ async function startImagingExam(req, res, next) {
     return res.status(200).json({
       success: true,
       message: 'Imaging examination marked in progress.',
+      data,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function completeImagingExam(req, res, next) {
+  try {
+    const orderId = parsePositiveInt(req.params.id);
+    if (!orderId) {
+      throw new AppError(400, 'Invalid imaging order ID.', 'VALIDATION_ERROR');
+    }
+    const notes = sanitizeString(req.body?.notes, { maxLength: 500 }) || null;
+    const data = await diagnosticsService.completeImagingExam({
+      orderId,
+      notes,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({
+      success: true,
+      message: 'Imaging examination completed.',
       data,
     });
   } catch (err) {
@@ -454,13 +482,73 @@ async function cancelOrder(modality, req, res, next) {
 
 async function acknowledgeCriticalResult(req, res, next) {
   try {
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      throw new AppError(400, 'Invalid diagnostic report ID.', 'VALIDATION_ERROR');
+    }
     const data = await diagnosticsService.acknowledgeCriticalResult({
-      reportId: Number(req.params.id),
-      escalationNotes: req.body.escalation_notes || null,
+      reportId,
+      escalationNotes: sanitizeString(req.body?.escalation_notes, { maxLength: 1000 }) || null,
       actorId: req.user.id,
-      requestMeta: { ip: req.ip },
+      requestMeta: extractRequestMeta(req),
     });
     return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function amendDiagnosticReport(req, res, next) {
+  try {
+    const reportId = parsePositiveInt(req.params.id);
+    if (!reportId) {
+      throw new AppError(400, 'Invalid diagnostic report ID.', 'VALIDATION_ERROR');
+    }
+    const body = req.body || {};
+    const amendmentReason = sanitizeString(body.amendment_reason, { maxLength: 500 });
+    if (!amendmentReason || amendmentReason.length < 5) {
+      throw new AppError(400, 'amendment_reason is required (5–500 characters).', 'VALIDATION_ERROR');
+    }
+
+    let numericValue;
+    if (body.numeric_value !== undefined) {
+      const numericCheck = parseOptionalNumeric(body.numeric_value);
+      if (!numericCheck.valid) {
+        throw new AppError(400, 'numeric_value must be a valid finite number.', 'VALIDATION_ERROR');
+      }
+      numericValue = numericCheck.value;
+    }
+
+    let abnormalFlag;
+    if (body.abnormal_flag !== undefined && body.abnormal_flag !== null && body.abnormal_flag !== '') {
+      abnormalFlag = validateEnum(body.abnormal_flag, diagnosticsService.ABNORMAL_FLAGS);
+      if (!abnormalFlag) {
+        throw new AppError(400, 'Invalid abnormal_flag value.', 'VALIDATION_ERROR');
+      }
+    }
+
+    const data = await diagnosticsService.amendDiagnosticReport({
+      reportId,
+      numericValue,
+      unit: body.unit !== undefined ? sanitizeString(body.unit, { maxLength: 40 }) || null : undefined,
+      referenceRange: body.reference_range !== undefined ? sanitizeString(body.reference_range, { maxLength: 100 }) || null : undefined,
+      abnormalFlag,
+      resultText: (body.findings ?? body.result_text) !== undefined
+        ? sanitizeString(body.findings ?? body.result_text, { maxLength: 4000 })
+        : undefined,
+      impression: body.impression !== undefined ? sanitizeString(body.impression, { maxLength: 2000 }) || null : undefined,
+      resultNotes: body.result_notes !== undefined ? sanitizeString(body.result_notes, { maxLength: 2000 }) || null : undefined,
+      amendmentReason,
+      callerPermissions: req.user?.permissions || [],
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Released diagnostic report formally amended.',
+      data,
+    });
   } catch (err) {
     return next(err);
   }
@@ -482,8 +570,10 @@ module.exports = {
   updateImagingPriority: (req, res, next) => updatePriority('imaging', req, res, next),
   scheduleImagingOrder,
   startImagingExam,
+  completeImagingExam,
   enterImagingReport,
   verifyAndReleaseImagingReport,
   cancelImagingOrder: (req, res, next) => cancelOrder('imaging', req, res, next),
   acknowledgeCriticalResult,
+  amendDiagnosticReport,
 };

@@ -1,5 +1,5 @@
 const express = require('express');
-const { authenticateUser, requirePermission } = require('../middleware/auth.middleware');
+const { authenticateUser, requirePermission, requireAnyPermission } = require('../middleware/auth.middleware');
 const pharmacyController = require('../controllers/pharmacy.controller');
 
 const router = express.Router();
@@ -77,7 +77,7 @@ router.post(
 router.post(
   '/prescriptions/:id/substitute',
   authenticateUser,
-  requirePermission('pharmacy.dispense', 'pharmacy.stock.manage'),
+  requireAnyPermission('pharmacy.dispense', 'pharmacy.stock.manage'),
   pharmacyController.substitutePrescription
 );
 

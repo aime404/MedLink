@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   CheckCircle2,
   CreditCard,
@@ -43,8 +43,10 @@ function getApiErrorMessage(err, fallback) {
 export default function BillingPage() {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const canCreateInvoice = hasAnyPermission(user, ['finance.invoices.create', 'billing.manage']);
+  const canCreateInvoice = hasAnyPermission(user, ['finance.invoices.create', 'billing.manage', 'finance.payments.collect']);
+  const canAuthorManualPrices = hasAnyPermission(user, ['finance.invoices.create', 'billing.manage']);
   const canManageTariffs = hasAnyPermission(user, ['billing.manage', 'finance.approve']);
   const canApplyDiscount = hasAnyPermission(user, ['billing.manage', 'finance.approve']);
 
@@ -125,6 +127,21 @@ export default function BillingPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const qVisitId = searchParams.get('visit_id');
+    if (qVisitId && canCreateInvoice) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('visit_id');
+      setSearchParams(nextParams, { replace: true });
+      setCreateOpen(true);
+      setSelectedVisitId(String(qVisitId));
+      listBillableVisits({ limit: 40 })
+        .then((vRes) => setRecentVisits((vRes?.visits || []).filter((v) => v.status !== 'cancelled')))
+        .catch(() => {});
+      handleLoadVisitEvents(String(qVisitId));
+    }
+  }, [searchParams, canCreateInvoice]);
 
   const openCreateModal = async () => {
     setCreateOpen(true);
@@ -212,13 +229,21 @@ export default function BillingPage() {
         setCreateError(`Supply an approved positive unit price for "${ch.description}".`);
         return;
       }
-      itemsPayload.push({
-        source_type: ch.source_type,
-        source_id: ch.source_id,
-        description: ch.description,
-        quantity: ch.quantity,
-        unit_price: pVal,
-      });
+      itemsPayload.push(
+        canAuthorManualPrices
+          ? {
+              source_type: ch.source_type,
+              source_id: ch.source_id,
+              description: ch.description,
+              quantity: ch.quantity,
+              unit_price: pVal,
+            }
+          : {
+              source_type: ch.source_type,
+              source_id: ch.source_id,
+              quantity: ch.quantity,
+            }
+      );
     }
     for (const m of manualItems) {
       itemsPayload.push(m);
@@ -695,10 +720,36 @@ export default function BillingPage() {
 
                   {visitEvents.chargeable_items.length === 0 ? (
                     <p className="text-slate-500 italic">
-                      No unbilled dispensations, verified/released diagnostics, or finalized consultations pending on this visit. You may still add an approved manual service charge below.
+                      No unbilled pending services, prescriptions, diagnostics, or consultations on this visit. You may still add an approved manual service charge below.
                     </p>
                   ) : (
-                    <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-slate-600 px-1">
+                        <span>Select the specific billable service(s) to invoice now (each service clears independently):</span>
+                        <div className="space-x-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const all = {};
+                              for (const ch of visitEvents.chargeable_items) {
+                                all[`${ch.source_type}:${ch.source_id}`] = true;
+                              }
+                              setSelectedSources(all);
+                            }}
+                            className="font-semibold text-blue-600 hover:underline"
+                          >
+                            Select All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSources({})}
+                            className="font-semibold text-slate-600 hover:underline"
+                          >
+                            Clear All
+                          </button>
+                        </div>
+                      </div>
+                      <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white">
                       {visitEvents.chargeable_items.map((ch) => {
                         const key = `${ch.source_type}:${ch.source_id}`;
                         return (
@@ -716,25 +767,29 @@ export default function BillingPage() {
                             </label>
                             <div className="flex items-center gap-2">
                               <span className="text-[11px] text-slate-500">Unit (RWF):</span>
-                              <input
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                value={customPrices[key] ?? ''}
-                                onChange={(e) => setCustomPrices((p) => ({ ...p, [key]: e.target.value }))}
-                                placeholder={ch.needs_tariff_price ? 'Set price' : ''}
-                                className="w-28 rounded border border-slate-300 px-2 py-1 text-right text-xs"
-                              />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  disabled={!canAuthorManualPrices}
+                                  readOnly={!canAuthorManualPrices}
+                                  value={customPrices[key] ?? ''}
+                                  onChange={(e) => setCustomPrices((p) => ({ ...p, [key]: e.target.value }))}
+                                  placeholder={ch.needs_tariff_price ? 'Set price' : ''}
+                                  className="w-28 rounded border border-slate-300 px-2 py-1 text-right text-xs disabled:bg-slate-100 disabled:text-slate-600"
+                                />
                             </div>
                           </div>
                         );
                       })}
+                      </div>
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Optional manual line addition */}
+              {/* Optional manual line addition (restricted to billing/finance invoice authors, hidden from cashier-only checkout) */}
+              {canAuthorManualPrices && (
               <div className="rounded-lg border border-slate-200 p-3 space-y-2">
                 <p className="font-semibold text-slate-800">Add Approved Hospital / Consultation Line Item</p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-5 items-center">
@@ -798,6 +853,7 @@ export default function BillingPage() {
                   </ul>
                 )}
               </div>
+              )}
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>

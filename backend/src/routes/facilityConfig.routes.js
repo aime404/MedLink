@@ -29,13 +29,24 @@ router.put('/staff-assignments/:id', authenticateUser, requireAnyPermission('fac
 // Staff Schedules
 router.get('/staff-schedules', authenticateUser, requireAnyPermission('facility.manage', 'hr.staff.view', 'users.view'), ctrl.listStaffSchedules);
 router.post('/staff-schedules', authenticateUser, requireAnyPermission('facility.manage', 'hr.staff.manage'), ctrl.createStaffSchedule);
+router.put('/staff-schedules/:id', authenticateUser, requireAnyPermission('facility.manage', 'hr.staff.manage'), ctrl.updateStaffSchedule);
 
 // Department & Location Service Availability
 router.get('/department-services', authenticateUser, ctrl.listDepartmentServices);
 router.post('/department-services', authenticateUser, requireAnyPermission('facility.manage', 'billing.tariffs.manage'), ctrl.upsertDepartmentService);
+router.put('/department-services/:id', authenticateUser, requireAnyPermission('facility.manage', 'billing.tariffs.manage'), ctrl.updateDepartmentService);
+router.get('/services-catalog', authenticateUser, ctrl.listServicesCatalog);
 
 // Cashier & Payment Method Configuration
 router.get('/payment-methods', authenticateUser, ctrl.listPaymentMethods);
 router.put('/payment-methods/:id', authenticateUser, requireAnyPermission('facility.manage', 'finance.shifts.manage'), ctrl.updatePaymentMethod);
+
+// Pharmacy & Clinical Stores
+router.get('/stores', authenticateUser, requireAnyPermission('facility.manage', 'pharmacy.view', 'inventory.view'), ctrl.listStores);
+router.post('/stores', authenticateUser, requireAnyPermission('facility.manage', 'pharmacy.stock.manage'), ctrl.createStore);
+router.put('/stores/:id', authenticateUser, requireAnyPermission('facility.manage', 'pharmacy.stock.manage'), ctrl.updateStore);
+
+// Unpriced Active Services Flagging (Tariff Review)
+router.get('/unpriced-services', authenticateUser, requireAnyPermission('facility.manage', 'billing.tariffs.manage', 'reports.view'), ctrl.listUnpricedServices);
 
 module.exports = router;

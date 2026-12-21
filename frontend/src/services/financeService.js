@@ -180,12 +180,46 @@ export async function getVisitPaymentGates(visitId) {
   return res.data?.data;
 }
 
-export async function authorizeEmergencyException(visitId, reason) {
-  const res = await apiClient.post(`/finance/visits/${visitId}/emergency-exception`, { reason });
+export async function authorizeEmergencyException(visitId, reasonOrPayload) {
+  const payload =
+    typeof reasonOrPayload === 'object' && reasonOrPayload !== null
+      ? reasonOrPayload
+      : { reason: reasonOrPayload };
+  const res = await apiClient.post(`/finance/visits/${visitId}/emergency-exception`, payload);
+  return res.data?.data;
+}
+
+export async function listEmergencyExceptions() {
+  const res = await apiClient.get('/finance/emergency-exceptions');
+  return res.data?.data || [];
+}
+
+export async function resolveEmergencyExceptionFollowup(visitId, payload) {
+  const res = await apiClient.post(`/finance/emergency-exceptions/${visitId}/resolve`, payload);
   return res.data?.data;
 }
 
 export async function syncVisitPaymentGates(visitId) {
   const res = await apiClient.post(`/finance/visits/${visitId}/sync-gates`);
+  return res.data?.data;
+}
+
+export async function getManagementFinanceOverview(params = {}) {
+  const res = await apiClient.get('/finance/management/overview', { params });
+  return res.data?.data;
+}
+
+export async function getManagementPatientAr(params = {}) {
+  const res = await apiClient.get('/finance/management/patient-ar', { params });
+  return res.data?.data;
+}
+
+export async function getManagementInsuranceReceivables(params = {}) {
+  const res = await apiClient.get('/finance/management/insurance-receivables', { params });
+  return res.data?.data;
+}
+
+export async function getManagementCashierPerformance(params = {}) {
+  const res = await apiClient.get('/finance/management/cashier-performance', { params });
   return res.data?.data;
 }

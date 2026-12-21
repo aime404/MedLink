@@ -6,6 +6,8 @@ import { hasAnyPermission, hasPermission } from '../utils/permissions';
 import {
   adjudicateClaim,
   createCoverageRule,
+  updateInsurancePlan,
+  updateCoverageRule,
   createInsurancePlan,
   createInsurer,
   createPatientInsurance,
@@ -199,6 +201,32 @@ export default function InsurancePage() {
       await loadAll();
     } catch (err) {
       setError(getApiErrorMessage(err, 'Failed to create coverage rule.'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleTogglePlanActive = async (pl) => {
+    setSubmitting(true);
+    try {
+      await updateInsurancePlan(pl.id, { is_active: !pl.is_active });
+      setFeedback(`Plan ${pl.plan_code} ${pl.is_active ? 'deactivated' : 'activated'}.`);
+      await loadAll();
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Failed to update insurance plan.'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleToggleRuleActive = async (r) => {
+    setSubmitting(true);
+    try {
+      await updateCoverageRule(r.id, { is_active: !r.is_active });
+      setFeedback(`Coverage rule ${r.is_active ? 'deactivated' : 'activated'}.`);
+      await loadAll();
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Failed to update coverage rule.'));
     } finally {
       setSubmitting(false);
     }
@@ -549,17 +577,29 @@ export default function InsurancePage() {
                                 </p>
                               </div>
                               {canManageInsurance && (
-                                <button type="button" onClick={() => setRuleFormOpenFor(pl)} className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700">
-                                  + Rule
-                                </button>
+                                <div className="flex items-center gap-1">
+                                  <button type="button" onClick={() => handleTogglePlanActive(pl)} className={`rounded border px-2 py-1 text-[11px] font-medium ${pl.is_active ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-slate-300 bg-slate-100 text-slate-600'}`}>
+                                    {pl.is_active ? 'Active' : 'Inactive'}
+                                  </button>
+                                  <button type="button" onClick={() => setRuleFormOpenFor(pl)} className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700">
+                                    + Rule
+                                  </button>
+                                </div>
                               )}
                             </div>
                             {(pl.rules || []).length > 0 && (
                               <ul className="space-y-1 text-[11px] text-slate-700">
                                 {pl.rules.map((r) => (
-                                  <li key={r.id} className="rounded bg-white px-2 py-1 border border-slate-200 flex justify-between">
+                                  <li key={r.id} className="rounded bg-white px-2 py-1 border border-slate-200 flex items-center justify-between gap-2">
                                     <span><strong>{r.item_category}</strong> {r.service_name ? `(${r.service_name})` : ''}</span>
-                                    <span>{r.is_excluded ? 'Excluded (0%)' : r.coverage_type === 'fixed_benefit' ? `Fixed ${formatRwf(r.fixed_benefit_amount)}` : `${r.coverage_percent}% covered`}</span>
+                                    <span className="flex items-center gap-2">
+                                      <span>{r.is_excluded ? 'Excluded (0%)' : r.coverage_type === 'fixed_benefit' ? `Fixed ${formatRwf(r.fixed_benefit_amount)}` : `${r.coverage_percent}% covered`}</span>
+                                      {canManageInsurance && (
+                                        <button type="button" onClick={() => handleToggleRuleActive(r)} className={`rounded px-1.5 py-0.5 text-[10px] ${r.is_active ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}`}>
+                                          {r.is_active ? 'Active' : 'Off'}
+                                        </button>
+                                      )}
+                                    </span>
                                   </li>
                                 ))}
                               </ul>

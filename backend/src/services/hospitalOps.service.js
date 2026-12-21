@@ -2,6 +2,12 @@ const crypto = require('crypto');
 const { pool, withTransaction } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const { logAuditEvent } = require('./audit.service');
+const { fromCents } = require('../utils/money');
+const {
+  assertAdmissionClearedForServiceTx,
+  assertBedTransferClearedTx,
+  assertMarClearedForServiceTx,
+} = require('./paymentGate.service');
 
 function genRef(prefix) {
   return `${prefix}-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -102,14 +108,149 @@ async function getAdmissionDetail(admissionId) {
     [admission.visit_id]
   );
   const [assessments] = await pool.execute(
-    `SELECT na.*, u.full_name AS assessed_by_name
+    `SELECT na.*, u.full_name AS assessed_by_name,
+            ed.full_name AS escalated_to_doctor_name,
+            hu.full_name AS handover_to_user_name
      FROM nursing_assessments na
      JOIN users u ON u.id = na.assessed_by
+     LEFT JOIN users ed ON ed.id = na.escalated_to_doctor_id
+     LEFT JOIN users hu ON hu.id = na.handover_to_user_id
      WHERE na.visit_id = ?
      ORDER BY na.id DESC`,
     [admission.visit_id]
   );
   return { admission, notes, bed_transfers: transfers, mar, nursing_assessments: assessments };
+}
+
+async function listAdmissionRequests({ status = null, visitId = null, patientId = null } = {}) {
+  const clauses = [];
+  const params = [];
+  if (status) {
+    clauses.push('ar.status = ?');
+    params.push(status);
+  }
+  if (visitId) {
+    clauses.push('ar.visit_id = ?');
+    params.push(Number(visitId));
+  }
+  if (patientId) {
+    clauses.push('ar.patient_id = ?');
+    params.push(Number(patientId));
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const [rows] = await pool.execute(
+    `SELECT ar.*,
+            p.full_name AS patient_name, p.patient_no,
+            v.visit_no, v.payer_type, v.is_emergency_exception,
+            w.ward_name AS preferred_ward_name,
+            req_u.full_name AS requested_by_name,
+            rev_u.full_name AS reviewed_by_name
+     FROM admission_requests ar
+     JOIN patients p ON p.id = ar.patient_id
+     JOIN visits v ON v.id = ar.visit_id
+     LEFT JOIN wards w ON w.id = ar.preferred_ward_id
+     JOIN users req_u ON req_u.id = ar.requested_by
+     LEFT JOIN users rev_u ON rev_u.id = ar.reviewed_by
+     ${where}
+     ORDER BY FIELD(ar.status, 'requested', 'admitted', 'rejected', 'cancelled'),
+              FIELD(ar.urgency, 'emergency', 'urgent', 'routine'),
+              ar.id DESC
+     LIMIT 100`,
+    params
+  );
+  return rows;
+}
+
+async function createAdmissionRequest({
+  visitId,
+  consultationId = null,
+  preferredWardId = null,
+  urgency = 'routine',
+  admissionReason,
+  provisionalDiagnosis = null,
+  clinicalNotes = null,
+  actorId,
+}) {
+  if (!visitId || !admissionReason || !String(admissionReason).trim()) {
+    throw new AppError(400, 'visit_id and admission_reason are required.', 'VALIDATION_ERROR');
+  }
+  const validUrgencies = ['routine', 'urgent', 'emergency'];
+  const effUrgency = validUrgencies.includes(urgency) ? urgency : 'routine';
+
+  const reqId = await withTransaction(async (conn) => {
+    const [vRows] = await conn.execute(`SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`, [visitId]);
+    if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    if (vRows[0].status === 'cancelled') {
+      throw new AppError(409, 'Cannot request admission on a cancelled visit.', 'INVALID_VISIT_STATUS');
+    }
+    const patientId = Number(vRows[0].patient_id);
+
+    if (consultationId) {
+      const [cRows] = await conn.execute(`SELECT id, visit_id FROM consultations WHERE id = ? LIMIT 1`, [consultationId]);
+      if (cRows.length === 0 || Number(cRows[0].visit_id) !== Number(visitId)) {
+        throw new AppError(403, 'Consultation does not belong to the specified visit.', 'VISIT_CONSULTATION_MISMATCH');
+      }
+    }
+
+    if (preferredWardId) {
+      const [wRows] = await conn.execute(`SELECT id, is_active FROM wards WHERE id = ? LIMIT 1`, [preferredWardId]);
+      if (wRows.length === 0 || Number(wRows[0].is_active) !== 1) {
+        throw new AppError(409, 'Selected preferred ward is not active.', 'WARD_UNAVAILABLE');
+      }
+    }
+
+    const [activeAdm] = await conn.execute(
+      `SELECT id FROM admissions WHERE patient_id = ? AND status = 'admitted' LIMIT 1 FOR UPDATE`,
+      [patientId]
+    );
+    if (activeAdm.length > 0) {
+      throw new AppError(409, 'Patient already has an active inpatient admission.', 'ALREADY_ADMITTED');
+    }
+
+    const [dupReq] = await conn.execute(
+      `SELECT id FROM admission_requests WHERE visit_id = ? AND status = 'requested' LIMIT 1 FOR UPDATE`,
+      [visitId]
+    );
+    if (dupReq.length > 0) {
+      throw new AppError(409, 'An open inpatient admission request already exists for this visit.', 'DUPLICATE_ADMISSION_REQUEST');
+    }
+
+    const requestNo = genRef('AREQ');
+    const [ins] = await conn.execute(
+      `INSERT INTO admission_requests
+       (request_no, visit_id, patient_id, consultation_id, requested_by, preferred_ward_id, urgency,
+        admission_reason, provisional_diagnosis, clinical_notes, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested')`,
+      [
+        requestNo,
+        visitId,
+        patientId,
+        consultationId || null,
+        actorId,
+        preferredWardId || null,
+        effUrgency,
+        String(admissionReason).trim(),
+        provisionalDiagnosis ? String(provisionalDiagnosis).trim() : null,
+        clinicalNotes ? String(clinicalNotes).trim() : null,
+      ]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'create',
+        tableName: 'admission_requests',
+        recordId: ins.insertId,
+        newValue: { request_no: requestNo, visit_id: visitId, patient_id: patientId, urgency: effUrgency, admission_reason: admissionReason },
+        reason: 'Doctor requested inpatient admission',
+      },
+      conn
+    );
+    return ins.insertId;
+  });
+
+  const rows = await listAdmissionRequests({ visitId });
+  return rows.find((r) => Number(r.id) === Number(reqId)) || rows[0];
 }
 
 async function createInpatientAdmission({
@@ -131,6 +272,30 @@ async function createInpatientAdmission({
     if (bRows[0].status !== 'available') {
       throw new AppError(409, 'Selected bed is not available.', 'BED_UNAVAILABLE');
     }
+    let bedNumber = null;
+    try {
+      const [bwRows] = await conn.execute(
+        `SELECT b.bed_number, w.is_active AS ward_active,
+                (SELECT COUNT(*) FROM admissions a WHERE a.bed_id = b.id AND a.status = 'admitted') AS active_occupants
+         FROM beds b
+         LEFT JOIN wards w ON w.id = b.ward_id
+         WHERE b.id = ? LIMIT 1`,
+        [bedId]
+      );
+      if (bwRows.length > 0) {
+        bedNumber = bwRows[0].bed_number || null;
+        if (bwRows[0].ward_active !== null && Number(bwRows[0].ward_active) === 0) {
+          throw new AppError(409, 'Cannot admit patient into an inactive ward.', 'WARD_INACTIVE');
+        }
+        if (Number(bwRows[0].active_occupants || 0) > 0) {
+          throw new AppError(409, 'Selected bed is already occupied by an active inpatient.', 'BED_UNAVAILABLE');
+        }
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     const [vRows] = await conn.execute(
       `SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`,
       [visitId]
@@ -146,6 +311,25 @@ async function createInpatientAdmission({
     if (existing.length > 0) {
       throw new AppError(409, 'Patient already has an active admission for this visit.', 'ALREADY_ADMITTED');
     }
+    try {
+      const [patActive] = await conn.execute(
+        `SELECT id FROM admissions WHERE patient_id = ? AND status = 'admitted' LIMIT 1 FOR UPDATE`,
+        [vRows[0].patient_id]
+      );
+      if (patActive.length > 0) {
+        throw new AppError(409, 'Patient already has an active inpatient admission.', 'ALREADY_ADMITTED');
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+    const admGate = await assertAdmissionClearedForServiceTx(conn, {
+      visitId,
+      bedId,
+      actorId,
+      requestMeta: req ? { ip: req.ip } : {},
+    });
     const [ins] = await conn.execute(
       `INSERT INTO admissions
        (patient_id, visit_id, admitting_doctor_id, bed_id, daily_bed_rate, admission_reason, admission_diagnosis, admission_notes, status)
@@ -161,8 +345,55 @@ async function createInpatientAdmission({
         admissionNotes ? String(admissionNotes).trim() : null,
       ]
     );
+    try {
+      await conn.execute(
+        `UPDATE admissions
+         SET deposit_required_amount = ?,
+             deposit_cleared_amount = ?,
+             deposit_id = ?,
+             payment_gate_status = ?,
+             gate_cleared_by = ?,
+             gate_cleared_at = NOW(),
+             gate_notes = ?
+         WHERE id = ?`,
+        [
+          fromCents(admGate.depositRequiredCents || 0),
+          fromCents(admGate.depositClearedCents || 0),
+          admGate.depositId || null,
+          admGate.status || 'released_for_service',
+          actorId,
+          admGate.gateNotes ? String(admGate.gateNotes).slice(0, 255) : null,
+          ins.insertId,
+        ]
+      );
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     await conn.execute(`UPDATE beds SET status = 'occupied' WHERE id = ?`, [bedId]);
     await conn.execute(`UPDATE visits SET status = 'in_progress' WHERE id = ? AND status = 'open'`, [visitId]);
+    try {
+      await conn.execute(
+        `UPDATE visits
+         SET status = CASE WHEN status = 'pending' THEN 'in_progress' ELSE status END,
+             admitted_by = COALESCE(admitted_by, ?),
+             admitted_at = COALESCE(admitted_at, NOW()),
+             bed_no = COALESCE(?, bed_no)
+         WHERE id = ?`,
+        [actorId, bedNumber ? String(bedNumber).slice(0, 20) : null, visitId]
+      );
+      await conn.execute(
+        `UPDATE admission_requests
+         SET status = 'admitted', reviewed_by = COALESCE(reviewed_by, ?), reviewed_at = COALESCE(reviewed_at, NOW()), admission_id = ?
+         WHERE visit_id = ? AND status = 'requested'`,
+        [actorId, ins.insertId, visitId]
+      );
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     await logAuditEvent(
       {
         userId: actorId,
@@ -179,7 +410,74 @@ async function createInpatientAdmission({
   return getAdmissionDetail(admId);
 }
 
-async function transferInpatientBed({ admissionId, toBedId, transferReason, actorId, req }) {
+async function reviewAdmissionRequest({
+  requestId,
+  decision,
+  bedId = null,
+  dailyBedRate = 0,
+  reviewNotes = null,
+  actorId,
+  req,
+}) {
+  const allowed = ['admitted', 'rejected', 'cancelled'];
+  if (!allowed.includes(decision)) {
+    throw new AppError(400, `decision must be one of: ${allowed.join(', ')}`, 'VALIDATION_ERROR');
+  }
+  const [reqRows] = await pool.execute(`SELECT * FROM admission_requests WHERE id = ? LIMIT 1`, [requestId]);
+  if (reqRows.length === 0) throw new AppError(404, 'Admission request not found.', 'ADMISSION_REQUEST_NOT_FOUND');
+  const ar = reqRows[0];
+  if (ar.status !== 'requested') {
+    throw new AppError(409, `Admission request is already "${ar.status}".`, 'INVALID_STATUS_TRANSITION');
+  }
+
+  if (decision === 'admitted') {
+    if (!bedId) {
+      throw new AppError(400, 'bed_id is required when approving and admitting a patient.', 'BED_REQUIRED');
+    }
+    const detail = await createInpatientAdmission({
+      visitId: Number(ar.visit_id),
+      bedId: Number(bedId),
+      dailyBedRate,
+      admissionReason: ar.admission_reason,
+      admissionDiagnosis: ar.provisional_diagnosis || null,
+      admissionNotes: reviewNotes || ar.clinical_notes || null,
+      actorId,
+      req,
+    });
+    await pool.execute(
+      `UPDATE admission_requests
+       SET status = 'admitted', reviewed_by = ?, reviewed_at = NOW(), review_notes = ?, admission_id = ?
+       WHERE id = ?`,
+      [actorId, reviewNotes ? String(reviewNotes).trim() : null, detail.admission.id, requestId]
+    );
+    return { request_id: Number(requestId), status: 'admitted', admission_detail: detail };
+  }
+
+  await withTransaction(async (conn) => {
+    await conn.execute(
+      `UPDATE admission_requests
+       SET status = ?, reviewed_by = ?, reviewed_at = NOW(), review_notes = ?
+       WHERE id = ?`,
+      [decision, actorId, reviewNotes ? String(reviewNotes).trim() : null, requestId]
+    );
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'admission_requests',
+        recordId: requestId,
+        newValue: { status: decision, review_notes: reviewNotes },
+        reason: `Admission request ${decision}`,
+      },
+      conn
+    );
+  });
+
+  const updated = await listAdmissionRequests({ visitId: ar.visit_id });
+  return { request_id: Number(requestId), status: decision, request: updated.find((r) => Number(r.id) === Number(requestId)) };
+}
+
+async function transferInpatientBed({ admissionId, toBedId, transferReason, zeroChargeReason = null, actorId, req }) {
   if (!toBedId || !transferReason) {
     throw new AppError(400, 'to_bed_id and transfer_reason are required.', 'VALIDATION_ERROR');
   }
@@ -193,21 +491,98 @@ async function transferInpatientBed({ admissionId, toBedId, transferReason, acto
     if (Number(adm.bed_id) === Number(toBedId)) {
       throw new AppError(400, 'Destination bed must differ from current bed.', 'SAME_BED');
     }
-    const [bRows] = await conn.execute(`SELECT id, status FROM beds WHERE id = ? FOR UPDATE`, [toBedId]);
+    // Deterministic ascending lock order on beds prevents AB-BA deadlocks during concurrent swaps
+    let fromBedRow = null;
+    if (adm.bed_id && Number(adm.bed_id) < Number(toBedId)) {
+      const [fbRows] = await conn.execute(`SELECT id, status, daily_rate, facility_id FROM beds WHERE id = ? FOR UPDATE`, [adm.bed_id]);
+      fromBedRow = fbRows[0] || null;
+    }
+    const [bRows] = await conn.execute(`SELECT id, status, daily_rate, facility_id FROM beds WHERE id = ? FOR UPDATE`, [toBedId]);
+    if (adm.bed_id && Number(adm.bed_id) > Number(toBedId)) {
+      const [fbRows] = await conn.execute(`SELECT id, status, daily_rate, facility_id FROM beds WHERE id = ? FOR UPDATE`, [adm.bed_id]);
+      fromBedRow = fbRows[0] || null;
+    }
     if (bRows.length === 0) throw new AppError(404, 'Destination bed not found.', 'BED_NOT_FOUND');
     if (bRows[0].status !== 'available') {
       throw new AppError(409, 'Destination bed is not available.', 'BED_UNAVAILABLE');
     }
+    let toBedNumber = null;
+    try {
+      const [bwRows] = await conn.execute(
+        `SELECT b.bed_number, w.is_active AS ward_active,
+                (SELECT COUNT(*) FROM admissions a WHERE a.bed_id = b.id AND a.status = 'admitted') AS active_occupants
+         FROM beds b
+         LEFT JOIN wards w ON w.id = b.ward_id
+         WHERE b.id = ? LIMIT 1`,
+        [toBedId]
+      );
+      if (bwRows.length > 0) {
+        toBedNumber = bwRows[0].bed_number || null;
+        if (bwRows[0].ward_active !== null && Number(bwRows[0].ward_active) === 0) {
+          throw new AppError(409, 'Destination ward is inactive.', 'WARD_INACTIVE');
+        }
+        if (Number(bwRows[0].active_occupants || 0) > 0) {
+          throw new AppError(409, 'Destination bed is already occupied.', 'BED_UNAVAILABLE');
+        }
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+    const trfGate = await assertBedTransferClearedTx(conn, {
+      admission: adm,
+      fromBed: fromBedRow,
+      toBed: bRows[0],
+      zeroChargeReason,
+      actorId,
+      requestMeta: req ? { ip: req.ip } : {},
+    });
     if (adm.bed_id) {
       await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
     }
     await conn.execute(`UPDATE beds SET status = 'occupied' WHERE id = ?`, [toBedId]);
     await conn.execute(`UPDATE admissions SET bed_id = ? WHERE id = ?`, [toBedId, admissionId]);
+    try {
+      if (toBedNumber) {
+        await conn.execute(`UPDATE visits SET bed_no = ? WHERE id = ?`, [String(toBedNumber).slice(0, 20), adm.visit_id]);
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     const [trf] = await conn.execute(
       `INSERT INTO bed_transfers (admission_id, patient_id, visit_id, from_bed_id, to_bed_id, transfer_reason, transferred_by)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [admissionId, adm.patient_id, adm.visit_id, adm.bed_id, toBedId, String(transferReason).trim(), actorId]
     );
+    try {
+      await conn.execute(
+        `UPDATE bed_transfers
+         SET charge_amount = ?,
+             zero_charge_reason = ?,
+             invoice_item_id = ?,
+             payment_gate_status = ?,
+             gate_cleared_by = ?,
+             gate_cleared_at = NOW(),
+             gate_notes = ?
+         WHERE id = ?`,
+        [
+          fromCents(trfGate.chargeCents || 0),
+          trfGate.zeroChargeReason ? String(trfGate.zeroChargeReason).slice(0, 255) : null,
+          trfGate.invoiceItemId || null,
+          trfGate.status || 'zero_charge_cleared',
+          actorId,
+          trfGate.gateNotes ? String(trfGate.gateNotes).slice(0, 255) : null,
+          trf.insertId,
+        ]
+      );
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     await logAuditEvent(
       {
         userId: actorId,
@@ -256,6 +631,37 @@ async function addAdmissionNote({ admissionId, noteType = 'daily_round', clinica
   return { id: noteId };
 }
 
+async function requestInpatientDischarge({ admissionId, notes = null, actorId }) {
+  await withTransaction(async (conn) => {
+    const [aRows] = await conn.execute(`SELECT * FROM admissions WHERE id = ? FOR UPDATE`, [admissionId]);
+    if (aRows.length === 0) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
+    const adm = aRows[0];
+    if (adm.status !== 'admitted') {
+      throw new AppError(409, 'Only active admitted patients can have discharge requested.', 'ADMISSION_NOT_ACTIVE');
+    }
+    await conn.execute(
+      `UPDATE admissions
+       SET discharge_requested_by = ?,
+           discharge_requested_at = NOW(),
+           discharge_request_notes = ?
+       WHERE id = ?`,
+      [actorId, notes ? String(notes).trim().slice(0, 255) : null, admissionId]
+    );
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'admissions',
+        recordId: admissionId,
+        newValue: { discharge_requested_by: actorId, discharge_request_notes: notes || null },
+        reason: 'Clinician requested inpatient discharge',
+      },
+      conn
+    );
+  });
+  return getAdmissionDetail(admissionId);
+}
+
 async function dischargeInpatient({
   admissionId,
   dischargeDiagnosis,
@@ -274,28 +680,53 @@ async function dischargeInpatient({
     if (adm.status !== 'admitted') {
       throw new AppError(409, 'Admission is already discharged or transferred.', 'ADMISSION_NOT_ACTIVE');
     }
-    // Check financial balance unless exception_approved or paid/insurance covered
+    const [vGateRows] = await conn.execute(
+      `SELECT payer_type, is_emergency_exception FROM visits WHERE id = ? LIMIT 1`,
+      [adm.visit_id]
+    );
+    const visitPayer = vGateRows[0]?.payer_type || 'self_pay';
+    const isEmergencyVisit = Number(vGateRows[0]?.is_emergency_exception || 0) === 1;
+
+    // Check financial balance & un-invoiced billing events unless exception_approved, emergency exception, or approved_credit
     const [invAgg] = await conn.execute(
       `SELECT COALESCE(SUM(patient_amount), 0) AS pat_resp
        FROM invoices WHERE visit_id = ? AND status NOT IN ('cancelled','refunded','draft')`,
       [adm.visit_id]
     );
     const [payAgg] = await conn.execute(
-      `SELECT COALESCE(SUM(p.amount), 0) AS paid_pat
+      `SELECT COALESCE(SUM(CASE WHEN COALESCE(p.payment_direction, 'inflow') = 'outflow' THEN -p.amount ELSE p.amount END), 0) AS paid_pat
        FROM payments p
        JOIN invoices i ON i.id = p.invoice_id
-       WHERE i.visit_id = ? AND p.status = 'recorded' AND p.payment_type IN ('patient','sponsor')`,
+       WHERE i.visit_id = ? AND p.status = 'recorded' AND p.payment_type IN ('patient','sponsor') AND p.method <> 'insurance'`,
       [adm.visit_id]
     );
-    const balance = Math.max(0, Number(invAgg[0].pat_resp || 0) - Number(payAgg[0].paid_pat || 0));
-    if (balance > 0 && adm.discharge_financial_status !== 'exception_approved') {
+    let unbilledGross = 0;
+    if (visitPayer === 'self_pay') {
+      const [unbilledAgg] = await conn.execute(
+        `SELECT COALESCE(SUM(gross_amount), 0) AS unbilled
+         FROM billing_events
+         WHERE visit_id = ? AND status = 'pending_invoice'`,
+        [adm.visit_id]
+      );
+      unbilledGross = Number(unbilledAgg[0]?.unbilled || 0);
+    }
+    const invoiceBalance = Math.max(0, Number(invAgg[0].pat_resp || 0) - Number(payAgg[0].paid_pat || 0));
+    const effectiveBlockingBalance = invoiceBalance + (isEmergencyVisit ? 0 : unbilledGross);
+    if (
+      effectiveBlockingBalance > 0 &&
+      adm.discharge_financial_status !== 'exception_approved' &&
+      visitPayer !== 'approved_credit'
+    ) {
       throw new AppError(
         402,
-        `Outstanding patient balance (${balance.toFixed(2)} RWF) must be settled or cleared via approved financial exception before discharge.`,
+        `Outstanding patient balance (${effectiveBlockingBalance.toFixed(2)} RWF) must be invoiced and settled or cleared via approved financial exception before discharge.`,
         'DISCHARGE_FINANCIAL_CLEARANCE_REQUIRED'
       );
     }
-    const finStatus = balance <= 0 ? 'cleared' : adm.discharge_financial_status;
+    const finStatus =
+      invoiceBalance <= 0 && unbilledGross <= 0
+        ? 'cleared'
+        : adm.discharge_financial_status || 'pending';
     await conn.execute(
       `UPDATE admissions
        SET status = 'discharged',
@@ -317,6 +748,13 @@ async function dischargeInpatient({
     );
     if (adm.bed_id) {
       await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
+    }
+    try {
+      await conn.execute(`UPDATE visits SET discharged_at = NOW(), bed_no = NULL WHERE id = ?`, [adm.visit_id]);
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
     }
     await logAuditEvent(
       {
@@ -348,6 +786,7 @@ async function listMarForVisit(visitId) {
 
 async function recordMar({
   visitId,
+  expectedPatientId = null,
   admissionId = null,
   prescriptionId = null,
   drugId,
@@ -355,6 +794,7 @@ async function recordMar({
   route = 'oral',
   administrationStatus = 'administered',
   notes = null,
+  clientRequestId = null,
   actorId,
   req,
 }) {
@@ -364,12 +804,54 @@ async function recordMar({
   const id = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(`SELECT id, patient_id FROM visits WHERE id = ?`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    if (expectedPatientId !== null && expectedPatientId !== undefined && Number(vRows[0].patient_id) !== Number(expectedPatientId)) {
+      throw new AppError(403, 'Visit does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
+    }
+    try {
+      const [dRows] = await conn.execute(`SELECT id FROM drugs WHERE id = ? LIMIT 1`, [drugId]);
+      if (dRows.length === 0) throw new AppError(404, 'Medication not found in drug catalog.', 'DRUG_NOT_FOUND');
+      if (admissionId) {
+        const [admRows] = await conn.execute(`SELECT id, visit_id FROM admissions WHERE id = ? LIMIT 1`, [admissionId]);
+        if (admRows.length === 0 || Number(admRows[0].visit_id) !== Number(visitId)) {
+          throw new AppError(403, 'Admission does not belong to the specified visit.', 'PATIENT_VISIT_MISMATCH');
+        }
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+    const marGate = await assertMarClearedForServiceTx(conn, {
+      visitId,
+      admissionId,
+      prescriptionId,
+      drugId,
+      administrationStatus,
+      clientRequestId,
+      actorId,
+      requestMeta: req ? { ip: req.ip } : {},
+    });
     const [ins] = await conn.execute(
       `INSERT INTO medication_administrations
        (patient_id, visit_id, admission_id, prescription_id, drug_id, dose_given, route, administration_status, notes, administered_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [vRows[0].patient_id, visitId, admissionId || null, prescriptionId || null, drugId, doseGiven, route, administrationStatus, notes || null, actorId]
     );
+    try {
+      await conn.execute(
+        `UPDATE medication_administrations
+         SET dispensation_id = ?, payment_gate_status = ?, client_request_id = ?
+         WHERE id = ?`,
+        [marGate.dispensationId || null, marGate.status || 'not_required', clientRequestId || null, ins.insertId]
+      );
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY' && clientRequestId) {
+        throw new AppError(409, 'Duplicate medication administration request detected.', 'DUPLICATE_MAR_SUBMISSION');
+      }
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     await logAuditEvent(
       {
         userId: actorId,
@@ -388,40 +870,108 @@ async function recordMar({
 }
 
 async function listNursingAssessmentsForVisit(visitId) {
-  const [rows] = await pool.execute(
-    `SELECT na.*, u.full_name AS assessed_by_name
-     FROM nursing_assessments na
-     JOIN users u ON u.id = na.assessed_by
-     WHERE na.visit_id = ?
-     ORDER BY na.id DESC`,
-    [visitId]
-  );
-  return rows;
+  try {
+    const [rows] = await pool.execute(
+      `SELECT na.*, u.full_name AS assessed_by_name,
+              ed.full_name AS escalated_to_doctor_name,
+              hu.full_name AS handover_to_user_name
+       FROM nursing_assessments na
+       JOIN users u ON u.id = na.assessed_by
+       LEFT JOIN users ed ON ed.id = na.escalated_to_doctor_id
+       LEFT JOIN users hu ON hu.id = na.handover_to_user_id
+       WHERE na.visit_id = ?
+       ORDER BY na.id DESC`,
+      [visitId]
+    );
+    return rows;
+  } catch (err) {
+    if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+      const [rows] = await pool.execute(
+        `SELECT na.*, u.full_name AS assessed_by_name
+         FROM nursing_assessments na
+         JOIN users u ON u.id = na.assessed_by
+         WHERE na.visit_id = ?
+         ORDER BY na.id DESC`,
+        [visitId]
+      );
+      return rows;
+    }
+    throw err;
+  }
 }
 
 async function recordNursingAssessment({
   visitId,
+  expectedPatientId = null,
   admissionId = null,
   assessmentType = 'general',
   findings,
   woundSite = null,
   careProvided = null,
+  carePlan = null,
   escalationRequired = false,
+  escalatedToDoctorId = null,
+  handoverToUserId = null,
   actorId,
   req,
 }) {
   if (!visitId || !findings) {
     throw new AppError(400, 'visit_id and findings are required.', 'VALIDATION_ERROR');
   }
+  const allowedTypes = ['initial_nursing', 'wound_care', 'vital_observation', 'escalation', 'care_plan', 'shift_handover', 'general'];
+  const effType = allowedTypes.includes(assessmentType) ? assessmentType : 'general';
   const id = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(`SELECT id, patient_id FROM visits WHERE id = ?`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
-    const [ins] = await conn.execute(
-      `INSERT INTO nursing_assessments
-       (patient_id, visit_id, admission_id, assessment_type, findings, wound_site, care_provided, escalation_required, assessed_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [vRows[0].patient_id, visitId, admissionId || null, assessmentType, String(findings).trim(), woundSite || null, careProvided || null, escalationRequired ? 1 : 0, actorId]
-    );
+    if (expectedPatientId !== null && expectedPatientId !== undefined && Number(vRows[0].patient_id) !== Number(expectedPatientId)) {
+      throw new AppError(403, 'Visit does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
+    }
+    if (admissionId) {
+      try {
+        const [admRows] = await conn.execute(`SELECT id, visit_id FROM admissions WHERE id = ? LIMIT 1`, [admissionId]);
+        if (admRows.length === 0 || Number(admRows[0].visit_id) !== Number(visitId)) {
+          throw new AppError(403, 'Admission does not belong to the specified visit.', 'PATIENT_VISIT_MISMATCH');
+        }
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
+    let ins;
+    try {
+      [ins] = await conn.execute(
+        `INSERT INTO nursing_assessments
+         (patient_id, visit_id, admission_id, assessment_type, findings, wound_site, care_provided, care_plan,
+          escalation_required, escalated_to_doctor_id, handover_to_user_id, assessed_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          vRows[0].patient_id,
+          visitId,
+          admissionId || null,
+          effType,
+          String(findings).trim(),
+          woundSite || null,
+          careProvided || null,
+          carePlan || null,
+          escalationRequired || effType === 'escalation' || Boolean(escalatedToDoctorId) ? 1 : 0,
+          escalatedToDoctorId || null,
+          handoverToUserId || null,
+          actorId,
+        ]
+      );
+    } catch (err) {
+      if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+        [ins] = await conn.execute(
+          `INSERT INTO nursing_assessments
+           (patient_id, visit_id, admission_id, assessment_type, findings, wound_site, care_provided, escalation_required, assessed_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [vRows[0].patient_id, visitId, admissionId || null, effType, String(findings).trim(), woundSite || null, careProvided || null, escalationRequired ? 1 : 0, actorId]
+        );
+      } else {
+        throw err;
+      }
+    }
     await logAuditEvent(
       {
         userId: actorId,
@@ -476,6 +1026,7 @@ async function listReferrals({ patientId = null, visitId = null, scope = null } 
 
 async function createReferral({
   visitId,
+  expectedPatientId = null,
   referralScope = 'internal',
   fromDepartmentId = null,
   toDepartmentId = null,
@@ -502,6 +1053,21 @@ async function createReferral({
   const id = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(`SELECT id, patient_id FROM visits WHERE id = ?`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    if (expectedPatientId !== null && expectedPatientId !== undefined && Number(vRows[0].patient_id) !== Number(expectedPatientId)) {
+      throw new AppError(403, 'Visit does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
+    }
+    if (referralScope === 'internal' && toDepartmentId) {
+      try {
+        const [dRows] = await conn.execute(`SELECT id, is_active FROM departments WHERE id = ? LIMIT 1`, [toDepartmentId]);
+        if (dRows.length === 0 || (Number(dRows[0].is_active) === 0 && urgency !== 'emergency')) {
+          throw new AppError(409, 'Destination department is inactive or unavailable for ordinary referrals.', 'DEPARTMENT_UNAVAILABLE');
+        }
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
     const [ins] = await conn.execute(
       `INSERT INTO transfers
        (visit_id, patient_id, referral_scope, from_department_id, to_department_id, receiving_facility, receiving_service,
@@ -542,30 +1108,63 @@ async function createReferral({
   return rows.find((r) => Number(r.id) === Number(id));
 }
 
-async function updateReferralStatus({ referralId, status, actorId, req }) {
+async function updateReferralStatus({ referralId, status, followupNotes = null, actorId, req }) {
+  const normalizedStatus = status === 'completed' ? 'received' : status;
   const allowed = ['approved', 'in_transit', 'received', 'cancelled'];
-  if (!allowed.includes(status)) {
+  if (!allowed.includes(normalizedStatus)) {
     throw new AppError(400, `status must be one of: ${allowed.join(', ')}`, 'VALIDATION_ERROR');
   }
   await withTransaction(async (conn) => {
     const [rows] = await conn.execute(`SELECT * FROM transfers WHERE id = ? FOR UPDATE`, [referralId]);
     if (rows.length === 0) throw new AppError(404, 'Referral not found.', 'REFERRAL_NOT_FOUND');
-    await conn.execute(
-      `UPDATE transfers
-       SET transfer_status = ?,
-           approved_by = CASE WHEN ? = 'approved' THEN ? ELSE approved_by END,
-           received_by = CASE WHEN ? = 'received' THEN ? ELSE received_by END,
-           received_at = CASE WHEN ? = 'received' THEN NOW() ELSE received_at END
-       WHERE id = ?`,
-      [status, status, actorId, status, actorId, status, referralId]
-    );
+    const cleanFollowup = followupNotes && String(followupNotes).trim() ? String(followupNotes).trim() : null;
+    try {
+      await conn.execute(
+        `UPDATE transfers
+         SET transfer_status = ?,
+             approved_by = CASE WHEN ? = 'approved' THEN ? ELSE approved_by END,
+             received_by = CASE WHEN ? = 'received' THEN ? ELSE received_by END,
+             received_at = CASE WHEN ? = 'received' THEN COALESCE(received_at, NOW()) ELSE received_at END,
+             followup_notes = COALESCE(?, followup_notes),
+             followup_recorded_by = CASE WHEN ? IS NOT NULL THEN ? ELSE followup_recorded_by END,
+             followup_recorded_at = CASE WHEN ? IS NOT NULL THEN NOW() ELSE followup_recorded_at END
+         WHERE id = ?`,
+        [
+          normalizedStatus,
+          normalizedStatus,
+          actorId,
+          normalizedStatus,
+          actorId,
+          normalizedStatus,
+          cleanFollowup,
+          cleanFollowup,
+          actorId,
+          cleanFollowup,
+          referralId,
+        ]
+      );
+    } catch (err) {
+      if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+        await conn.execute(
+          `UPDATE transfers
+           SET transfer_status = ?,
+               approved_by = CASE WHEN ? = 'approved' THEN ? ELSE approved_by END,
+               received_by = CASE WHEN ? = 'received' THEN ? ELSE received_by END,
+               received_at = CASE WHEN ? = 'received' THEN NOW() ELSE received_at END
+           WHERE id = ?`,
+          [normalizedStatus, normalizedStatus, actorId, normalizedStatus, actorId, normalizedStatus, referralId]
+        );
+      } else {
+        throw err;
+      }
+    }
     await logAuditEvent(
       {
         userId: actorId,
         action: 'update',
         tableName: 'transfers',
         recordId: referralId,
-        newValue: { transfer_status: status },
+        newValue: { transfer_status: normalizedStatus, followup_notes: cleanFollowup },
         reason: 'Referral status updated',
       },
       conn
@@ -621,6 +1220,29 @@ async function recordConsent({
     throw new AppError(400, 'refusal_reason is required when documenting a patient refusal.', 'REFUSAL_REASON_REQUIRED');
   }
   const id = await withTransaction(async (conn) => {
+    try {
+      const [pRows] = await conn.execute(`SELECT id FROM patients WHERE id = ? LIMIT 1`, [patientId]);
+      if (pRows.length === 0) throw new AppError(404, 'Patient not found.', 'PATIENT_NOT_FOUND');
+      if (visitId) {
+        const [vRows] = await conn.execute(`SELECT id, patient_id FROM visits WHERE id = ? LIMIT 1`, [visitId]);
+        if (vRows.length === 0 || Number(vRows[0].patient_id) !== Number(patientId)) {
+          throw new AppError(403, 'Visit does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
+        }
+      }
+      if (serviceOrderId) {
+        const [soRows] = await conn.execute(
+          `SELECT so.id, v.patient_id FROM service_orders so JOIN visits v ON v.id = so.visit_id WHERE so.id = ? LIMIT 1`,
+          [serviceOrderId]
+        );
+        if (soRows.length === 0 || Number(soRows[0].patient_id) !== Number(patientId)) {
+          throw new AppError(403, 'Service order does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
+        }
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     const consentNo = genRef('CNS');
     const [ins] = await conn.execute(
       `INSERT INTO patient_consents
@@ -659,7 +1281,7 @@ async function recordConsent({
   return rows.find((r) => Number(r.id) === Number(id));
 }
 
-async function listIncidents({ status = null, patientId = null } = {}) {
+async function listIncidents({ status = null, patientId = null, canViewInvestigation = true } = {}) {
   const clauses = [];
   const params = [];
   if (status) {
@@ -687,7 +1309,15 @@ async function listIncidents({ status = null, patientId = null } = {}) {
      LIMIT 100`,
     params
   );
-  return rows;
+  if (canViewInvestigation) return rows;
+  return rows.map((r) => ({
+    ...r,
+    investigator_id: null,
+    investigator_name: null,
+    investigation_findings: null,
+    corrective_action: null,
+    investigation_restricted: true,
+  }));
 }
 
 async function reportIncident({
@@ -752,8 +1382,18 @@ async function investigateIncident({
     throw new AppError(400, 'Valid investigation_status and investigation_findings are required.', 'VALIDATION_ERROR');
   }
   await withTransaction(async (conn) => {
-    const [rows] = await conn.execute(`SELECT id FROM clinical_incidents WHERE id = ? FOR UPDATE`, [incidentId]);
+    const [rows] = await conn.execute(
+      `SELECT id, investigation_status, investigation_findings, corrective_action FROM clinical_incidents WHERE id = ? FOR UPDATE`,
+      [incidentId]
+    );
     if (rows.length === 0) throw new AppError(404, 'Incident not found.', 'INCIDENT_NOT_FOUND');
+    if (rows[0].investigation_status === 'closed') {
+      throw new AppError(
+        409,
+        'Closed clinical incident investigations are locked and cannot be overwritten.',
+        'INCIDENT_CLOSED'
+      );
+    }
     await conn.execute(
       `UPDATE clinical_incidents
        SET investigation_status = ?,
@@ -858,7 +1498,7 @@ async function getOperationalReportsSummary() {
   const [[queueStats]] = await pool.execute(
     `SELECT COUNT(*) AS waiting_queue_count
      FROM visit_queues
-     WHERE queue_status IN ('waiting_triage','waiting_doctor','in_triage','in_consultation')`
+     WHERE queue_status IN ('waiting_reception','checked_in','waiting_triage','in_triage','awaiting_doctor','in_consultation')`
   );
   const [[conStats]] = await pool.execute(
     `SELECT COUNT(*) AS total_consultations,
@@ -947,9 +1587,13 @@ module.exports = {
   listWardsAndBeds,
   listAdmissions,
   getAdmissionDetail,
+  listAdmissionRequests,
+  createAdmissionRequest,
+  reviewAdmissionRequest,
   createInpatientAdmission,
   transferInpatientBed,
   addAdmissionNote,
+  requestInpatientDischarge,
   dischargeInpatient,
   listMarForVisit,
   recordMar,

@@ -34,6 +34,75 @@ async function getAdmission(req, res, next) {
   }
 }
 
+async function listAdmissionRequests(req, res, next) {
+  try {
+    const data = await opsService.listAdmissionRequests({
+      status: req.query.status || null,
+      visitId: req.query.visit_id || null,
+      patientId: req.query.patient_id || null,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createAdmissionRequest(req, res, next) {
+  try {
+    const data = await opsService.createAdmissionRequest({
+      visitId: Number(req.body.visit_id),
+      consultationId: req.body.consultation_id ? Number(req.body.consultation_id) : null,
+      preferredWardId: req.body.preferred_ward_id ? Number(req.body.preferred_ward_id) : null,
+      urgency: req.body.urgency || 'routine',
+      admissionReason: req.body.admission_reason,
+      provisionalDiagnosis: req.body.provisional_diagnosis || null,
+      clinicalNotes: req.body.clinical_notes || null,
+      actorId: req.user.id,
+    });
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function reviewAdmissionRequest(req, res, next) {
+  try {
+    const requestId = Number(req.params.id);
+    if (!Number.isInteger(requestId) || requestId <= 0) {
+      throw new AppError(400, 'Invalid admission request id.', 'VALIDATION_ERROR');
+    }
+    const data = await opsService.reviewAdmissionRequest({
+      requestId,
+      decision: req.body.decision,
+      bedId: req.body.bed_id ? Number(req.body.bed_id) : null,
+      dailyBedRate: req.body.daily_bed_rate || 0,
+      reviewNotes: req.body.review_notes || null,
+      actorId: req.user.id,
+      req,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function requestDischarge(req, res, next) {
+  try {
+    const admissionId = Number(req.params.id);
+    if (!Number.isInteger(admissionId) || admissionId <= 0) {
+      throw new AppError(400, 'Invalid admission id.', 'VALIDATION_ERROR');
+    }
+    const data = await opsService.requestInpatientDischarge({
+      admissionId,
+      notes: req.body?.notes || null,
+      actorId: req.user.id,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function createAdmission(req, res, next) {
   try {
     const data = await opsService.createInpatientAdmission({
@@ -59,6 +128,7 @@ async function transferBed(req, res, next) {
       admissionId,
       toBedId: Number(req.body.to_bed_id),
       transferReason: req.body.transfer_reason,
+      zeroChargeReason: req.body.zero_charge_reason || null,
       actorId: req.user.id,
       req,
     });
@@ -115,6 +185,7 @@ async function recordMar(req, res, next) {
   try {
     const data = await opsService.recordMar({
       visitId: Number(req.params.visitId),
+      expectedPatientId: req.body.patient_id ? Number(req.body.patient_id) : null,
       admissionId: req.body.admission_id ? Number(req.body.admission_id) : null,
       prescriptionId: req.body.prescription_id ? Number(req.body.prescription_id) : null,
       drugId: Number(req.body.drug_id),
@@ -122,6 +193,7 @@ async function recordMar(req, res, next) {
       route: req.body.route || 'oral',
       administrationStatus: req.body.administration_status || 'administered',
       notes: req.body.notes,
+      clientRequestId: req.body.client_request_id || null,
       actorId: req.user.id,
       req,
     });
@@ -149,7 +221,10 @@ async function recordNursingAssessment(req, res, next) {
       findings: req.body.findings,
       woundSite: req.body.wound_site,
       careProvided: req.body.care_provided,
+      carePlan: req.body.care_plan || null,
       escalationRequired: Boolean(req.body.escalation_required),
+      escalatedToDoctorId: req.body.escalated_to_doctor_id ? Number(req.body.escalated_to_doctor_id) : null,
+      handoverToUserId: req.body.handover_to_user_id ? Number(req.body.handover_to_user_id) : null,
       actorId: req.user.id,
       req,
     });
@@ -201,6 +276,7 @@ async function updateReferralStatus(req, res, next) {
     const data = await opsService.updateReferralStatus({
       referralId: Number(req.params.id),
       status: req.body.status,
+      followupNotes: req.body.followup_notes || null,
       actorId: req.user.id,
       req,
     });
@@ -246,9 +322,12 @@ async function recordConsent(req, res, next) {
 
 async function listIncidents(req, res, next) {
   try {
+    const perms = new Set(req.user?.permissions || []);
+    const canViewInvestigation = perms.has('incidents.investigate');
     const data = await opsService.listIncidents({
       status: req.query.status || null,
       patientId: req.query.patient_id || null,
+      canViewInvestigation,
     });
     res.json({ success: true, data });
   } catch (err) {
@@ -333,9 +412,13 @@ module.exports = {
   getWardsAndBeds,
   listAdmissions,
   getAdmission,
+  listAdmissionRequests,
+  createAdmissionRequest,
+  reviewAdmissionRequest,
   createAdmission,
   transferBed,
   addAdmissionNote,
+  requestDischarge,
   dischargeAdmission,
   listMar,
   recordMar,

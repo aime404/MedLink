@@ -185,6 +185,16 @@ export async function createCoverageRule(planId, payload) {
   return res.data?.data;
 }
 
+export async function updateInsurancePlan(planId, payload) {
+  const res = await apiClient.put(`/billing/insurance-plans/${planId}`, payload);
+  return res.data?.data?.plan;
+}
+
+export async function updateCoverageRule(ruleId, payload) {
+  const res = await apiClient.put(`/billing/coverage-rules/${ruleId}`, payload);
+  return res.data?.data?.rule;
+}
+
 export async function confirmVisitInsurance(visitId, payload) {
   const res = await apiClient.post(`/billing/visits/${visitId}/confirm-insurance`, payload);
   return res.data?.data;

@@ -1119,6 +1119,19 @@ async function executeApprovedRefundRequest({ requestId, actorId, requestMeta = 
           ? 'partial'
           : 'paid';
     await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextInvStatus, orig.invoice_id]);
+    try {
+      await conn.execute(
+        `UPDATE invoice_item_payment_allocations
+         SET status = 'refunded', reversed_by = ?, reversed_at = NOW(), reversal_reason = ?
+         WHERE payment_id = ? AND status = 'active'`,
+        [actorId, reqRow.reason ? String(reqRow.reason).slice(0, 255) : 'Refund executed', reqRow.payment_id]
+      );
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
 
     await conn.execute(
       `UPDATE refund_requests
