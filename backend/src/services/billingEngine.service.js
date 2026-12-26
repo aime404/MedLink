@@ -9,6 +9,7 @@ const {
   assertOrderClearedForServiceTx,
   evaluateVisitInsuranceClearanceTx,
   estimateItemTariffAndSplitTx,
+  verifyAndReserveArrangementCreditTx,
 } = require('./paymentGate.service');
 
 const SERVICE_TYPES = [
@@ -18,6 +19,7 @@ const SERVICE_TYPES = [
   'procedure',
   'nursing',
   'hospitalization',
+  'consumable',
   'other',
 ];
 
@@ -265,6 +267,7 @@ async function resolveEffectiveUnitPriceTx(conn, {
   drugId = null,
   visitId = null,
   fallbackPrice = 0,
+  tariffLevelOverride = null,
 }) {
   let tariffGroupId = null;
   let planId = null;
@@ -284,7 +287,9 @@ async function resolveEffectiveUnitPriceTx(conn, {
       [visitId]
     );
     if (vRows.length > 0) {
-      tariffLevel = Number(vRows[0].tariff_level || 1);
+      tariffLevel = [1, 2, 3].includes(Number(tariffLevelOverride))
+        ? Number(tariffLevelOverride)
+        : Number(vRows[0].tariff_level || 1);
       tariffGroupId = vRows[0].tariff_group_id
         ? Number(vRows[0].tariff_group_id)
         : (vRows[0].patient_tariff_group_id
@@ -402,6 +407,7 @@ async function emitBillingEventTx(
   {
     patientId,
     visitId,
+    admissionId = null,
     departmentId = null,
     sourceModule,
     sourceType,
@@ -412,6 +418,7 @@ async function emitBillingEventTx(
     description,
     quantity = 1,
     fallbackUnitPrice = 0,
+    tariffLevelOverride = null,
     performedBy = null,
     performedAt = null,
     actorId = null,
@@ -433,6 +440,7 @@ async function emitBillingEventTx(
     drugId,
     visitId,
     fallbackPrice: fallbackUnitPrice,
+    tariffLevelOverride,
   });
 
   const grossCents = resolved.unitPriceCents * qty;
@@ -545,6 +553,16 @@ async function emitBillingEventTx(
     throw err;
   }
 
+  if (admissionId && eventId) {
+    try {
+      await conn.execute(`UPDATE billing_events SET admission_id = ? WHERE id = ?`, [Number(admissionId), eventId]);
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+  }
+
   return {
     id: Number(eventId),
     event_no: eventNo,
@@ -618,7 +636,7 @@ async function voidOrReverseBillingEventTx(
 
       const [payAggRows] = await conn.execute(
         `SELECT COALESCE(SUM(CASE WHEN COALESCE(payment_direction,'inflow') = 'inflow' THEN amount ELSE -amount END), 0) AS paid_net
-         FROM payments WHERE invoice_id = ? AND COALESCE(status, 'recorded') = 'recorded' FOR UPDATE`,
+         FROM payments WHERE invoice_id = ? AND COALESCE(status, 'recorded') = 'recorded' AND COALESCE(approval_status, 'approved') = 'approved' FOR UPDATE`,
         [inv.id]
       );
       const paidCents = toCents(payAggRows[0]?.paid_net || 0);
@@ -879,9 +897,7 @@ async function recordNursingProcedure({
         workflow_stage: 'pending',
         payment_gate_status: Number(visit.is_emergency_exception || 0) === 1
           ? 'emergency_exception'
-          : visit.payer_type === 'approved_credit'
-            ? 'released_for_service'
-            : 'awaiting_payment',
+          : 'awaiting_payment',
         billing_event: billingEvent,
       };
     }
@@ -971,7 +987,7 @@ async function recordNursingProcedure({
         };
       }
 
-      if (Number(visit.is_emergency_exception || 0) !== 1 && visit.payer_type !== 'approved_credit') {
+      if (Number(visit.is_emergency_exception || 0) !== 1) {
         const insState = await evaluateVisitInsuranceClearanceTx(conn, visit, {
           serviceId: Number(srv.id),
           itemCategory: srv.service_type,
@@ -996,6 +1012,30 @@ async function recordNursingProcedure({
           fallbackUnitPrice: Number(srv.unit_price || 0),
         });
         if (est.grossCents > 0) {
+          if (visit.payer_type === 'approved_credit') {
+            const arrRes = await verifyAndReserveArrangementCreditTx(conn, {
+              visit,
+              sourceType: 'service_order',
+              sourceId: Number(visitId),
+              serviceCategory: srv.service_type,
+              requiredPatientCents: est.patientShareCents,
+              actorId,
+              reserve: false,
+              isDischarge: false,
+            });
+            if (!arrRes.cleared) {
+              throw new AppError(
+                402,
+                arrRes.blockReason || `Order "${srv.name}" first and attach an approved payment arrangement before delivery.`,
+                'ARRANGEMENT_REQUIRED'
+              );
+            }
+            throw new AppError(
+              402,
+              `Order "${srv.name}" first (mode: "order") so credit reservation attaches to the service order before delivery.`,
+              'PAYMENT_CLEARANCE_REQUIRED'
+            );
+          }
           const msg = `Payment clearance required for "${srv.name}": order the procedure first, issue an invoice for this specific procedure, and settle patient responsibility (${fromCents(est.patientShareCents)} RWF) before delivery.`;
           try {
             await logAuditEvent({

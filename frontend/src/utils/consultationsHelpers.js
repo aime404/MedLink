@@ -9,6 +9,7 @@ export const CONSULTATION_STATUS_META = {
   draft: { label: 'Draft', tone: 'amber' },
   finalized: { label: 'Finalized (Locked)', tone: 'emerald' },
   amended: { label: 'Amended', tone: 'indigo' },
+  expired: { label: 'Expired (Read-Only)', tone: 'red' },
 };
 
 export const DIAGNOSIS_TYPE_META = {
@@ -21,6 +22,33 @@ export const DIAGNOSIS_TYPES = Object.keys(DIAGNOSIS_TYPE_META);
 
 export function getConsultationBadgeProps(status) {
   return CONSULTATION_STATUS_META[status] || CONSULTATION_STATUS_META.draft;
+}
+
+export function canReopenConsultation(consultation, user) {
+  if (!consultation || !user || consultation.status !== 'expired') {
+    return false;
+  }
+  const permissions = Array.isArray(user.permissions) ? user.permissions : [];
+  if (!permissions.includes('consultations.reopen')) {
+    return false;
+  }
+  const roles = Array.isArray(user.roles) ? user.roles : [];
+  const roleCodes = roles.map((r) => (typeof r === 'string' ? r : r?.code || r?.name)).filter(Boolean);
+  if (roleCodes.includes('clinical_director') || user.role === 'clinical_director') {
+    return true;
+  }
+  return Number(consultation.doctor_id) === Number(user.id);
+}
+
+export function validateReopenReason(reason) {
+  const trimmed = String(reason || '').trim();
+  if (trimmed.length < 5) {
+    return 'Reopen reason must be at least 5 characters.';
+  }
+  if (trimmed.length > 500) {
+    return 'Reopen reason must not exceed 500 characters.';
+  }
+  return null;
 }
 
 export function getDiagnosisTypeBadgeProps(diagnosisType) {

@@ -36,12 +36,17 @@ import DateRangeFilter from '../components/common/DateRangeFilter';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import EmptyState from '../components/common/EmptyState';
+import { DoctorAttributionPanel, SavedReportsPanel } from '../components/finance/Stage4dAnalyticsPanels';
 
 export default function FinancialOverviewPage() {
   const { user } = useAuth();
-  const canViewMgmtOverview = hasAnyPermission(user, ['reports.view', 'finance.approve', 'billing.manage']);
-  const canViewInsuranceRec = hasAnyPermission(user, ['reports.view', 'finance.approve', 'billing.manage', 'insurance.view']);
-  const canViewCashierPerf = hasAnyPermission(user, ['reports.view', 'finance.approve', 'billing.manage', 'finance.payments.collect', 'finance.shifts.manage']);
+  const canViewMgmtOverview = hasAnyPermission(user, ['finance.reports.view', 'finance.approve', 'billing.manage']);
+  const canViewPatientAr = hasAnyPermission(user, ['finance.patient_ar.view', 'finance.approve', 'billing.manage']);
+  const canViewInsuranceRec = hasAnyPermission(user, ['finance.reports.view', 'finance.patient_ar.view', 'finance.approve', 'billing.manage', 'insurance.view']);
+  const canViewAllCashiers = hasAnyPermission(user, ['finance.cashier_reports.view', 'finance.approve', 'billing.manage']);
+  const canViewCashierPerf = canViewAllCashiers || hasAnyPermission(user, ['finance.payments.collect', 'finance.shifts.manage']);
+  const canViewDoctorAnalytics = hasAnyPermission(user, ['finance.doctor_analytics.view', 'finance.reports.view', 'finance.approve']);
+  const canManageSavedReports = hasAnyPermission(user, ['finance.saved_reports.manage']);
 
   const defaultTab = canViewMgmtOverview ? 'overview' : canViewInsuranceRec ? 'insurance' : 'cashiers';
   const [activeTab, setActiveTab] = useState(defaultTab);
@@ -69,7 +74,7 @@ export default function FinancialOverviewPage() {
     try {
       if (activeTab === 'overview' && canViewMgmtOverview) {
         setOverview(await getManagementFinanceOverview(baseParams));
-      } else if (activeTab === 'patient_ar' && canViewMgmtOverview) {
+      } else if (activeTab === 'patient_ar' && canViewPatientAr) {
         setPatientAr(
           await getManagementPatientAr({
             ...baseParams,
@@ -92,7 +97,7 @@ export default function FinancialOverviewPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeTab, filters, arBucketFilter, insFilters, canViewMgmtOverview, canViewInsuranceRec, canViewCashierPerf]);
+  }, [activeTab, filters, arBucketFilter, insFilters, canViewMgmtOverview, canViewPatientAr, canViewInsuranceRec, canViewCashierPerf]);
 
   useEffect(() => {
     loadTabData();
@@ -105,9 +110,11 @@ export default function FinancialOverviewPage() {
 
   const tabs = [
     ...(canViewMgmtOverview ? [{ id: 'overview', label: 'Financial Overview' }] : []),
-    ...(canViewMgmtOverview ? [{ id: 'patient_ar', label: 'Patient Outstanding (AR)' }] : []),
+    ...(canViewPatientAr ? [{ id: 'patient_ar', label: 'Patient Outstanding (AR)' }] : []),
     ...(canViewInsuranceRec ? [{ id: 'insurance', label: 'Insurance Receivables' }] : []),
-    ...(canViewCashierPerf ? [{ id: 'cashiers', label: canViewMgmtOverview ? 'Cashier Performance' : 'My Cashier Performance' }] : []),
+    ...(canViewCashierPerf ? [{ id: 'cashiers', label: canViewAllCashiers ? 'Cashier Performance' : 'My Cashier Performance' }] : []),
+    ...(canViewDoctorAnalytics ? [{ id: 'doctor_analytics', label: 'Doctor Attribution' }] : []),
+    ...(canManageSavedReports ? [{ id: 'saved_reports', label: 'Saved Reports' }] : []),
   ];
 
   return (
@@ -614,8 +621,9 @@ export default function FinancialOverviewPage() {
                   <th className="py-2 text-right">Opening Cash</th>
                   <th className="py-2 text-right">Expected Cash</th>
                   <th className="py-2 text-right">Actual Cash</th>
+                  <th className="py-2 text-right">Pending / Held</th>
                   <th className="py-2 text-right">Variance</th>
-                  <th className="py-2">Status / Reviewer</th>
+                  <th className="py-2">Status / Reviewer &amp; Adjustments</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -623,25 +631,42 @@ export default function FinancialOverviewPage() {
                   <tr key={s.id}>
                     <td className="py-2 font-mono">{s.shift_no}</td>
                     <td className="py-2 font-medium">{s.cashier_name}</td>
-                    <td className="py-2 text-right">{formatRwf(s.opening_cash)}</td>
+                    <td className="py-2 text-right">{formatRwf(s.opening_balance ?? s.opening_cash)}</td>
                     <td className="py-2 text-right">{formatRwf(s.expected_cash_closing)}</td>
                     <td className="py-2 text-right">{s.actual_cash_closing !== null ? formatRwf(s.actual_cash_closing) : '—'}</td>
+                    <td className="py-2 text-right">
+                      <span className={Number(s.total_pending_approval || 0) > 0 ? 'font-semibold text-amber-700' : 'text-slate-400'}>
+                        {formatRwf(s.total_pending_approval || 0)}
+                      </span>
+                      {Number(s.total_rejected_held || 0) > 0 && (
+                        <div className="text-[11px] font-semibold text-rose-700">Held: {formatRwf(s.total_rejected_held)}</div>
+                      )}
+                    </td>
                     <td className={`py-2 text-right font-semibold ${Number(s.variance_amount || 0) !== 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
                       {s.variance_amount !== null ? formatRwf(s.variance_amount) : '—'}
                     </td>
-                    <td className="py-2 uppercase">
-                      {s.status} {s.reviewed_by_name ? `· ${s.reviewed_by_name}` : ''}
+                    <td className="py-2">
+                      <span className="uppercase">{s.status}</span> {s.reviewed_by_name ? `· ${s.reviewed_by_name}` : ''}
+                      {Number(s.post_closure_adjustment_count || 0) > 0 && (
+                        <div className="text-[11px] text-indigo-700">Post-closure adj: {s.post_closure_adjustment_count}</div>
+                      )}
+                      {Boolean(Number(s.exceptional_signoff) === 1 || s.exceptional_signoff === true) && (
+                        <div className="text-[11px] text-amber-800">Exceptional: {s.exceptional_signoff_reason || 'Documented'}</div>
+                      )}
                     </td>
                   </tr>
                 ))}
                 {(cashierPerf.shifts || []).length === 0 && (
-                  <tr><td colSpan={7} className="py-6 text-center text-slate-400">No cashier shifts recorded in period.</td></tr>
+                  <tr><td colSpan={8} className="py-6 text-center text-slate-400">No cashier shifts recorded in period.</td></tr>
                 )}
               </tbody>
             </table>
           </div>
         </div>
       )}
+
+      {activeTab === 'doctor_analytics' && <DoctorAttributionPanel user={user} filters={filters} />}
+      {activeTab === 'saved_reports' && <SavedReportsPanel user={user} filters={filters} />}
     </div>
   );
 }

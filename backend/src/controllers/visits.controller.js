@@ -269,8 +269,10 @@ async function openVisit(req, res, next) {
     // Stage 3 Closure: Payment gates are mandatory on every newly opened visit; staff cannot disable via API.
     const paymentGateEnforced = true;
 
+    const facilityId = parsePositiveInt(body.facility_id) || parsePositiveInt(req.user?.facility_id) || null;
     const visit = await visitsService.openVisit({
       patientId,
+      facilityId,
       departmentId,
       visitType,
       visitSource,

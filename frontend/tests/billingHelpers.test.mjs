@@ -3,19 +3,34 @@ import assert from 'node:assert/strict';
 import {
   REFUND_REQUEST_STATUS_BADGES,
   canDirectorApproveRefundRequest,
+  canApprovePayment,
   extractPaginationProps,
   generatePaymentRequestId,
   getClaimStatusBadgeProps,
   getInvoiceStatusBadgeProps,
+  getPaymentApprovalBadgeProps,
   validatePaymentForm,
   validateReasonInput,
 } from '../src/utils/billingHelpers.js';
 
 describe('billingHelpers — Billing, Payment & Claims validation utilities', () => {
-  it('validates positive payments against payable balances and insurance claim requirement', () => {
-    const okCash = validatePaymentForm({ amount: 2500, maxPayable: 5000, method: 'cash', payment_type: 'patient' });
+  it('validates positive payments against payable balances, cash full-payment rule, and insurance claim requirement', () => {
+    const partialCashBlocked = validatePaymentForm({ amount: 2500, maxPayable: 5000, method: 'cash', payment_type: 'patient', payer_type: 'self_pay' });
+    assert.equal(partialCashBlocked.valid, false);
+
+    const arrangedPartialOk = validatePaymentForm({
+      amount: 2500,
+      maxPayable: 5000,
+      method: 'cash',
+      payment_type: 'patient',
+      payer_type: 'self_pay',
+      has_approved_arrangement: true,
+    });
+    assert.equal(arrangedPartialOk.valid, true);
+
+    const okCash = validatePaymentForm({ amount: 5000, maxPayable: 5000, method: 'cash', payment_type: 'patient', payer_type: 'self_pay' });
     assert.equal(okCash.valid, true);
-    assert.equal(okCash.amount, 2500);
+    assert.equal(okCash.amount, 5000);
 
     const overPay = validatePaymentForm({ amount: 6000, maxPayable: 5000, method: 'cash', payment_type: 'patient' });
     assert.equal(overPay.valid, false);
@@ -76,5 +91,9 @@ describe('billingHelpers — Billing, Payment & Claims validation utilities', ()
     assert.equal(canDirectorApproveRefundRequest({ id: 9, roles: ['director_of_finance'], permissions: ['finance.approve'] }, { ...req, status: 'approved' }), false);
     assert.equal(REFUND_REQUEST_STATUS_BADGES.pending_approval.tone, 'amber');
     assert.equal(REFUND_REQUEST_STATUS_BADGES.executed.tone, 'emerald');
+    assert.equal(canApprovePayment({ approval_status: 'pending_approval', received_by: 5 }, { id: 5 }), false);
+    assert.equal(canApprovePayment({ approval_status: 'pending_approval', received_by: 5 }, { id: 9 }), true);
+    assert.equal(getPaymentApprovalBadgeProps('pending_approval').tone, 'amber');
+    assert.equal(getPaymentApprovalBadgeProps('approved').tone, 'emerald');
   });
 });

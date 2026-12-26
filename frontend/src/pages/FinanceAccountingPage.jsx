@@ -4,13 +4,25 @@ import { hasPermission, hasAnyPermission } from '../utils/permissions';
 import * as financeService from '../services/financeService';
 import * as billingService from '../services/billingService';
 import PaymentGateBadge from '../components/common/PaymentGateBadge';
+import {
+  CashFlowPanel,
+  SettlementReconPanel,
+  FinancialNotesPanel,
+  AccountingPeriodsPanel,
+} from '../components/finance/Stage4cAccountingPanels';
+import { Stage4fSubledgerPanel } from '../components/finance/Stage4fSubledgerPanels';
 
 const TABS = [
   { id: 'gl', label: 'General Ledger & COA' },
   { id: 'expenses', label: 'Expenses & Income' },
   { id: 'ap', label: 'Accounts Payable' },
+  { id: 'subledgers', label: 'Assets, Inventory & Loans' },
   { id: 'bank', label: 'Bank Reconciliation' },
+  { id: 'settlements', label: 'MoMo / Gateway / Insurer Recon' },
   { id: 'reports', label: 'Statements & Aging' },
+  { id: 'cashflow', label: 'Cash Flow Statement' },
+  { id: 'notes', label: 'Financial Notes' },
+  { id: 'periods', label: 'Accounting Periods' },
   { id: 'tariffs', label: 'Tariff Governance' },
   { id: 'gates', label: 'Payment Gates & Emergencies' },
 ];
@@ -1210,6 +1222,12 @@ export default function FinanceAccountingPage() {
           </div>
         </div>
       )}
+
+      {activeTab === 'cashflow' && <CashFlowPanel user={user} />}
+      {activeTab === 'settlements' && <SettlementReconPanel user={user} />}
+      {activeTab === 'notes' && <FinancialNotesPanel user={user} />}
+      {activeTab === 'periods' && <AccountingPeriodsPanel user={user} />}
+      {activeTab === 'subledgers' && <Stage4fSubledgerPanel user={user} />}
 
       {/* Expense Payment Modal */}
       {expPayModal?.expense && (

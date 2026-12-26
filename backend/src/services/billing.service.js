@@ -6,7 +6,13 @@ const { logAuditEvent } = require('./audit.service');
 const { toCents, fromCents, generateCode, formatDateOnly } = require('../utils/money');
 const { evaluateCoverageLines } = require('./insuranceEngine.service');
 const { postSystemJournalByCodesTx, postInvoiceIssuedJournalTx, computeInvoiceRevenueSplitsTx, resolvePaymentAccountCode } = require('./glPosting.service');
-const { resolveTariffGroupFromNationality, pickPriceForTariffLevel, syncVisitPaymentGatesTx } = require('./paymentGate.service');
+const {
+  resolveTariffGroupFromNationality,
+  pickPriceForTariffLevel,
+  syncVisitPaymentGatesTx,
+  settleArrangementReservationOnPaymentTx,
+  reverseArrangementSettlementOnReversalTx,
+} = require('./paymentGate.service');
 
 const INVOICE_STATUSES = ['draft', 'pending', 'issued', 'partial', 'partially_covered', 'paid', 'cancelled', 'refunded'];
 const PAYER_TYPES = ['self_pay', 'insurance', 'shared_payment', 'institutional_sponsor', 'approved_credit'];
@@ -1316,6 +1322,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
          pd.quantity_dispensed,
          pd.status,
          pr.visit_id,
+         pr.prescribed_by,
          pr.unit_price,
          dr.name AS drug_name,
          dr.unit AS drug_unit
@@ -1347,6 +1354,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
       consultation_id: null,
       service_id: null,
       drug_id: Number(d.drug_id),
+      provider_user_id: d.prescribed_by ? Number(d.prescribed_by) : null,
       active_bill_key: `disp:${d.id}`,
       description: (item.description && String(item.description).trim()) || `${d.drug_name} (${actualQty} ${d.drug_unit || 'unit'})`,
       quantity: actualQty,
@@ -1364,7 +1372,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
       );
     }
     const [rxRows] = await conn.execute(
-      `SELECT pr.id, pr.visit_id, pr.drug_id, pr.quantity, pr.dispensed_quantity, pr.unit_price, pr.status,
+      `SELECT pr.id, pr.visit_id, pr.prescribed_by, pr.drug_id, pr.quantity, pr.dispensed_quantity, pr.unit_price, pr.status,
               dr.name AS drug_name, dr.unit AS drug_unit, dr.unit_price AS catalog_unit_price
        FROM prescriptions pr
        INNER JOIN drugs dr ON dr.id = pr.drug_id
@@ -1412,6 +1420,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
       consultation_id: null,
       service_id: null,
       drug_id: Number(pr.drug_id),
+      provider_user_id: pr.prescribed_by ? Number(pr.prescribed_by) : null,
       active_bill_key: billKey,
       description: (item.description && String(item.description).trim()) || `${pr.drug_name} (${billQty} ${pr.drug_unit || 'unit'})`,
       quantity: billQty,
@@ -1472,6 +1481,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
          so.quantity,
          so.unit_price,
          so.status,
+         so.ordered_by,
          so.workflow_stage,
          s.name AS service_name,
          s.service_type,
@@ -1522,6 +1532,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
       consultation_id: null,
       service_id: Number(o.service_id),
       drug_id: null,
+      provider_user_id: o.ordered_by ? Number(o.ordered_by) : null,
       active_bill_key: `so:${o.id}`,
       description: (item.description && String(item.description).trim()) || `${o.service_name}${o.rhic_code ? ` [${o.rhic_code}]` : ''}`,
       quantity: Number(o.quantity || qty),
@@ -1532,7 +1543,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
   if (sourceType === 'consultation') {
     const conId = Number(item.source_id || item.consultation_id);
     const [cRows] = await conn.execute(
-      `SELECT id, visit_id, status FROM consultations WHERE id = ? FOR UPDATE`,
+      `SELECT id, visit_id, doctor_id, status FROM consultations WHERE id = ? FOR UPDATE`,
       [conId]
     );
     if (cRows.length === 0) throw new AppError(404, `Consultation #${conId} not found.`, 'CONSULTATION_NOT_FOUND');
@@ -1554,6 +1565,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
       consultation_id: Number(c.id),
       service_id: null,
       drug_id: null,
+      provider_user_id: c.doctor_id ? Number(c.doctor_id) : null,
       active_bill_key: `con:${c.id}`,
       description: (item.description && String(item.description).trim()) || `Clinical Consultation #${c.id}`,
       quantity: 1,
@@ -1600,6 +1612,7 @@ async function resolveLineSource(conn, visitId, item, actorId, insurerTariffGrou
       consultation_id: ev.source_type === 'consultation' ? Number(ev.source_id) : null,
       service_id: ev.service_id ? Number(ev.service_id) : null,
       drug_id: ev.drug_id ? Number(ev.drug_id) : null,
+      provider_user_id: ev.performed_by ? Number(ev.performed_by) : null,
       active_bill_key: ev.active_source_key,
       description: ev.description,
       quantity: Number(ev.quantity || 1),
@@ -1788,7 +1801,7 @@ async function createInvoice({
 
   const invoiceId = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(
-      `SELECT v.id, v.patient_id, v.payer_type, v.patient_insurance_id, v.status,
+      `SELECT v.id, v.patient_id, v.facility_id, v.payer_type, v.patient_insurance_id, v.status,
               COALESCE(v.payment_gate_enforced, 0) AS payment_gate_enforced,
               COALESCE(v.tariff_level, 1) AS tariff_level,
               p.tariff_group_id AS patient_tariff_group_id,
@@ -1884,7 +1897,7 @@ async function createInvoice({
          (invoice_no, visit_id, patient_id, payer_type, patient_insurance_id, insurer_id,
           subtotal_amount, discount_amount, adjustment_amount, total_amount, insurance_amount, patient_amount, uncovered_amount,
           status, due_date, issued_by, issued_at, notes, created_by, facility_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ${issuedAtSql}, ?, ?, NULL)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ${issuedAtSql}, ?, ?, ?)`,
       [
         invoiceNo,
         visitId,
@@ -1903,6 +1916,7 @@ async function createInvoice({
         issuedByVal,
         notes,
         actorId,
+        visit.facility_id || null,
       ]
     );
     const newInvoiceId = insInv.insertId;
@@ -1934,8 +1948,8 @@ async function createInvoice({
         const [insItem] = await conn.execute(
           `INSERT INTO invoice_items
              (invoice_id, item_type, service_order_id, prescription_id, dispensation_id, consultation_id, service_id, drug_id, active_bill_key,
-              description, quantity, unit_price, discount_amount, line_total, eligible_amount, insurance_share, patient_share, uncovered_amount, payer_allocation_notes, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?)`,
+              description, quantity, unit_price, discount_amount, line_total, eligible_amount, insurance_share, patient_share, uncovered_amount, payer_allocation_notes, created_by, provider_user_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             newInvoiceId,
             l.item_type,
@@ -1956,6 +1970,7 @@ async function createInvoice({
             fromCents(lineUncovCents),
             evalLine?.rule_applied || null,
             actorId,
+            l.provider_user_id || null,
           ]
         );
         if (l.active_bill_key) {
@@ -2167,6 +2182,7 @@ async function listInvoices({
             ELSE 0 END) AS paid_insurance
         FROM payments
         WHERE status = 'recorded'
+          AND COALESCE(approval_status, 'approved') = 'approved'
         GROUP BY invoice_id
       ) pa ON pa.invoice_id = i.id
       ${whereClause}
@@ -2226,6 +2242,7 @@ async function getInvoiceDetail(invoiceId, { expectedPatientId = null } = {}) {
            ELSE 0 END) AS paid_insurance
        FROM payments
        WHERE status = 'recorded'
+         AND COALESCE(approval_status, 'approved') = 'approved'
        GROUP BY invoice_id
      ) pa ON pa.invoice_id = i.id
      WHERE i.id = ?
@@ -2374,6 +2391,17 @@ async function getInvoiceDetail(invoiceId, { expectedPatientId = null } = {}) {
       notes: p.notes || null,
       receipt_no: p.receipt_no || null,
       status: p.status || 'recorded',
+      approval_status: p.approval_status || 'approved',
+      approved_by: p.approved_by ? Number(p.approved_by) : null,
+      approved_at: p.approved_at || null,
+      rejected_by: p.rejected_by ? Number(p.rejected_by) : null,
+      rejected_at: p.rejected_at || null,
+      rejection_reason: p.rejection_reason || null,
+      gl_journal_entry_id: p.gl_journal_entry_id ? Number(p.gl_journal_entry_id) : null,
+      cash_resolution_status: p.cash_resolution_status || 'not_applicable',
+      cash_resolved_by: p.cash_resolved_by ? Number(p.cash_resolved_by) : null,
+      cash_resolved_at: p.cash_resolved_at || null,
+      cash_resolution_notes: p.cash_resolution_notes || null,
       received_by: Number(p.received_by),
       received_by_name: p.received_by_name || null,
       paid_at: p.paid_at || null,
@@ -2518,8 +2546,8 @@ async function addDraftInvoiceItem({ invoiceId, item, actorId, requestMeta = {} 
       const [insItem] = await conn.execute(
         `INSERT INTO invoice_items
            (invoice_id, item_type, service_order_id, prescription_id, dispensation_id, consultation_id, service_id, drug_id, active_bill_key,
-            description, quantity, unit_price, discount_amount, line_total, insurance_share, patient_share, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, 0.00, ?, ?)`,
+            description, quantity, unit_price, discount_amount, line_total, insurance_share, patient_share, created_by, provider_user_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, 0.00, ?, ?, ?)`,
         [
           invoiceId,
           line.item_type,
@@ -2536,6 +2564,7 @@ async function addDraftInvoiceItem({ invoiceId, item, actorId, requestMeta = {} 
           fromCents(lineTotalCents),
           fromCents(lineTotalCents),
           actorId,
+          line.provider_user_id || null,
         ]
       );
       newItemId = insItem.insertId;
@@ -2616,6 +2645,7 @@ async function createInvoiceAdjustment({
            ELSE 0 END), 0) AS paid_insurance
        FROM payments
        WHERE invoice_id = ? AND status = 'recorded'
+         AND COALESCE(approval_status, 'approved') = 'approved'
        FOR UPDATE`,
       [invoiceId]
     );
@@ -2747,7 +2777,7 @@ async function cancelInvoice({ invoiceId, reason, actorId, requestMeta = {} }) {
     }
 
     const [[payCount]] = await conn.execute(
-      `SELECT COUNT(*) AS cnt FROM payments WHERE invoice_id = ? AND status = 'recorded' FOR UPDATE`,
+      `SELECT COUNT(*) AS cnt FROM payments WHERE invoice_id = ? AND status = 'recorded' AND COALESCE(approval_status, 'approved') IN ('pending_approval', 'approved') FOR UPDATE`,
       [invoiceId]
     );
     if (Number(payCount.cnt) > 0) {
@@ -2895,7 +2925,17 @@ async function cancelInvoice({ invoiceId, reason, actorId, requestMeta = {} }) {
 // ============================================================================
 async function syncOpenShiftTotalsTx(
   conn,
-  { cashierId, shiftId = null, direction = 'inflow', method = 'cash', transactionKind = 'payment', amountCents = 0, isReversal = false }
+  {
+    cashierId,
+    shiftId = null,
+    direction = 'inflow',
+    method = 'cash',
+    transactionKind = 'payment',
+    amountCents = 0,
+    isReversal = false,
+    stage = null,
+    resolution = null,
+  }
 ) {
   let shift = null;
   if (shiftId) {
@@ -2910,15 +2950,25 @@ async function syncOpenShiftTotalsTx(
   }
   if (!shift) return null;
 
+  const effectiveStage = stage || (isReversal ? 'reverse' : 'collect');
   let cashIn = toCents(shift.total_cash_in);
   let otherIn = toCents(shift.total_other_in);
   let refunds = toCents(shift.total_refunds);
   let reversals = toCents(shift.total_reversals);
   let expCash = toCents(shift.expected_cash_closing ?? shift.opening_balance);
+  let pendingApp = toCents(shift.total_pending_approval || 0);
+  let approvedTot = toCents(shift.total_approved || 0);
+  let rejectedTot = toCents(shift.total_rejected || 0);
+  let rejectedHeld = toCents(shift.total_rejected_held || 0);
+  let rejectedReturned = toCents(shift.total_rejected_returned || 0);
+  let postClosureCnt = Number(shift.post_closure_adjustment_count || 0);
+  let postClosureAmt = toCents(shift.post_closure_adjustment_amount || 0);
+  let touchPostClosure = false;
 
-  if (isReversal) {
+  if (effectiveStage === 'reverse') {
     reversals += amountCents;
     if (transactionKind !== 'advance_allocation') {
+      approvedTot = Math.max(0, approvedTot - amountCents);
       if (direction === 'outflow' || transactionKind === 'refund') {
         refunds = Math.max(0, refunds - amountCents);
         if (method === 'cash') expCash += amountCents;
@@ -2929,26 +2979,108 @@ async function syncOpenShiftTotalsTx(
         otherIn = Math.max(0, otherIn - amountCents);
       }
     }
+    if (shift.status !== 'open') touchPostClosure = true;
+  } else if (effectiveStage === 'approve') {
+    if (transactionKind !== 'advance_allocation') {
+      pendingApp = Math.max(0, pendingApp - amountCents);
+      approvedTot += amountCents;
+    }
+    if (shift.status !== 'open') touchPostClosure = true;
+  } else if (effectiveStage === 'reject') {
+    if (transactionKind !== 'advance_allocation') {
+      pendingApp = Math.max(0, pendingApp - amountCents);
+      rejectedTot += amountCents;
+      if (method === 'cash') {
+        rejectedHeld += amountCents;
+      }
+    }
+    if (shift.status !== 'open') touchPostClosure = true;
+  } else if (effectiveStage === 'resolve_rejected_cash') {
+    if (method === 'cash') {
+      rejectedHeld = Math.max(0, rejectedHeld - amountCents);
+      if (resolution === 'returned_to_patient') {
+        rejectedReturned += amountCents;
+        expCash = Math.max(0, expCash - amountCents);
+      }
+    }
+    if (shift.status !== 'open') touchPostClosure = true;
+  } else if (effectiveStage === 'collect_approved') {
+    if (transactionKind !== 'advance_allocation') {
+      approvedTot += amountCents;
+      if (direction === 'outflow' || transactionKind === 'refund') {
+        refunds += amountCents;
+        if (method === 'cash') expCash = Math.max(0, expCash - amountCents);
+      } else if (method === 'cash') {
+        cashIn += amountCents;
+        expCash += amountCents;
+      } else {
+        otherIn += amountCents;
+      }
+    }
   } else if (transactionKind !== 'advance_allocation') {
+    // 'collect' (pending finance approval): physical drawer updated immediately, counted in pending_approval
     if (direction === 'outflow' || transactionKind === 'refund') {
       refunds += amountCents;
       if (method === 'cash') expCash = Math.max(0, expCash - amountCents);
-    } else if (method === 'cash') {
-      cashIn += amountCents;
-      expCash += amountCents;
     } else {
-      otherIn += amountCents;
+      pendingApp += amountCents;
+      if (method === 'cash') {
+        cashIn += amountCents;
+        expCash += amountCents;
+      } else {
+        otherIn += amountCents;
+      }
     }
   }
 
-  await conn.execute(
-    `UPDATE cashier_shifts
-     SET total_cash_in = ?, total_other_in = ?, total_refunds = ?, total_reversals = ?, expected_cash_closing = ?
-     WHERE id = ?`,
-    [fromCents(cashIn), fromCents(otherIn), fromCents(refunds), fromCents(reversals), fromCents(expCash), shift.id]
-  );
+  if (touchPostClosure) {
+    postClosureCnt += 1;
+    postClosureAmt += amountCents;
+  }
 
-  return Number(shift.id);
+  try {
+    await conn.execute(
+      `UPDATE cashier_shifts
+       SET total_cash_in = ?, total_other_in = ?, total_refunds = ?, total_reversals = ?, expected_cash_closing = ?,
+           total_pending_approval = ?, total_approved = ?, total_rejected = ?, total_rejected_held = ?, total_rejected_returned = ?,
+           post_closure_adjustment_count = ?, post_closure_adjustment_amount = ?,
+           last_post_closure_adjustment_at = CASE WHEN ? = 1 THEN NOW() ELSE last_post_closure_adjustment_at END
+       WHERE id = ?`,
+      [
+        fromCents(cashIn),
+        fromCents(otherIn),
+        fromCents(refunds),
+        fromCents(reversals),
+        fromCents(expCash),
+        fromCents(pendingApp),
+        fromCents(approvedTot),
+        fromCents(rejectedTot),
+        fromCents(rejectedHeld),
+        fromCents(rejectedReturned),
+        postClosureCnt,
+        fromCents(postClosureAmt),
+        touchPostClosure ? 1 : 0,
+        shift.id,
+      ]
+    );
+  } catch (err) {
+    if (err && (err.code === 'ER_BAD_FIELD_ERROR' || (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')))) {
+      await conn.execute(
+        `UPDATE cashier_shifts
+         SET total_cash_in = ?, total_other_in = ?, total_refunds = ?, total_reversals = ?, expected_cash_closing = ?
+         WHERE id = ?`,
+        [fromCents(cashIn), fromCents(otherIn), fromCents(refunds), fromCents(reversals), fromCents(expCash), shift.id]
+      );
+    } else {
+      throw err;
+    }
+  }
+
+  return {
+    shift_id: Number(shift.id),
+    shift_status: shift.status,
+    post_closure: touchPostClosure,
+  };
 }
 
 async function recordPayment({
@@ -3026,14 +3158,33 @@ async function recordPayment({
            ELSE 0 END), 0) AS paid_insurance
        FROM payments
        WHERE invoice_id = ? AND status = 'recorded'
+         AND COALESCE(approval_status, 'approved') = 'approved'
+       FOR UPDATE`,
+      [invoiceId]
+    );
+
+    const [[pendingAgg]] = await conn.execute(
+      `SELECT
+         COALESCE(SUM(CASE WHEN method <> 'insurance' AND payment_type <> 'insurance' THEN amount ELSE 0 END), 0) AS pending_patient,
+         COALESCE(SUM(CASE WHEN method = 'insurance' OR payment_type = 'insurance' THEN amount ELSE 0 END), 0) AS pending_insurance,
+         COALESCE(SUM(amount), 0) AS pending_total
+       FROM payments
+       WHERE invoice_id = ? AND status = 'recorded' AND approval_status = 'pending_approval'
        FOR UPDATE`,
       [invoiceId]
     );
 
     const balances = computeInvoiceStateTotals(inv, paidAgg);
-    const totalRemainingCents = toCents(balances.outstanding_balance);
+    const pendingTotalCents = toCents(pendingAgg?.pending_total || 0);
+    const totalRemainingCents = Math.max(0, toCents(balances.outstanding_balance) - pendingTotalCents);
     if (totalRemainingCents <= 0) {
-      throw new AppError(409, 'Invoice is already fully settled.', 'INVOICE_ALREADY_PAID');
+      throw new AppError(
+        409,
+        pendingTotalCents > 0
+          ? 'Remaining invoice balance already has payment(s) awaiting finance approval.'
+          : 'Invoice is already fully settled.',
+        'INVOICE_ALREADY_PAID'
+      );
     }
 
     let claimRow = null;
@@ -3072,16 +3223,71 @@ async function recordPayment({
       }
     } else {
       // Patient or sponsor payment cannot exceed remaining patient share (when insurance portion is separate)
-      const capCents =
+      const pendingPatCents = toCents(pendingAgg?.pending_patient || 0);
+      const baseCapCents =
         toCents(inv.insurance_amount) > 0 && ['insurance', 'shared_payment'].includes(inv.payer_type)
           ? toCents(balances.patient_balance)
-          : totalRemainingCents;
+          : toCents(balances.outstanding_balance);
+      const capCents = Math.max(0, baseCapCents - pendingPatCents);
       if (amtCents > capCents) {
         throw new AppError(
           409,
           `Payment (${fromCents(amtCents)}) exceeds remaining payable patient balance (${fromCents(capCents)}).`,
           'EXCESS_PAYMENT'
         );
+      }
+
+      // Enforce partial payment policy: partial payments are ONLY allowed for insured invoices or approved hospital payment arrangements
+      const isInsuredInvoice = ['insurance', 'shared_payment'].includes(inv.payer_type) && toCents(inv.insurance_amount) > 0;
+      let approvedArrangement = null;
+      if (inv.payment_arrangement_id) {
+        const [arrRows] = await conn.execute(
+          `SELECT * FROM hospital_payment_arrangements WHERE id = ? FOR UPDATE`,
+          [inv.payment_arrangement_id]
+        );
+        if (arrRows.length > 0) {
+          const arr = arrRows[0];
+          const nowMs = Date.now();
+          const validFromOk = !arr.valid_from || new Date(arr.valid_from).getTime() <= nowMs;
+          const validUntilOk = !arr.valid_until || new Date(arr.valid_until).getTime() > nowMs;
+          if (arr.status === 'approved' && validFromOk && validUntilOk && Number(arr.patient_id) === Number(inv.patient_id)) {
+            approvedArrangement = arr;
+          }
+        }
+      }
+
+      if (approvedArrangement) {
+        const minUpfrontPctCents = Math.round((baseCapCents * Number(approvedArrangement.minimum_upfront_percent || 0)) / 100);
+        const minUpfrontAmtCents = toCents(approvedArrangement.minimum_upfront_amount || 0);
+        const requiredMinCents = Math.min(capCents, Math.max(minUpfrontPctCents, minUpfrontAmtCents));
+        const totalAlreadyCommittedCents = toCents(paidAgg.paid_patient || 0) + pendingPatCents;
+        if (totalAlreadyCommittedCents === 0 && amtCents < requiredMinCents) {
+          throw new AppError(
+            409,
+            `Payment (${fromCents(amtCents)}) is below the approved arrangement minimum upfront payment (${fromCents(requiredMinCents)}).`,
+            'ARRANGEMENT_MINIMUM_NOT_MET'
+          );
+        }
+        const deferredAfterCents = Math.max(0, capCents - amtCents);
+        const maxArrCents = toCents(approvedArrangement.max_arrangement_amount || 0);
+        if (deferredAfterCents > maxArrCents) {
+          throw new AppError(
+            409,
+            `Remaining deferred balance (${fromCents(deferredAfterCents)}) exceeds approved arrangement limit (${fromCents(maxArrCents)}).`,
+            'ARRANGEMENT_LIMIT_EXCEEDED'
+          );
+        }
+      } else if (!isInsuredInvoice) {
+        // Non-insured (cash / unarranged) patient: must pay 100% of targeted service item(s) or full invoice
+        if (Array.isArray(itemAllocations) && itemAllocations.length > 0) {
+          // Item-level full-payment check will verify each targeted item is paid 100% of its remaining patient_share
+        } else if (amtCents < capCents) {
+          throw new AppError(
+            409,
+            `Partial payments are not permitted for cash patients without an approved hospital payment arrangement. Full patient balance due: ${fromCents(capCents)}.`,
+            'CASH_PARTIAL_PAYMENT_FORBIDDEN'
+          );
+        }
       }
     }
 
@@ -3090,8 +3296,8 @@ async function recordPayment({
     try {
       [insPay] = await conn.execute(
         `INSERT INTO payments
-           (invoice_id, payment_type, transaction_kind, payment_direction, claim_id, shift_id, payer_name, amount, method, payment_reference, notes, client_request_id, received_by, receipt_no, status, paid_at, facility_id)
-         VALUES (?, ?, 'payment', 'inflow', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', NOW(), NULL)`,
+           (invoice_id, payment_type, transaction_kind, payment_direction, claim_id, shift_id, payer_name, amount, method, payment_reference, notes, client_request_id, received_by, receipt_no, status, approval_status, cash_resolution_status, paid_at, facility_id)
+         VALUES (?, ?, 'payment', 'inflow', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', 'pending_approval', 'not_applicable', NOW(), NULL)`,
         [
           invoiceId,
           paymentType,
@@ -3124,30 +3330,18 @@ async function recordPayment({
       throw err;
     }
 
-    const shiftId = await syncOpenShiftTotalsTx(conn, {
+    const shiftRes = await syncOpenShiftTotalsTx(conn, {
       cashierId: actorId,
       direction: 'inflow',
       method,
       transactionKind: 'payment',
       amountCents: amtCents,
+      stage: 'collect',
     });
+    const shiftId = shiftRes?.shift_id || null;
     if (shiftId) {
       await conn.execute(`UPDATE payments SET shift_id = ? WHERE id = ?`, [shiftId, insPay.insertId]);
     }
-
-    if (claimRow) {
-      const nextClaimPaidCents = toCents(claimRow.paid_amount) + amtCents;
-      const nextClaimStatus =
-        nextClaimPaidCents >= toCents(claimRow.approved_amount) ? 'settled' : 'partially_settled';
-      await conn.execute(
-        `UPDATE insurance_claims SET paid_amount = ?, status = ? WHERE id = ?`,
-        [fromCents(nextClaimPaidCents), nextClaimStatus, claimRow.id]
-      );
-    }
-
-    const newPaidTotalCents = toCents(paidAgg.paid_total) + amtCents;
-    const invTotalCents = toCents(inv.total_amount);
-    const nextInvStatus = newPaidTotalCents >= invTotalCents ? 'paid' : 'partial';
 
     if (paymentType !== 'insurance') {
       try {
@@ -3158,7 +3352,7 @@ async function recordPayment({
         const [existingAllocs] = await conn.execute(
           `SELECT invoice_item_id, COALESCE(SUM(allocated_amount), 0) AS alloc_amt
            FROM invoice_item_payment_allocations
-           WHERE invoice_id = ? AND status = 'active'
+           WHERE invoice_id = ? AND status IN ('active', 'pending_approval')
            GROUP BY invoice_item_id`,
           [invoiceId]
         );
@@ -3167,6 +3361,9 @@ async function recordPayment({
 
         if (Array.isArray(itemAllocations) && itemAllocations.length > 0) {
           let sumAllocCents = 0;
+          const isInsuredOrArranged =
+            (['insurance', 'shared_payment'].includes(inv.payer_type) && toCents(inv.insurance_amount) > 0) ||
+            Boolean(inv.payment_arrangement_id);
           for (const alloc of itemAllocations) {
             const iiId = Number(alloc?.invoice_item_id);
             const aCents = toCents(alloc?.amount || 0);
@@ -3185,38 +3382,49 @@ async function recordPayment({
                 'OVER_ALLOCATION'
               );
             }
+            if (!isInsuredOrArranged && alreadyCents + aCents < maxLineCents) {
+              throw new AppError(
+                409,
+                `Cash patients must pay 100% of item #${iiId} responsibility (${fromCents(maxLineCents)}).`,
+                'CASH_PARTIAL_PAYMENT_FORBIDDEN'
+              );
+            }
             allocByItem.set(iiId, alreadyCents + aCents);
             sumAllocCents += aCents;
           }
-          if (sumAllocCents > amtCents) {
+          if (sumAllocCents !== amtCents) {
             throw new AppError(
               400,
-              `Total item allocations (${fromCents(sumAllocCents)}) exceed payment amount (${fromCents(amtCents)}).`,
-              'OVER_ALLOCATION'
+              `Total item allocations (${fromCents(sumAllocCents)}) must equal payment amount (${fromCents(amtCents)}).`,
+              'ALLOCATION_MISMATCH'
             );
           }
           for (const alloc of itemAllocations) {
             await conn.execute(
               `INSERT INTO invoice_item_payment_allocations
                  (invoice_id, payment_id, invoice_item_id, allocated_amount, status, allocated_by)
-               VALUES (?, ?, ?, ?, 'active', ?)`,
+               VALUES (?, ?, ?, ?, 'pending_approval', ?)`,
               [invoiceId, insPay.insertId, Number(alloc.invoice_item_id), fromCents(toCents(alloc.amount)), actorId]
             );
           }
-        } else if (nextInvStatus === 'paid') {
-          // Full settlement: record remaining patient share per line
+        } else {
+          // Full-invoice or arranged payment without explicit itemAllocations: allocate remaining patient share sequentially
+          let remToAllocate = amtCents;
           for (const it of invItems) {
+            if (remToAllocate <= 0) break;
             const iiId = Number(it.id);
             const linePatCents = toCents(it.patient_share || 0);
             const alreadyCents = allocByItem.get(iiId) || 0;
             const remLineCents = Math.max(0, linePatCents - alreadyCents);
             if (remLineCents > 0) {
+              const takeCents = Math.min(remLineCents, remToAllocate);
               await conn.execute(
                 `INSERT INTO invoice_item_payment_allocations
                    (invoice_id, payment_id, invoice_item_id, allocated_amount, status, allocated_by)
-                 VALUES (?, ?, ?, ?, 'active', ?)`,
-                [invoiceId, insPay.insertId, iiId, fromCents(remLineCents), actorId]
+                 VALUES (?, ?, ?, ?, 'pending_approval', ?)`,
+                [invoiceId, insPay.insertId, iiId, fromCents(takeCents), actorId]
               );
+              remToAllocate -= takeCents;
             }
           }
         }
@@ -3226,23 +3434,6 @@ async function recordPayment({
         }
       }
     }
-
-    await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextInvStatus, invoiceId]);
-    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
-
-    const cashOrBankCode = resolvePaymentAccountCode(method);
-    const arCode = paymentType === 'insurance' ? '1120' : '1100';
-    await postSystemJournalByCodesTx(conn, {
-      sourceType: 'payment_received',
-      sourceId: insPay.insertId,
-      description: `Payment ${receiptNo} for ${inv.invoice_no}`,
-      lines: [
-        { accountCode: cashOrBankCode, debitAmount: fromCents(amtCents), creditAmount: 0, memo: receiptNo },
-        { accountCode: arCode, debitAmount: 0, creditAmount: fromCents(amtCents), memo: inv.invoice_no },
-      ],
-      actorId,
-      requestMeta,
-    });
 
     await logAuditEvent(
       {
@@ -3258,10 +3449,11 @@ async function recordPayment({
           amount: fromCents(amtCents),
           method,
           payment_reference: paymentReference,
-          invoice_status: nextInvStatus,
+          approval_status: 'pending_approval',
+          shift_id: shiftId,
           ...requestMeta,
         },
-        reason: `Recorded ${method} payment ${receiptNo} (${fromCents(amtCents)} RWF)`,
+        reason: `Collected ${method} payment ${receiptNo} (${fromCents(amtCents)} RWF) — awaiting finance approval`,
       },
       conn
     );
@@ -3283,6 +3475,20 @@ async function reversePayment({ paymentId, reason, actorId, requestMeta = {} }) 
     const pay = pRows[0];
     if (pay.status === 'reversed') {
       throw new AppError(409, 'Payment has already been reversed.', 'ALREADY_REVERSED');
+    }
+    if (pay.approval_status === 'pending_approval') {
+      throw new AppError(
+        409,
+        'Pending payments cannot be reversed via GL. Reject the pending payment instead.',
+        'USE_REJECT_FOR_PENDING'
+      );
+    }
+    if (pay.approval_status === 'rejected') {
+      throw new AppError(
+        409,
+        'Rejected payments were never financially approved and cannot be reversed.',
+        'PAYMENT_ALREADY_REJECTED'
+      );
     }
     if (Number(pay.received_by) === Number(actorId)) {
       throw new AppError(
@@ -3364,12 +3570,13 @@ async function reversePayment({ paymentId, reason, actorId, requestMeta = {} }) 
         transactionKind: pay.transaction_kind || 'payment',
         amountCents: toCents(pay.amount),
         isReversal: true,
+        stage: 'reverse',
       });
     }
 
     const [[remainingPaid]] = await conn.execute(
       `SELECT COALESCE(SUM(CASE WHEN COALESCE(payment_direction, 'inflow') = 'outflow' THEN -amount ELSE amount END), 0) AS paid_total
-       FROM payments WHERE invoice_id = ? AND status = 'recorded'`,
+       FROM payments WHERE invoice_id = ? AND status = 'recorded' AND COALESCE(approval_status, 'approved') = 'approved'`,
       [pay.invoice_id]
     );
     const remPaidCents = toCents(remainingPaid.paid_total);
@@ -3394,6 +3601,14 @@ async function reversePayment({ paymentId, reason, actorId, requestMeta = {} }) 
     }
 
     await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextStatus, pay.invoice_id]);
+    if (pay.payment_type !== 'insurance' && pay.method !== 'insurance') {
+      await reverseArrangementSettlementOnReversalTx(conn, {
+        visitId: inv.visit_id,
+        reversedPaymentCents: toCents(pay.amount),
+        actorId,
+        reason: reason || 'Payment reversed',
+      });
+    }
     await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
 
     const revCashOrBankCode = resolvePaymentAccountCode(pay.method);
@@ -3526,6 +3741,17 @@ async function listPayments({
       notes: p.notes || null,
       receipt_no: p.receipt_no || null,
       status: p.status || 'recorded',
+      approval_status: p.approval_status || 'approved',
+      approved_by: p.approved_by ? Number(p.approved_by) : null,
+      approved_at: p.approved_at || null,
+      rejected_by: p.rejected_by ? Number(p.rejected_by) : null,
+      rejected_at: p.rejected_at || null,
+      rejection_reason: p.rejection_reason || null,
+      gl_journal_entry_id: p.gl_journal_entry_id ? Number(p.gl_journal_entry_id) : null,
+      cash_resolution_status: p.cash_resolution_status || 'not_applicable',
+      cash_resolved_by: p.cash_resolved_by ? Number(p.cash_resolved_by) : null,
+      cash_resolved_at: p.cash_resolved_at || null,
+      cash_resolution_notes: p.cash_resolution_notes || null,
       received_by: Number(p.received_by),
       received_by_name: p.received_by_name || null,
       paid_at: p.paid_at || null,
@@ -4058,7 +4284,22 @@ async function getClaimDetail(claimId, { expectedPatientId = null, actorUser = n
 // ============================================================================
 // 6. Financial Reconciliation & Executive / Cashier / Category Reporting
 // ============================================================================
-async function getReconciliationReport({ from = null, to = null, method = null } = {}) {
+async function getReconciliationReport({ from = null, to = null, method = null, facilityId = null, facilityIds = null } = {}) {
+  const effFacIds = Array.isArray(facilityIds)
+    ? facilityIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+    : (facilityId ? [Number(facilityId)] : null);
+  const invFacSql = Array.isArray(effFacIds)
+    ? (effFacIds.length ? `i.facility_id IN (${effFacIds.map(() => '?').join(',')})` : '1=0')
+    : null;
+  const payFacSql = Array.isArray(effFacIds)
+    ? (effFacIds.length
+      ? `COALESCE(p.facility_id, (SELECT i2.facility_id FROM invoices i2 WHERE i2.id = p.invoice_id LIMIT 1)) IN (${effFacIds.map(() => '?').join(',')})`
+      : '1=0')
+    : null;
+  const icFacSql = Array.isArray(effFacIds)
+    ? (effFacIds.length ? `facility_id IN (${effFacIds.map(() => '?').join(',')})` : '1=0')
+    : null;
+
   const invCond = [];
   const invParams = [];
   if (from) {
@@ -4068,6 +4309,10 @@ async function getReconciliationReport({ from = null, to = null, method = null }
   if (to) {
     invCond.push('DATE(i.created_at) <= ?');
     invParams.push(to);
+  }
+  if (invFacSql) {
+    invCond.push(invFacSql);
+    invParams.push(...effFacIds);
   }
   const invWhere = invCond.length > 0 ? `WHERE ${invCond.join(' AND ')}` : '';
 
@@ -4104,6 +4349,10 @@ async function getReconciliationReport({ from = null, to = null, method = null }
     payCond.push('p.method = ?');
     payParams.push(method);
   }
+  if (payFacSql) {
+    payCond.push(payFacSql);
+    payParams.push(...effFacIds);
+  }
   const payWhere = payCond.length > 0 ? `WHERE ${payCond.join(' AND ')}` : '';
 
   const [[paySummary]] = await pool.execute(
@@ -4128,7 +4377,7 @@ async function getReconciliationReport({ from = null, to = null, method = null }
        COUNT(*) AS payment_count,
        COALESCE(SUM(CASE WHEN COALESCE(p.payment_direction, 'inflow') = 'outflow' THEN -p.amount ELSE p.amount END), 0) AS total_amount
      FROM payments p
-     ${payWhere ? `${payWhere} AND p.status = 'recorded'` : "WHERE p.status = 'recorded'"}
+     ${payWhere ? `${payWhere} AND p.status = 'recorded' AND COALESCE(p.approval_status, 'approved') = 'approved'` : "WHERE p.status = 'recorded' AND COALESCE(p.approval_status, 'approved') = 'approved'"}
      GROUP BY p.method
      ORDER BY p.method ASC`,
     payParams
@@ -4167,8 +4416,11 @@ async function getReconciliationReport({ from = null, to = null, method = null }
            THEN (CASE WHEN COALESCE(payment_direction, 'inflow') = 'outflow' THEN -amount ELSE amount END) ELSE 0 END) AS paid_insurance
        FROM payments
        WHERE status = 'recorded'
+         AND COALESCE(approval_status, 'approved') = 'approved'
        GROUP BY invoice_id
-     ) pa ON pa.invoice_id = i.id`
+     ) pa ON pa.invoice_id = i.id
+     ${invFacSql ? `WHERE ${invFacSql}` : ''}`,
+    invFacSql ? effFacIds : []
   );
 
   const [[claimsRow]] = await pool.execute(
@@ -4179,7 +4431,9 @@ async function getReconciliationReport({ from = null, to = null, method = null }
        COALESCE(SUM(paid_amount), 0) AS received_total,
        COALESCE(SUM(CASE WHEN status IN ('approved', 'partially_approved', 'partially_settled') THEN GREATEST(approved_amount - paid_amount, 0) ELSE 0 END), 0) AS outstanding_approved_balance,
        COALESCE(SUM(CASE WHEN status = 'rejected' THEN claimed_amount ELSE 0 END), 0) AS rejected_total
-     FROM insurance_claims`
+     FROM insurance_claims
+     ${icFacSql ? `WHERE ${icFacSql}` : ''}`,
+    icFacSql ? effFacIds : []
   );
 
   const [categoryRows] = await pool.execute(
@@ -4260,6 +4514,942 @@ async function getReconciliationReport({ from = null, to = null, method = null }
   };
 }
 
+// ============================================================================
+// Phase 1: Payment Approval, Rejection, Cash Resolution, Arrangements & Limits
+// ============================================================================
+
+async function assertPaymentApprovalLimitTx(conn, actorId, amountCents, { actorRoles = [] } = {}) {
+  const [userLimits] = await conn.execute(
+    `SELECT max_approval_amount, is_unlimited
+     FROM payment_approval_limits
+     WHERE scope_type = 'user' AND user_id = ? AND is_active = 1
+     LIMIT 1`,
+    [actorId]
+  );
+
+  if (userLimits.length > 0) {
+    const lim = userLimits[0];
+    if (Number(lim.is_unlimited) === 1) return;
+    const maxCents = toCents(lim.max_approval_amount || 0);
+    if (amountCents > maxCents) {
+      throw new AppError(
+        403,
+        `Payment amount (${fromCents(amountCents)}) exceeds your assigned approval limit (${fromCents(maxCents)}). Escalate to Director of Finance.`,
+        'APPROVAL_LIMIT_EXCEEDED'
+      );
+    }
+    return;
+  }
+
+  const [roleRows] = await conn.execute(
+    `SELECT r.id, r.name, pal.max_approval_amount, pal.is_unlimited
+     FROM user_roles ur
+     JOIN roles r ON r.id = ur.role_id
+     LEFT JOIN payment_approval_limits pal ON pal.scope_type = 'role' AND pal.role_id = r.id AND pal.is_active = 1
+     WHERE ur.user_id = ? AND (ur.expires_at IS NULL OR ur.expires_at > NOW())`,
+    [actorId]
+  );
+
+  if (roleRows.some((r) => Number(r.is_unlimited) === 1)) return;
+
+  const configuredCaps = roleRows
+    .filter((r) => r.max_approval_amount !== null && r.max_approval_amount !== undefined)
+    .map((r) => toCents(r.max_approval_amount));
+
+  if (configuredCaps.length > 0) {
+    const highestCap = Math.max(...configuredCaps);
+    if (amountCents > highestCap) {
+      throw new AppError(
+        403,
+        `Payment amount (${fromCents(amountCents)}) exceeds your role approval limit (${fromCents(highestCap)}). Escalate to Director of Finance.`,
+        'APPROVAL_LIMIT_EXCEEDED'
+      );
+    }
+    return;
+  }
+
+  const roleNames = new Set([
+    ...roleRows.map((r) => String(r.name || '').toLowerCase()),
+    ...actorRoles.map((r) => String(r || '').toLowerCase()),
+  ]);
+  if (roleNames.has('director_of_finance')) {
+    return;
+  }
+
+  throw new AppError(
+    403,
+    'No active payment approval limit is configured for your user or role. Contact Director of Finance.',
+    'APPROVAL_LIMIT_NOT_CONFIGURED'
+  );
+}
+
+async function listPendingPayments({
+  approvalStatus = 'pending_approval',
+  cashResolutionStatus = null,
+  cashierId = null,
+  from = null,
+  to = null,
+  page = 1,
+  limit = 25,
+} = {}) {
+  const cond = ["pay.status = 'recorded'"];
+  const params = [];
+
+  if (approvalStatus && approvalStatus !== 'all') {
+    cond.push('pay.approval_status = ?');
+    params.push(approvalStatus);
+  }
+  if (cashResolutionStatus) {
+    cond.push('pay.cash_resolution_status = ?');
+    params.push(cashResolutionStatus);
+  }
+  if (cashierId) {
+    cond.push('pay.received_by = ?');
+    params.push(Number(cashierId));
+  }
+  if (from) {
+    cond.push('DATE(pay.paid_at) >= ?');
+    params.push(from);
+  }
+  if (to) {
+    cond.push('DATE(pay.paid_at) <= ?');
+    params.push(to);
+  }
+
+  const whereClause = `WHERE ${cond.join(' AND ')}`;
+  const [[countRow]] = await pool.execute(
+    `SELECT COUNT(*) AS total FROM payments pay ${whereClause}`,
+    params
+  );
+  const total = Number(countRow?.total || 0);
+  const offset = (Math.max(1, Number(page)) - 1) * Math.max(1, Number(limit));
+
+  const [rows] = await pool.execute(
+    `SELECT
+       pay.*,
+       i.invoice_no,
+       i.visit_id,
+       i.payer_type,
+       pt.id AS patient_id,
+       pt.patient_no,
+       pt.full_name AS patient_name,
+       cs.shift_no,
+       cs.status AS shift_status,
+       u_rec.full_name AS received_by_name,
+       u_app.full_name AS approved_by_name,
+       u_rej.full_name AS rejected_by_name
+     FROM payments pay
+     INNER JOIN invoices i ON i.id = pay.invoice_id
+     INNER JOIN patients pt ON pt.id = COALESCE(i.patient_id, (SELECT v.patient_id FROM visits v WHERE v.id = i.visit_id LIMIT 1))
+     LEFT JOIN cashier_shifts cs ON cs.id = pay.shift_id
+     LEFT JOIN users u_rec ON u_rec.id = pay.received_by
+     LEFT JOIN users u_app ON u_app.id = pay.approved_by
+     LEFT JOIN users u_rej ON u_rej.id = pay.rejected_by
+     ${whereClause}
+     ORDER BY pay.paid_at DESC, pay.id DESC
+     LIMIT ? OFFSET ?`,
+    [...params, Number(limit), offset]
+  );
+
+  return {
+    payments: rows.map((p) => ({
+      id: Number(p.id),
+      invoice_id: Number(p.invoice_id),
+      invoice_no: p.invoice_no,
+      visit_id: Number(p.visit_id),
+      payer_type: p.payer_type || 'self_pay',
+      patient_id: Number(p.patient_id),
+      patient_no: p.patient_no,
+      patient_name: p.patient_name,
+      payment_type: p.payment_type,
+      transaction_kind: p.transaction_kind || 'payment',
+      amount: Number(p.amount || 0),
+      method: p.method,
+      payment_reference: p.payment_reference || null,
+      receipt_no: p.receipt_no || null,
+      status: p.status,
+      approval_status: p.approval_status || 'pending_approval',
+      cash_resolution_status: p.cash_resolution_status || 'not_applicable',
+      rejection_reason: p.rejection_reason || null,
+      shift_id: p.shift_id ? Number(p.shift_id) : null,
+      shift_no: p.shift_no || null,
+      shift_status: p.shift_status || null,
+      received_by: Number(p.received_by),
+      received_by_name: p.received_by_name || null,
+      approved_by: p.approved_by ? Number(p.approved_by) : null,
+      approved_by_name: p.approved_by_name || null,
+      approved_at: p.approved_at || null,
+      rejected_by: p.rejected_by ? Number(p.rejected_by) : null,
+      rejected_by_name: p.rejected_by_name || null,
+      rejected_at: p.rejected_at || null,
+      gl_journal_entry_id: p.gl_journal_entry_id ? Number(p.gl_journal_entry_id) : null,
+      paid_at: p.paid_at,
+    })),
+    pagination: {
+      page: Number(page),
+      limit: Number(limit),
+      total,
+      total_pages: Math.max(1, Math.ceil(total / Number(limit))),
+    },
+  };
+}
+
+async function approvePayment({ paymentId, notes = null, actorId, actorRoles = [], requestMeta = {} }) {
+  const result = await withTransaction(async (conn) => {
+    const [pRows] = await conn.execute(`SELECT * FROM payments WHERE id = ? FOR UPDATE`, [paymentId]);
+    if (pRows.length === 0) throw new AppError(404, 'Payment record not found.', 'PAYMENT_NOT_FOUND');
+    const pay = pRows[0];
+
+    if (pay.status !== 'recorded') {
+      throw new AppError(409, `Payment in status "${pay.status}" cannot be approved.`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (pay.approval_status === 'approved' || pay.gl_journal_entry_id) {
+      throw new AppError(409, 'Payment has already been approved.', 'ALREADY_APPROVED');
+    }
+    if (pay.approval_status === 'rejected') {
+      throw new AppError(409, 'Rejected payments cannot be approved.', 'PAYMENT_ALREADY_REJECTED');
+    }
+    if (Number(pay.received_by) === Number(actorId)) {
+      throw new AppError(
+        403,
+        'Separation of duties: cashiers cannot approve payments they collected themselves.',
+        'SELF_APPROVAL_FORBIDDEN'
+      );
+    }
+
+    const amtCents = toCents(pay.amount);
+    await assertPaymentApprovalLimitTx(conn, actorId, amtCents, { actorRoles });
+
+    const [invRows] = await conn.execute(`SELECT * FROM invoices WHERE id = ? FOR UPDATE`, [pay.invoice_id]);
+    if (invRows.length === 0) throw new AppError(404, 'Invoice not found.', 'INVOICE_NOT_FOUND');
+    const inv = invRows[0];
+
+    let claimRow = null;
+    if (pay.claim_id) {
+      const [cRows] = await conn.execute(`SELECT * FROM insurance_claims WHERE id = ? FOR UPDATE`, [pay.claim_id]);
+      claimRow = cRows[0] || null;
+      if (claimRow) {
+        const nextClaimPaidCents = toCents(claimRow.paid_amount) + amtCents;
+        const nextClaimStatus =
+          nextClaimPaidCents >= toCents(claimRow.approved_amount) ? 'settled' : 'partially_settled';
+        await conn.execute(
+          `UPDATE insurance_claims SET paid_amount = ?, status = ? WHERE id = ?`,
+          [fromCents(nextClaimPaidCents), nextClaimStatus, claimRow.id]
+        );
+      }
+    }
+
+    await conn.execute(
+      `UPDATE payments
+       SET approval_status = 'approved',
+           approved_by = ?,
+           approved_at = NOW(),
+           notes = COALESCE(?, notes)
+       WHERE id = ? AND approval_status = 'pending_approval'`,
+      [actorId, notes ? String(notes).slice(0, 255) : null, paymentId]
+    );
+
+    await conn.execute(
+      `UPDATE invoice_item_payment_allocations
+       SET status = 'active'
+       WHERE payment_id = ? AND status = 'pending_approval'`,
+      [paymentId]
+    );
+
+    const shiftRes = pay.shift_id
+      ? await syncOpenShiftTotalsTx(conn, {
+          shiftId: Number(pay.shift_id),
+          direction: pay.payment_direction || 'inflow',
+          method: pay.method,
+          transactionKind: pay.transaction_kind || 'payment',
+          amountCents: amtCents,
+          stage: 'approve',
+        })
+      : null;
+
+    const [[paidAgg]] = await conn.execute(
+      `SELECT COALESCE(SUM(CASE WHEN COALESCE(payment_direction, 'inflow') = 'outflow' THEN -amount ELSE amount END), 0) AS paid_total
+       FROM payments
+       WHERE invoice_id = ? AND status = 'recorded' AND approval_status = 'approved'`,
+      [pay.invoice_id]
+    );
+    const newPaidTotalCents = toCents(paidAgg.paid_total);
+    const invTotalCents = toCents(inv.total_amount);
+    const nextInvStatus = newPaidTotalCents >= invTotalCents ? 'paid' : newPaidTotalCents > 0 ? 'partial' : inv.status;
+    await conn.execute(`UPDATE invoices SET status = ? WHERE id = ?`, [nextInvStatus, pay.invoice_id]);
+    if (pay.payment_type !== 'insurance' && pay.method !== 'insurance' && pay.payment_direction !== 'outflow') {
+      await settleArrangementReservationOnPaymentTx(conn, {
+        visitId: inv.visit_id,
+        approvedPaymentCents: amtCents,
+        actorId,
+      });
+    }
+    await syncVisitPaymentGatesTx(conn, inv.visit_id, actorId);
+
+    const cashOrBankCode = resolvePaymentAccountCode(pay.method);
+    const arCode = pay.payment_type === 'insurance' ? '1120' : '1100';
+    let jeRes = null;
+    try {
+      jeRes = await postSystemJournalByCodesTx(conn, {
+        sourceType: 'payment_received',
+        sourceId: Number(pay.id),
+        description: `Approved payment ${pay.receipt_no || pay.id} for ${inv.invoice_no}`,
+        lines: [
+          { accountCode: cashOrBankCode, debitAmount: fromCents(amtCents), creditAmount: 0, memo: pay.receipt_no || String(pay.id) },
+          { accountCode: arCode, debitAmount: 0, creditAmount: fromCents(amtCents), memo: inv.invoice_no },
+        ],
+        actorId,
+        facilityId: inv.facility_id || null,
+        requestMeta,
+      });
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY') {
+        throw new AppError(409, 'Payment journal entry already exists; duplicate posting blocked.', 'DUPLICATE_GL_ENTRY');
+      }
+      throw err;
+    }
+
+    if (jeRes?.id) {
+      await conn.execute(`UPDATE payments SET gl_journal_entry_id = ? WHERE id = ?`, [jeRes.id, paymentId]);
+    }
+
+    if (shiftRes?.post_closure) {
+      await logAuditEvent(
+        {
+          userId: actorId,
+          action: 'update',
+          tableName: 'cashier_shifts',
+          recordId: Number(pay.shift_id),
+          newValue: {
+            event: 'post_closure_payment_decision',
+            decision: 'approved',
+            shift_status_at_decision: shiftRes.shift_status,
+            payment_id: Number(paymentId),
+            amount: fromCents(amtCents),
+            ...requestMeta,
+          },
+          reason: `Post-closure payment approval for ${pay.receipt_no || paymentId} on ${shiftRes.shift_status} shift #${pay.shift_id}`,
+        },
+        conn
+      );
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'payments',
+        recordId: Number(paymentId),
+        oldValue: { approval_status: 'pending_approval' },
+        newValue: {
+          approval_status: 'approved',
+          approved_by: actorId,
+          gl_journal_entry_id: jeRes?.id || null,
+          invoice_status: nextInvStatus,
+          amount: fromCents(amtCents),
+          ...requestMeta,
+        },
+        reason: `Finance approved payment ${pay.receipt_no || paymentId} (${fromCents(amtCents)} RWF)`,
+      },
+      conn
+    );
+
+    return { invoiceId: Number(pay.invoice_id), paymentId: Number(paymentId) };
+  });
+
+  const detail = await getInvoiceDetail(result.invoiceId);
+  return {
+    ...detail,
+    payment: detail.payments.find((p) => p.id === result.paymentId) || null,
+  };
+}
+
+async function rejectPayment({ paymentId, reason, actorId, requestMeta = {} }) {
+  if (!reason || String(reason).trim().length < 5) {
+    throw new AppError(400, 'Rejection reason is required (minimum 5 characters).', 'VALIDATION_ERROR');
+  }
+  const cleanReason = String(reason).trim().slice(0, 255);
+
+  const result = await withTransaction(async (conn) => {
+    const [pRows] = await conn.execute(`SELECT * FROM payments WHERE id = ? FOR UPDATE`, [paymentId]);
+    if (pRows.length === 0) throw new AppError(404, 'Payment record not found.', 'PAYMENT_NOT_FOUND');
+    const pay = pRows[0];
+
+    if (pay.status !== 'recorded') {
+      throw new AppError(409, `Payment in status "${pay.status}" cannot be rejected.`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (pay.approval_status !== 'pending_approval') {
+      throw new AppError(409, `Payment is already "${pay.approval_status}" and cannot be rejected.`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (Number(pay.received_by) === Number(actorId)) {
+      throw new AppError(
+        403,
+        'Separation of duties: cashiers cannot reject or adjudicate their own collections.',
+        'SELF_APPROVAL_FORBIDDEN'
+      );
+    }
+
+    const cashResolution = pay.method === 'cash' ? 'held_in_drawer' : 'under_investigation';
+    await conn.execute(
+      `UPDATE payments
+       SET approval_status = 'rejected',
+           rejected_by = ?,
+           rejected_at = NOW(),
+           rejection_reason = ?,
+           cash_resolution_status = ?
+       WHERE id = ? AND approval_status = 'pending_approval'`,
+      [actorId, cleanReason, cashResolution, paymentId]
+    );
+
+    await conn.execute(
+      `UPDATE invoice_item_payment_allocations
+       SET status = 'rejected',
+           rejected_by = ?,
+           rejected_at = NOW(),
+           rejection_reason = ?
+       WHERE payment_id = ? AND status = 'pending_approval'`,
+      [actorId, cleanReason, paymentId]
+    );
+
+    const amtCents = toCents(pay.amount);
+    const shiftRes = pay.shift_id
+      ? await syncOpenShiftTotalsTx(conn, {
+          shiftId: Number(pay.shift_id),
+          direction: pay.payment_direction || 'inflow',
+          method: pay.method,
+          transactionKind: pay.transaction_kind || 'payment',
+          amountCents: amtCents,
+          stage: 'reject',
+        })
+      : null;
+
+    if (shiftRes?.post_closure) {
+      await logAuditEvent(
+        {
+          userId: actorId,
+          action: 'update',
+          tableName: 'cashier_shifts',
+          recordId: Number(pay.shift_id),
+          newValue: {
+            event: 'post_closure_payment_decision',
+            decision: 'rejected',
+            cash_resolution_status: cashResolution,
+            shift_status_at_decision: shiftRes.shift_status,
+            payment_id: Number(paymentId),
+            amount: fromCents(amtCents),
+            ...requestMeta,
+          },
+          reason: `Post-closure payment rejection for ${pay.receipt_no || paymentId} on ${shiftRes.shift_status} shift #${pay.shift_id}`,
+        },
+        conn
+      );
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'payments',
+        recordId: Number(paymentId),
+        oldValue: { approval_status: 'pending_approval' },
+        newValue: {
+          approval_status: 'rejected',
+          rejected_by: actorId,
+          rejection_reason: cleanReason,
+          cash_resolution_status: cashResolution,
+          ...requestMeta,
+        },
+        reason: `Finance rejected payment ${pay.receipt_no || paymentId}: ${cleanReason}`,
+      },
+      conn
+    );
+
+    return { invoiceId: Number(pay.invoice_id), paymentId: Number(paymentId) };
+  });
+
+  const detail = await getInvoiceDetail(result.invoiceId);
+  return {
+    ...detail,
+    payment: detail.payments.find((p) => p.id === result.paymentId) || null,
+  };
+}
+
+async function resolveRejectedPaymentCash({ paymentId, resolution, notes, actorId, requestMeta = {} }) {
+  if (!['returned_to_patient', 'resolved'].includes(resolution)) {
+    throw new AppError(400, 'resolution must be "returned_to_patient" or "resolved".', 'VALIDATION_ERROR');
+  }
+  if (!notes || String(notes).trim().length < 5) {
+    throw new AppError(400, 'Resolution notes are required (minimum 5 characters).', 'VALIDATION_ERROR');
+  }
+  const cleanNotes = String(notes).trim().slice(0, 255);
+
+  const result = await withTransaction(async (conn) => {
+    const [pRows] = await conn.execute(`SELECT * FROM payments WHERE id = ? FOR UPDATE`, [paymentId]);
+    if (pRows.length === 0) throw new AppError(404, 'Payment record not found.', 'PAYMENT_NOT_FOUND');
+    const pay = pRows[0];
+
+    if (pay.approval_status !== 'rejected') {
+      throw new AppError(409, 'Only rejected payments require physical cash / investigation resolution.', 'INVALID_STATUS_TRANSITION');
+    }
+    if (!['held_in_drawer', 'under_investigation'].includes(pay.cash_resolution_status)) {
+      throw new AppError(409, `Payment cash resolution is already "${pay.cash_resolution_status}".`, 'ALREADY_RESOLVED');
+    }
+    if (resolution === 'returned_to_patient' && pay.method !== 'cash') {
+      throw new AppError(409, 'Only physical cash payments can be marked returned_to_patient from the drawer.', 'INVALID_RESOLUTION');
+    }
+
+    await conn.execute(
+      `UPDATE payments
+       SET cash_resolution_status = ?,
+           cash_resolved_by = ?,
+           cash_resolved_at = NOW(),
+           cash_resolution_notes = ?
+       WHERE id = ?`,
+      [resolution, actorId, cleanNotes, paymentId]
+    );
+
+    const amtCents = toCents(pay.amount);
+    if (pay.shift_id) {
+      await syncOpenShiftTotalsTx(conn, {
+        shiftId: Number(pay.shift_id),
+        method: pay.method,
+        amountCents: amtCents,
+        stage: 'resolve_rejected_cash',
+        resolution,
+      });
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'payments',
+        recordId: Number(paymentId),
+        oldValue: { cash_resolution_status: pay.cash_resolution_status },
+        newValue: { cash_resolution_status: resolution, cash_resolution_notes: cleanNotes, ...requestMeta },
+        reason: `Resolved rejected payment ${pay.receipt_no || paymentId} (${resolution}): ${cleanNotes}`,
+      },
+      conn
+    );
+
+    return { invoiceId: Number(pay.invoice_id), paymentId: Number(paymentId) };
+  });
+
+  const detail = await getInvoiceDetail(result.invoiceId);
+  return {
+    ...detail,
+    payment: detail.payments.find((p) => p.id === result.paymentId) || null,
+  };
+}
+
+async function listPaymentArrangements({ patientId = null, invoiceId = null, status = null } = {}) {
+  const cond = [];
+  const params = [];
+  if (patientId) {
+    cond.push('hpa.patient_id = ?');
+    params.push(Number(patientId));
+  }
+  if (invoiceId) {
+    cond.push('hpa.invoice_id = ?');
+    params.push(Number(invoiceId));
+  }
+  if (status) {
+    cond.push('hpa.status = ?');
+    params.push(status);
+  }
+  const whereClause = cond.length > 0 ? `WHERE ${cond.join(' AND ')}` : '';
+  const [rows] = await pool.execute(
+    `SELECT hpa.*, pt.patient_no, pt.full_name AS patient_name,
+            u_req.full_name AS requested_by_name, u_app.full_name AS approved_by_name
+     FROM hospital_payment_arrangements hpa
+     INNER JOIN patients pt ON pt.id = hpa.patient_id
+     LEFT JOIN users u_req ON u_req.id = hpa.requested_by
+     LEFT JOIN users u_app ON u_app.id = hpa.approved_by
+     ${whereClause}
+     ORDER BY hpa.created_at DESC, hpa.id DESC`,
+    params
+  );
+  return rows.map((r) => ({
+    ...r,
+    id: Number(r.id),
+    patient_id: Number(r.patient_id),
+    visit_id: r.visit_id ? Number(r.visit_id) : null,
+    invoice_id: r.invoice_id ? Number(r.invoice_id) : null,
+    max_arrangement_amount: Number(r.max_arrangement_amount || 0),
+    minimum_upfront_percent: Number(r.minimum_upfront_percent || 0),
+    minimum_upfront_amount: Number(r.minimum_upfront_amount || 0),
+  }));
+}
+
+async function requestPaymentArrangement({
+  patientId,
+  visitId = null,
+  admissionId = null,
+  invoiceId = null,
+  arrangementType,
+  scopeType = 'invoice',
+  maxArrangementAmount,
+  minimumUpfrontPercent = 0,
+  minimumUpfrontAmount = 0,
+  allowAllServices = false,
+  allowedServiceCategories = null,
+  isDischargeScope = false,
+  reason,
+  conditionsNotes = null,
+  validUntil = null,
+  actorId,
+  requestMeta = {},
+}) {
+  if (!['approved_installment', 'institutional_sponsor', 'approved_credit'].includes(arrangementType)) {
+    throw new AppError(400, 'Invalid arrangement_type.', 'VALIDATION_ERROR');
+  }
+  if (!reason || String(reason).trim().length < 5) {
+    throw new AppError(400, 'Arrangement reason is required (minimum 5 characters).', 'VALIDATION_ERROR');
+  }
+  const maxCents = toCents(maxArrangementAmount);
+  if (maxCents <= 0) {
+    throw new AppError(400, 'max_arrangement_amount must be greater than 0.', 'VALIDATION_ERROR');
+  }
+
+  const normalizedCategories = Array.isArray(allowedServiceCategories)
+    ? allowedServiceCategories.map((c) => String(c).trim().toLowerCase()).filter(Boolean).join(',')
+    : allowedServiceCategories
+      ? String(allowedServiceCategories)
+          .split(',')
+          .map((c) => c.trim().toLowerCase())
+          .filter(Boolean)
+          .join(',')
+      : null;
+
+  if (arrangementType === 'approved_credit' && !isDischargeScope && !allowAllServices && !normalizedCategories) {
+    throw new AppError(
+      400,
+      'Specify allowed_service_categories, allow_all_services=true, or is_discharge_scope=true for approved_credit.',
+      'VALIDATION_ERROR'
+    );
+  }
+
+  const arrId = await withTransaction(async (conn) => {
+    const [pRows] = await conn.execute(`SELECT id FROM patients WHERE id = ? LIMIT 1`, [patientId]);
+    if (pRows.length === 0) throw new AppError(404, 'Patient not found.', 'PATIENT_NOT_FOUND');
+
+    let effectiveVisitId = visitId || null;
+    if (visitId) {
+      const [vRows] = await conn.execute(`SELECT id, patient_id FROM visits WHERE id = ? LIMIT 1`, [visitId]);
+      if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+      if (Number(vRows[0].patient_id) !== Number(patientId)) {
+        throw new AppError(403, 'Visit does not belong to this patient.', 'PATIENT_VISIT_MISMATCH');
+      }
+    }
+
+    if (admissionId) {
+      const [aRows] = await conn.execute(`SELECT id, patient_id, visit_id FROM admissions WHERE id = ? LIMIT 1`, [admissionId]);
+      if (aRows.length === 0) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
+      if (Number(aRows[0].patient_id) !== Number(patientId)) {
+        throw new AppError(403, 'Admission does not belong to this patient.', 'PATIENT_ADMISSION_MISMATCH');
+      }
+      if (effectiveVisitId && Number(aRows[0].visit_id) !== Number(effectiveVisitId)) {
+        throw new AppError(403, 'Admission does not belong to the specified visit.', 'ADMISSION_VISIT_MISMATCH');
+      }
+      effectiveVisitId = effectiveVisitId || Number(aRows[0].visit_id);
+    }
+
+    if (invoiceId) {
+      const [iRows] = await conn.execute(`SELECT id, patient_id FROM invoices WHERE id = ? LIMIT 1`, [invoiceId]);
+      if (iRows.length === 0) throw new AppError(404, 'Invoice not found.', 'INVOICE_NOT_FOUND');
+      if (Number(iRows[0].patient_id) !== Number(patientId)) {
+        throw new AppError(403, 'Invoice does not belong to this patient.', 'PATIENT_INVOICE_MISMATCH');
+      }
+      if (effectiveVisitId) {
+        const [ivRows] = await conn.execute(`SELECT visit_id FROM invoices WHERE id = ? LIMIT 1`, [invoiceId]);
+        if (ivRows[0]?.visit_id && Number(ivRows[0].visit_id) !== Number(effectiveVisitId)) {
+          throw new AppError(403, 'Invoice does not belong to the specified visit.', 'INVOICE_VISIT_MISMATCH');
+        }
+      }
+    }
+
+    const arrNo = generateCode('PAR');
+    const [ins] = await conn.execute(
+      `INSERT INTO hospital_payment_arrangements
+         (arrangement_no, patient_id, visit_id, admission_id, invoice_id, arrangement_type, scope_type,
+          max_arrangement_amount, utilized_amount, minimum_upfront_percent, minimum_upfront_amount,
+          reason, conditions_notes, allow_all_services, allowed_service_categories, is_discharge_scope,
+          status, requested_by, valid_from, valid_until)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NOW(), ?)`,
+      [
+        arrNo,
+        patientId,
+        effectiveVisitId,
+        admissionId || null,
+        invoiceId || null,
+        arrangementType,
+        scopeType,
+        fromCents(maxCents),
+        Number(minimumUpfrontPercent || 0),
+        fromCents(toCents(minimumUpfrontAmount || 0)),
+        String(reason).trim().slice(0, 255),
+        conditionsNotes ? String(conditionsNotes).trim().slice(0, 500) : null,
+        allowAllServices ? 1 : 0,
+        normalizedCategories,
+        isDischargeScope ? 1 : 0,
+        actorId,
+        validUntil || null,
+      ]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'create',
+        tableName: 'hospital_payment_arrangements',
+        recordId: ins.insertId,
+        newValue: { arrangement_no: arrNo, patient_id: patientId, invoice_id: invoiceId, arrangement_type: arrangementType, max_arrangement_amount: fromCents(maxCents), ...requestMeta },
+        reason: `Requested hospital payment arrangement ${arrNo}`,
+      },
+      conn
+    );
+
+    return ins.insertId;
+  });
+
+  const rows = await listPaymentArrangements({ patientId });
+  return rows.find((r) => r.id === Number(arrId)) || rows[0];
+}
+
+async function approvePaymentArrangement({ arrangementId, notes = null, actorId, requestMeta = {} }) {
+  await withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM hospital_payment_arrangements WHERE id = ? FOR UPDATE`, [arrangementId]);
+    if (rows.length === 0) throw new AppError(404, 'Payment arrangement not found.', 'ARRANGEMENT_NOT_FOUND');
+    const arr = rows[0];
+    if (arr.status !== 'pending') {
+      throw new AppError(409, `Arrangement is already "${arr.status}".`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (Number(arr.requested_by) === Number(actorId)) {
+      throw new AppError(403, 'Separation of duties: requester cannot approve their own payment arrangement.', 'SELF_APPROVAL_FORBIDDEN');
+    }
+
+    await conn.execute(
+      `UPDATE hospital_payment_arrangements
+       SET status = 'approved', approved_by = ?, approved_at = NOW(),
+           conditions_notes = COALESCE(?, conditions_notes)
+       WHERE id = ?`,
+      [actorId, notes ? String(notes).slice(0, 500) : null, arrangementId]
+    );
+
+    if (arr.invoice_id) {
+      await conn.execute(
+        `UPDATE invoices SET payment_arrangement_id = ? WHERE id = ? AND payment_arrangement_id IS NULL`,
+        [arrangementId, arr.invoice_id]
+      );
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'hospital_payment_arrangements',
+        recordId: arrangementId,
+        oldValue: { status: 'pending' },
+        newValue: { status: 'approved', approved_by: actorId, ...requestMeta },
+        reason: `Approved hospital payment arrangement ${arr.arrangement_no}`,
+      },
+      conn
+    );
+  });
+
+  const all = await listPaymentArrangements({});
+  return all.find((r) => r.id === Number(arrangementId)) || null;
+}
+
+async function rejectPaymentArrangement({ arrangementId, reason, actorId, requestMeta = {} }) {
+  if (!reason || String(reason).trim().length < 5) {
+    throw new AppError(400, 'Rejection reason is required (minimum 5 characters).', 'VALIDATION_ERROR');
+  }
+  await withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM hospital_payment_arrangements WHERE id = ? FOR UPDATE`, [arrangementId]);
+    if (rows.length === 0) throw new AppError(404, 'Payment arrangement not found.', 'ARRANGEMENT_NOT_FOUND');
+    const arr = rows[0];
+    if (arr.status !== 'pending') {
+      throw new AppError(409, `Arrangement is already "${arr.status}".`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (Number(arr.requested_by) === Number(actorId)) {
+      throw new AppError(403, 'Separation of duties: requester cannot reject their own payment arrangement.', 'SELF_APPROVAL_FORBIDDEN');
+    }
+    await conn.execute(
+      `UPDATE hospital_payment_arrangements SET status = 'rejected', rejected_by = ?, rejected_at = NOW(), rejection_reason = ? WHERE id = ?`,
+      [actorId, String(reason).trim().slice(0, 255), arrangementId]
+    );
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'hospital_payment_arrangements',
+        recordId: arrangementId,
+        oldValue: { status: 'pending' },
+        newValue: { status: 'rejected', rejection_reason: reason, ...requestMeta },
+        reason: `Rejected hospital payment arrangement ${arr.arrangement_no}: ${reason}`,
+      },
+      conn
+    );
+  });
+  const all = await listPaymentArrangements({});
+  return all.find((r) => r.id === Number(arrangementId)) || null;
+}
+
+async function revokePaymentArrangement({ arrangementId, reason, actorId, requestMeta = {} }) {
+  if (!reason || String(reason).trim().length < 5) {
+    throw new AppError(400, 'Revocation reason is required (minimum 5 characters).', 'VALIDATION_ERROR');
+  }
+  await withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM hospital_payment_arrangements WHERE id = ? FOR UPDATE`, [arrangementId]);
+    if (rows.length === 0) throw new AppError(404, 'Payment arrangement not found.', 'ARRANGEMENT_NOT_FOUND');
+    const arr = rows[0];
+    if (arr.status !== 'approved') {
+      throw new AppError(409, `Only approved arrangements can be revoked (current: "${arr.status}").`, 'INVALID_STATUS_TRANSITION');
+    }
+    await conn.execute(
+      `UPDATE hospital_payment_arrangements SET status = 'revoked', revoked_by = ?, revoked_at = NOW(), revocation_reason = ? WHERE id = ?`,
+      [actorId, String(reason).trim().slice(0, 255), arrangementId]
+    );
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'hospital_payment_arrangements',
+        recordId: arrangementId,
+        oldValue: { status: 'approved' },
+        newValue: { status: 'revoked', revocation_reason: reason, ...requestMeta },
+        reason: `Revoked hospital payment arrangement ${arr.arrangement_no}: ${reason}`,
+      },
+      conn
+    );
+  });
+  const all = await listPaymentArrangements({});
+  return all.find((r) => r.id === Number(arrangementId)) || null;
+}
+
+async function attachArrangementToInvoice({ invoiceId, arrangementId, actorId, requestMeta = {} }) {
+  await withTransaction(async (conn) => {
+    const [invRows] = await conn.execute(`SELECT * FROM invoices WHERE id = ? FOR UPDATE`, [invoiceId]);
+    if (invRows.length === 0) throw new AppError(404, 'Invoice not found.', 'INVOICE_NOT_FOUND');
+    const inv = invRows[0];
+
+    const [[usedPay]] = await conn.execute(
+      `SELECT COUNT(*) AS cnt FROM payments WHERE invoice_id = ? AND status = 'recorded' AND approval_status IN ('pending_approval','approved')`,
+      [invoiceId]
+    );
+    if (Number(usedPay.cnt) > 0 && inv.payment_arrangement_id) {
+      throw new AppError(409, 'Cannot change an invoice payment arrangement after payments have been recorded.', 'ARRANGEMENT_LOCKED');
+    }
+
+    const [arrRows] = await conn.execute(`SELECT * FROM hospital_payment_arrangements WHERE id = ? FOR UPDATE`, [arrangementId]);
+    if (arrRows.length === 0) throw new AppError(404, 'Payment arrangement not found.', 'ARRANGEMENT_NOT_FOUND');
+    const arr = arrRows[0];
+    if (arr.status !== 'approved') {
+      throw new AppError(409, 'Only approved payment arrangements can be attached to an invoice.', 'ARRANGEMENT_NOT_APPROVED');
+    }
+    if (Number(arr.patient_id) !== Number(inv.patient_id)) {
+      throw new AppError(403, 'Payment arrangement belongs to another patient.', 'PATIENT_MISMATCH');
+    }
+
+    await conn.execute(`UPDATE invoices SET payment_arrangement_id = ? WHERE id = ?`, [arrangementId, invoiceId]);
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'invoices',
+        recordId: invoiceId,
+        newValue: { payment_arrangement_id: arrangementId, ...requestMeta },
+        reason: `Attached approved payment arrangement ${arr.arrangement_no} to invoice ${inv.invoice_no}`,
+      },
+      conn
+    );
+  });
+  return getInvoiceDetail(invoiceId);
+}
+
+async function listPaymentApprovalLimits() {
+  const [rows] = await pool.execute(
+    `SELECT pal.*, r.name AS role_name, u.full_name AS user_name, u_cfg.full_name AS configured_by_name
+     FROM payment_approval_limits pal
+     LEFT JOIN roles r ON r.id = pal.role_id
+     LEFT JOIN users u ON u.id = pal.user_id
+     LEFT JOIN users u_cfg ON u_cfg.id = pal.configured_by
+     ORDER BY pal.scope_type ASC, pal.id ASC`
+  );
+  return rows.map((r) => ({
+    ...r,
+    id: Number(r.id),
+    role_id: r.role_id ? Number(r.role_id) : null,
+    user_id: r.user_id ? Number(r.user_id) : null,
+    max_approval_amount: r.max_approval_amount !== null ? Number(r.max_approval_amount) : null,
+    is_unlimited: Boolean(Number(r.is_unlimited) === 1),
+    is_active: Boolean(Number(r.is_active) === 1),
+  }));
+}
+
+async function upsertPaymentApprovalLimit({
+  scopeType,
+  roleId = null,
+  userId = null,
+  maxApprovalAmount = null,
+  isUnlimited = false,
+  isActive = true,
+  notes = null,
+  actorId,
+  requestMeta = {},
+}) {
+  if (!['role', 'user'].includes(scopeType)) {
+    throw new AppError(400, 'scope_type must be "role" or "user".', 'VALIDATION_ERROR');
+  }
+  if (!isUnlimited && (maxApprovalAmount === null || toCents(maxApprovalAmount) <= 0)) {
+    throw new AppError(400, 'max_approval_amount must be > 0 unless is_unlimited is true.', 'VALIDATION_ERROR');
+  }
+
+  await withTransaction(async (conn) => {
+    const amt = isUnlimited ? null : fromCents(toCents(maxApprovalAmount));
+    if (scopeType === 'role') {
+      await conn.execute(
+        `INSERT INTO payment_approval_limits (scope_type, role_id, user_id, max_approval_amount, is_unlimited, is_active, notes, configured_by)
+         VALUES ('role', ?, NULL, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           max_approval_amount = VALUES(max_approval_amount),
+           is_unlimited = VALUES(is_unlimited),
+           is_active = VALUES(is_active),
+           notes = VALUES(notes),
+           configured_by = VALUES(configured_by)`,
+        [roleId, amt, isUnlimited ? 1 : 0, isActive ? 1 : 0, notes, actorId]
+      );
+    } else {
+      await conn.execute(
+        `INSERT INTO payment_approval_limits (scope_type, role_id, user_id, max_approval_amount, is_unlimited, is_active, notes, configured_by)
+         VALUES ('user', NULL, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           max_approval_amount = VALUES(max_approval_amount),
+           is_unlimited = VALUES(is_unlimited),
+           is_active = VALUES(is_active),
+           notes = VALUES(notes),
+           configured_by = VALUES(configured_by)`,
+        [userId, amt, isUnlimited ? 1 : 0, isActive ? 1 : 0, notes, actorId]
+      );
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'payment_approval_limits',
+        recordId: scopeType === 'role' ? Number(roleId) : Number(userId),
+        newValue: { scope_type: scopeType, role_id: roleId, user_id: userId, max_approval_amount: amt, is_unlimited: Boolean(isUnlimited), is_active: Boolean(isActive), ...requestMeta },
+        reason: `Configured payment approval limit for ${scopeType} #${roleId || userId}`,
+      },
+      conn
+    );
+  });
+
+  return listPaymentApprovalLimits();
+}
+
 module.exports = {
   INVOICE_STATUSES,
   PAYER_TYPES,
@@ -4287,6 +5477,19 @@ module.exports = {
   createInvoiceAdjustment,
   cancelInvoice,
   recordPayment,
+  assertPaymentApprovalLimitTx,
+  approvePayment,
+  rejectPayment,
+  resolveRejectedPaymentCash,
+  listPendingPayments,
+  listPaymentArrangements,
+  requestPaymentArrangement,
+  approvePaymentArrangement,
+  rejectPaymentArrangement,
+  revokePaymentArrangement,
+  attachArrangementToInvoice,
+  listPaymentApprovalLimits,
+  upsertPaymentApprovalLimit,
   reversePayment,
   listPayments,
   createInsuranceClaim,

@@ -728,8 +728,13 @@ describe('MEDLINK Milestone 5B — Security & Privilege Escalation Tests', () =>
         token: adminLogin.token,
       });
       assert.equal(permWildcard.status, 200);
-      assert.equal(permWildcard.json.data.permissions.length, 1);
-      assert.equal(permWildcard.json.data.permissions[0].permission_code, 'visits.manage_queue');
+      assert.ok(permWildcard.json.data.permissions.some((p) => p.permission_code === 'visits.manage_queue'));
+      assert.ok(
+        permWildcard.json.data.permissions.every(
+          (p) => String(p.permission_code || '').includes('_') || String(p.permission_name || '').includes('_')
+        ),
+        'Literal underscore search must only match permissions containing a literal underscore'
+      );
 
       const permLiteral = await request(ctx.baseUrl, 'GET', '/api/admin/permissions?search=users.', {
         token: adminLogin.token,

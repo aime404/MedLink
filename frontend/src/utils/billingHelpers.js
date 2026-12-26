@@ -64,11 +64,45 @@ export function getInvoiceStatusBadgeProps(status) {
   return INVOICE_STATUS_META[status] || { label: status || 'Unknown', tone: 'slate' };
 }
 
+export const PAYMENT_APPROVAL_META = {
+  pending_approval: { label: 'Pending Finance Approval', tone: 'amber' },
+  approved: { label: 'Finance Approved', tone: 'emerald' },
+  rejected: { label: 'Rejected', tone: 'red' },
+  legacy_unverified: { label: 'Legacy Unverified', tone: 'slate' },
+};
+
+export const CASH_RESOLUTION_META = {
+  not_applicable: { label: 'N/A', tone: 'slate' },
+  held_in_drawer: { label: 'Cash Held in Drawer', tone: 'amber' },
+  returned_to_patient: { label: 'Cash Returned to Patient', tone: 'emerald' },
+  under_investigation: { label: 'Under Investigation', tone: 'amber' },
+  resolved: { label: 'Resolved', tone: 'emerald' },
+};
+
+export function getPaymentApprovalBadgeProps(status) {
+  return PAYMENT_APPROVAL_META[status] || { label: status || 'Pending', tone: 'slate' };
+}
+
+export function canApprovePayment(payment, currentUser) {
+  if (!payment || !currentUser) return false;
+  if (payment.approval_status !== 'pending_approval') return false;
+  return Number(payment.received_by) !== Number(currentUser.id);
+}
+
 export function getClaimStatusBadgeProps(status) {
   return CLAIM_STATUS_META[status] || { label: status || 'Unknown', tone: 'slate' };
 }
 
-export function validatePaymentForm({ amount, maxPayable, method, payment_type, claim_id }) {
+export function validatePaymentForm({
+  amount,
+  maxPayable,
+  method,
+  payment_type,
+  claim_id,
+  payer_type = 'self_pay',
+  has_approved_arrangement = false,
+  is_itemized_full_payment = false,
+}) {
   const num = Number(amount);
   if (!Number.isFinite(num) || num <= 0) {
     return { valid: false, error: 'Payment amount must be a valid positive number.' };
@@ -78,7 +112,19 @@ export function validatePaymentForm({ amount, maxPayable, method, payment_type, 
   if (cents > maxCents) {
     return {
       valid: false,
-      error: `Amount exceeds remaining payable balance (${Number(maxPayable || 0).toLocaleString()} RWF).`,
+      error: `Payment (${num.toLocaleString()} RWF) exceeds remaining payable balance (${Number(maxPayable || 0).toLocaleString()} RWF).`,
+    };
+  }
+  if (
+    payment_type !== 'insurance' &&
+    payer_type === 'self_pay' &&
+    !has_approved_arrangement &&
+    !is_itemized_full_payment &&
+    cents < maxCents
+  ) {
+    return {
+      valid: false,
+      error: 'Cash patients must pay the full applicable balance unless an approved hospital payment arrangement is attached.',
     };
   }
   if (!method) {

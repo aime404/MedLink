@@ -17,6 +17,18 @@ const billingRoutes = require('./routes/billing.routes');
 const financeRoutes = require('./routes/finance.routes');
 const hospitalOpsRoutes = require('./routes/hospitalOps.routes');
 const facilityConfigRoutes = require('./routes/facilityConfig.routes');
+const hrPayrollRoutes = require('./routes/hrPayroll.routes');
+const procurementRoutes = require('./routes/procurement.routes');
+const stage5cDashboardsRoutes = require('./routes/stage5cDashboards.routes');
+const stage5dWorkforceRoutes = require('./routes/stage5dWorkforce.routes');
+const stage5eHospitalOpsRoutes = require('./routes/stage5eHospitalOps.routes');
+const stage5fNotificationsRoutes = require('./routes/stage5fNotifications.routes');
+const patientPortalRoutes = require('./routes/patientPortal.routes');
+const ipsRoutes = require('./routes/ips.routes');
+const clinicalAlertsRoutes = require('./routes/clinicalAlerts.routes');
+const recordCorrectionsRoutes = require('./routes/recordCorrections.routes');
+const googleCalendarRoutes = require('./routes/googleCalendar.routes');
+const patientDocumentsRoutes = require('./routes/patientDocuments.routes');
 
 const app = express();
 
@@ -33,6 +45,7 @@ app.use(
     allowedHeaders: ['Content-Type', 'Authorization'],
   })
 );
+app.use('/api/documents', express.json({ limit: '8mb' }), patientDocumentsRoutes);
 app.use(express.json({ limit: '1mb' }));
 app.use('/api', apiRateLimiter);
 
@@ -60,6 +73,17 @@ app.use('/api/finance', financeRoutes);
 app.use('/api/operations', hospitalOpsRoutes);
 app.use('/api/hospital-ops', hospitalOpsRoutes);
 app.use('/api/facility', facilityConfigRoutes);
+app.use('/api/hr', hrPayrollRoutes);
+app.use('/api/procurement', procurementRoutes);
+app.use('/api/stage5c', stage5cDashboardsRoutes);
+app.use('/api/stage5d', stage5dWorkforceRoutes);
+app.use('/api/stage5e', stage5eHospitalOpsRoutes);
+app.use('/api/stage5f', stage5fNotificationsRoutes);
+app.use('/api/portal', patientPortalRoutes);
+app.use('/api/ips', ipsRoutes);
+app.use('/api/clinical-alerts', clinicalAlertsRoutes);
+app.use('/api/record-corrections', recordCorrectionsRoutes);
+app.use('/api/calendar/google', googleCalendarRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

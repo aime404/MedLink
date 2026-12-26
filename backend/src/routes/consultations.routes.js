@@ -72,6 +72,20 @@ router.post(
   consultationsController.amendConsultation
 );
 
+router.post(
+  '/consultations/:id/reopen',
+  authenticateUser,
+  requirePermission('consultations.reopen'),
+  consultationsController.reopenConsultation
+);
+
+router.get(
+  '/consultations/:id/lifecycle',
+  authenticateUser,
+  requirePermission('consultations.view'),
+  consultationsController.getConsultationLifecycle
+);
+
 // Diagnosis attachment, classification update & removal on consultation
 router.post(
   '/consultations/:id/diagnoses',

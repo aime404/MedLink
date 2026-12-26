@@ -375,6 +375,12 @@ export function ShiftsAndAdvancesPanel({ user, canManageShifts, canCollectPaymen
               <p className="font-bold text-blue-900">Active Shift: {myOpenShift.shift_no}</p>
               <p className="text-blue-800">
                 Float: {formatRwf(myOpenShift.opening_balance)} · Cash In: {formatRwf(myOpenShift.total_cash_in)} · MoMo/Card/Bank: {formatRwf(myOpenShift.total_other_in)} · Refunds: {formatRwf(myOpenShift.total_refunds)} · <strong>Expected Cash: {formatRwf(myOpenShift.expected_cash_closing)}</strong>
+                {Number(myOpenShift.total_pending_approval || 0) > 0 && (
+                  <span className="ml-2 text-amber-700 font-semibold">· Pending Approval: {formatRwf(myOpenShift.total_pending_approval)}</span>
+                )}
+                {Number(myOpenShift.total_rejected_held || 0) > 0 && (
+                  <span className="ml-2 text-red-700 font-semibold">· Rejected Cash Held: {formatRwf(myOpenShift.total_rejected_held)}</span>
+                )}
               </p>
             </div>
             <button
@@ -396,8 +402,9 @@ export function ShiftsAndAdvancesPanel({ user, canManageShifts, canCollectPaymen
                 <th className="px-4 py-2.5 text-right">Cash In</th>
                 <th className="px-4 py-2.5 text-right">Other In</th>
                 <th className="px-4 py-2.5 text-right">Expected Cash</th>
+                <th className="px-4 py-2.5 text-right">Pending / Held Cash</th>
                 <th className="px-4 py-2.5 text-right">Actual / Variance</th>
-                <th className="px-4 py-2.5">Status</th>
+                <th className="px-4 py-2.5">Status &amp; Adjustments</th>
                 <th className="px-4 py-2.5 text-right">Action</th>
               </tr>
             </thead>
@@ -417,6 +424,16 @@ export function ShiftsAndAdvancesPanel({ user, canManageShifts, canCollectPaymen
                     <td className="px-4 py-2.5 text-right text-blue-700">{formatRwf(s.total_other_in)}</td>
                     <td className="px-4 py-2.5 text-right font-semibold">{formatRwf(s.expected_cash_closing)}</td>
                     <td className="px-4 py-2.5 text-right">
+                      <div className="space-y-0.5">
+                        <p className={Number(s.total_pending_approval || 0) > 0 ? 'font-semibold text-amber-700' : 'text-slate-500'}>
+                          Pend: {formatRwf(s.total_pending_approval || 0)}
+                        </p>
+                        {Number(s.total_rejected_held || 0) > 0 && (
+                          <p className="font-semibold text-red-600">Held: {formatRwf(s.total_rejected_held)}</p>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
                       {s.actual_cash_closing !== null ? (
                         <div>
                           <span className="font-semibold">{formatRwf(s.actual_cash_closing)}</span>
@@ -426,7 +443,19 @@ export function ShiftsAndAdvancesPanel({ user, canManageShifts, canCollectPaymen
                         </div>
                       ) : '—'}
                     </td>
-                    <td className="px-4 py-2.5"><StatusBadge label={badge.label} tone={badge.tone} /></td>
+                    <td className="px-4 py-2.5 space-y-1">
+                      <StatusBadge label={badge.label} tone={badge.tone} />
+                      {Number(s.post_closure_adjustment_count || 0) > 0 && (
+                        <p className="text-[11px] font-medium text-indigo-700">
+                          Post-closure adj: {s.post_closure_adjustment_count} ({formatRwf(s.post_closure_adjustment_amount || 0)})
+                        </p>
+                      )}
+                      {Boolean(Number(s.exceptional_signoff) === 1 || s.exceptional_signoff === true) && (
+                        <p className="text-[11px] font-medium text-amber-800" title={s.exceptional_signoff_reason || ''}>
+                          Exceptional sign-off: {s.exceptional_signoff_reason || 'Documented'}
+                        </p>
+                      )}
+                    </td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1">
                       {canCloseThis && (
                         <button type="button" onClick={() => { setCloseModal(s); setActualCash(String(s.expected_cash_closing)); }} className="rounded border border-slate-300 px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-50">

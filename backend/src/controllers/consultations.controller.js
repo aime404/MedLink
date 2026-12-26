@@ -126,9 +126,12 @@ async function getVisitClinicalWorkspace(req, res, next) {
     const { expectedPatientId } = parseOptionalPatientOrVisitGuard(req.query || {});
     const perms = new Set(req.user.permissions || []);
     const includeTriage = perms.has('triage.view') || perms.has('triage.record');
+    const includeBillingSummary =
+      perms.has('finance.invoices.view') || perms.has('billing.manage') || perms.has('finance.approve');
 
     const workspace = await consultationsService.getVisitClinicalWorkspace(visitId, {
       includeTriage,
+      includeBillingSummary,
       expectedPatientId,
     });
     return res.status(200).json({ success: true, data: workspace });
@@ -595,6 +598,51 @@ async function getReleasedServiceOrderReport(req, res, next) {
   }
 }
 
+async function reopenConsultation(req, res, next) {
+  try {
+    const consultationId = parsePositiveInt(req.params.id);
+    if (!consultationId) {
+      throw new AppError(400, 'Invalid consultation ID.', 'VALIDATION_ERROR');
+    }
+    const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard(req.body || {});
+    const reason = sanitizeString(req.body?.reason, { maxLength: 500 });
+    const consultation = await consultationsService.reopenExpiredConsultation({
+      consultationId,
+      expectedVisitId,
+      expectedPatientId,
+      reason,
+      actorId: req.user.id,
+      actorRoles: (req.user.roles || []).map((r) => r.name || r),
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({
+      success: true,
+      message: 'Expired consultation reopened for a new 24-hour window.',
+      data: { consultation },
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function getConsultationLifecycle(req, res, next) {
+  try {
+    const consultationId = parsePositiveInt(req.params.id);
+    if (!consultationId) {
+      throw new AppError(400, 'Invalid consultation ID.', 'VALIDATION_ERROR');
+    }
+    const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard(req.query || {});
+    const events = await consultationsService.getConsultationLifecycle({
+      consultationId,
+      expectedVisitId,
+      expectedPatientId,
+    });
+    return res.status(200).json({ success: true, data: { events } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 async function completeConsultationVisit(req, res, next) {
   try {
     const visitId = parsePositiveInt(req.params.visitId);
@@ -697,6 +745,8 @@ module.exports = {
   updateConsultation,
   finalizeConsultation,
   amendConsultation,
+  reopenConsultation,
+  getConsultationLifecycle,
   addDiagnosis,
   updateDiagnosis,
   removeDiagnosis,

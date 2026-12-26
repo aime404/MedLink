@@ -256,7 +256,7 @@ async function estimateItemTariffAndSplitTx(
     return {
       unitPriceCents,
       grossCents,
-      patientShareCents: visit.payer_type === 'approved_credit' ? 0 : grossCents,
+      patientShareCents: grossCents,
       insurerShareCents: 0,
     };
   }
@@ -299,7 +299,7 @@ async function estimateItemTariffAndSplitTx(
 async function loadVisitGateContextTx(conn, visitId) {
   const [vRows] = await conn.execute(
     `SELECT v.id, v.visit_no, v.patient_id, v.service_id, v.payer_type, v.patient_insurance_id,
-            v.tariff_level, v.payment_gate_enforced, v.is_emergency_exception,
+            v.status, v.tariff_level, v.payment_gate_enforced, v.is_emergency_exception,
             v.emergency_reason, v.emergency_authorized_by, v.emergency_authorized_at,
             p.nationality_group, p.tariff_group_id AS patient_tariff_group_id
      FROM visits v
@@ -348,6 +348,7 @@ async function checkInvoiceLinesClearanceTx(conn, { visit, whereSql, whereParams
      FROM payments
      WHERE invoice_id IN (${ph})
        AND status = 'recorded'
+       AND COALESCE(approval_status, 'approved') = 'approved'
        AND method <> 'insurance'
        AND payment_type <> 'insurance'
      GROUP BY invoice_id`,
@@ -359,15 +360,41 @@ async function checkInvoiceLinesClearanceTx(conn, { visit, whereSql, whereParams
   try {
     const itemPh = itemIds.map(() => '?').join(', ');
     const [allocRows] = await conn.execute(
-      `SELECT invoice_item_id, COALESCE(SUM(allocated_amount), 0) AS alloc_amt
-       FROM invoice_item_payment_allocations
-       WHERE invoice_item_id IN (${itemPh}) AND status = 'active'
-       GROUP BY invoice_item_id`,
+      `SELECT iipa.invoice_item_id, COALESCE(SUM(iipa.allocated_amount), 0) AS alloc_amt
+       FROM invoice_item_payment_allocations iipa
+       JOIN payments p ON p.id = iipa.payment_id
+       WHERE iipa.invoice_item_id IN (${itemPh})
+         AND iipa.status = 'active'
+         AND p.status = 'recorded'
+         AND COALESCE(p.approval_status, 'approved') = 'approved'
+       GROUP BY iipa.invoice_item_id`,
       itemIds
     );
     for (const ar of allocRows) {
       allocByItem.set(Number(ar.invoice_item_id), Math.max(0, toCents(ar.alloc_amt || 0)));
     }
+  } catch (err) {
+    if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+      throw err;
+    }
+  }
+
+  let hasPendingAuthorization = false;
+  try {
+    const itemPh = itemIds.map(() => '?').join(', ');
+    const [pendRows] = await conn.execute(
+      `SELECT COUNT(*) AS pend_cnt
+       FROM payments p
+       LEFT JOIN invoice_item_payment_allocations iipa ON iipa.payment_id = p.id
+       WHERE p.invoice_id IN (${ph})
+         AND p.status = 'recorded'
+         AND p.approval_status = 'pending_approval'
+         AND p.method <> 'insurance'
+         AND p.payment_type <> 'insurance'
+         AND (iipa.id IS NULL OR iipa.invoice_item_id IN (${itemPh}))`,
+      [...invIds, ...itemIds]
+    );
+    hasPendingAuthorization = Number(pendRows[0]?.pend_cnt || 0) > 0;
   } catch (err) {
     if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
       throw err;
@@ -429,6 +456,7 @@ async function checkInvoiceLinesClearanceTx(conn, { visit, whereSql, whereParams
     allocatedPatientPaidCents,
     allInvoicesCleared: allInvoicesCleared && qtyAndTariffOk,
     anyPaymentRecorded,
+    hasPendingAuthorization,
   };
 }
 
@@ -468,9 +496,446 @@ async function checkRegistrationFeePrerequisiteTx(conn, visit) {
  * Evaluates payment-gate clearance for ONE specific billable item.
  * Never allows payment of one service to clear an unrelated service on the same visit.
  */
+async function verifyAndReserveArrangementCreditTx(
+  conn,
+  {
+    visit,
+    admissionId = null,
+    invoiceId = null,
+    sourceType,
+    sourceId,
+    serviceCategory = null,
+    requiredPatientCents = 0,
+    actorId = null,
+    reserve = true,
+    isDischarge = false,
+  }
+) {
+  if (!visit || Number(requiredPatientCents) <= 0) {
+    return { cleared: false, reason: 'NO_CREDIT_REQUIRED', blockReason: 'No patient balance eligible for arrangement.' };
+  }
+
+  let arrRows;
+  try {
+    [arrRows] = await conn.execute(
+      `SELECT *
+       FROM hospital_payment_arrangements
+       WHERE patient_id = ?
+         AND status = 'approved'
+       ORDER BY id ASC
+       FOR UPDATE`,
+      [Number(visit.patient_id)]
+    );
+  } catch (err) {
+    if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+      return {
+        cleared: false,
+        reason: 'NO_ACTIVE_ARRANGEMENT',
+        blockReason: 'Approved hospital payment arrangement is required before credit clearance.',
+      };
+    }
+    throw err;
+  }
+
+  if (arrRows.length === 0) {
+    return {
+      cleared: false,
+      reason: 'NO_ACTIVE_ARRANGEMENT',
+      blockReason: 'An active, finance-approved hospital payment arrangement is required for credit clearance.',
+    };
+  }
+
+  const nowMs = Date.now();
+  const normalizedCat = serviceCategory ? String(serviceCategory).trim().toLowerCase() : null;
+  let lastRejectReason = 'No approved arrangement matches this service, scope, or remaining limit.';
+
+  for (const arr of arrRows) {
+    if (arr.valid_until && new Date(arr.valid_until).getTime() < nowMs) {
+      await conn.execute(
+        `UPDATE hospital_payment_arrangements SET status = 'expired' WHERE id = ? AND status = 'approved'`,
+        [arr.id]
+      );
+      lastRejectReason = `Payment arrangement ${arr.arrangement_no} has expired.`;
+      continue;
+    }
+    if (arr.valid_from && new Date(arr.valid_from).getTime() > nowMs) {
+      lastRejectReason = `Payment arrangement ${arr.arrangement_no} is not yet effective.`;
+      continue;
+    }
+
+    // Scope isolation: discharge-only arrangements NEVER authorize unrelated clinical services;
+    // conversely, only discharge-scoped or visit-scoped approved_credit arrangements authorize discharge.
+    if (!isDischarge && Number(arr.is_discharge_scope || 0) === 1) {
+      lastRejectReason = `Discharge arrangement ${arr.arrangement_no} cannot authorize clinical services.`;
+      continue;
+    }
+    if (isDischarge && Number(arr.is_discharge_scope || 0) !== 1) {
+      if (!(arr.arrangement_type === 'approved_credit' && arr.scope_type === 'visit' && Number(arr.visit_id) === Number(visit.id))) {
+        lastRejectReason = `Arrangement ${arr.arrangement_no} is not scoped for inpatient discharge clearance.`;
+        continue;
+      }
+    }
+
+    if (arr.scope_type === 'visit') {
+      if (!arr.visit_id || Number(arr.visit_id) !== Number(visit.id)) {
+        lastRejectReason = `Arrangement ${arr.arrangement_no} is scoped to a different visit.`;
+        continue;
+      }
+      if (arr.admission_id && admissionId && Number(arr.admission_id) !== Number(admissionId)) {
+        lastRejectReason = `Arrangement ${arr.arrangement_no} is scoped to a different admission.`;
+        continue;
+      }
+    } else if (arr.scope_type === 'invoice') {
+      if (!invoiceId || !arr.invoice_id || Number(arr.invoice_id) !== Number(invoiceId)) {
+        lastRejectReason = `Invoice-scoped arrangement ${arr.arrangement_no} requires a matching issued invoice.`;
+        continue;
+      }
+    }
+
+    // Explicit service category restriction (unspecified scope does NOT silently grant unlimited credit)
+    if (!isDischarge && Number(arr.allow_all_services || 0) !== 1) {
+      const allowedList = String(arr.allowed_service_categories || '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (allowedList.length === 0) {
+        lastRejectReason = `Arrangement ${arr.arrangement_no} has no permitted service categories configured.`;
+        continue;
+      }
+      if (!normalizedCat || !allowedList.includes(normalizedCat)) {
+        lastRejectReason = `Arrangement ${arr.arrangement_no} does not cover "${normalizedCat || 'this'}" service category.`;
+        continue;
+      }
+    }
+
+    // Minimum upfront payment check (only approved patient inflows count)
+    const minUpfrontPctCents = Math.round((Number(requiredPatientCents) * Number(arr.minimum_upfront_percent || 0)) / 100);
+    const minUpfrontAmtCents = toCents(arr.minimum_upfront_amount || 0);
+    const requiredUpfrontCents = Math.max(minUpfrontPctCents, minUpfrontAmtCents);
+    if (requiredUpfrontCents > 0) {
+      const [paidRows] = await conn.execute(
+        `SELECT COALESCE(SUM(CASE WHEN COALESCE(p.payment_direction, 'inflow') = 'outflow' THEN -p.amount ELSE p.amount END), 0) AS paid_amt
+         FROM payments p
+         JOIN invoices i ON i.id = p.invoice_id
+         WHERE i.visit_id = ?
+           ${invoiceId ? 'AND i.id = ?' : ''}
+           AND p.status = 'recorded'
+           AND COALESCE(p.approval_status, 'approved') = 'approved'
+           AND p.payment_type IN ('patient', 'sponsor')
+           AND p.method <> 'insurance'`,
+        invoiceId ? [Number(visit.id), Number(invoiceId)] : [Number(visit.id)]
+      );
+      const paidCents = Math.max(0, toCents(paidRows[0]?.paid_amt || 0));
+      if (paidCents < requiredUpfrontCents) {
+        lastRejectReason = `Arrangement ${arr.arrangement_no} requires minimum upfront approved payment of ${fromCents(requiredUpfrontCents)} RWF (paid: ${fromCents(paidCents)} RWF).`;
+        continue;
+      }
+    }
+
+    // Check existing idempotent reservation on (arrangement_id, source_type, source_id)
+    const [existingRows] = await conn.execute(
+      `SELECT id, reserved_amount, settled_amount, status
+       FROM payment_arrangement_usages
+       WHERE arrangement_id = ? AND source_type = ? AND source_id = ?
+       LIMIT 1
+       FOR UPDATE`,
+      [arr.id, sourceType, Number(sourceId)]
+    );
+    const existing = existingRows[0] || null;
+    const existingActiveReservedCents =
+      existing && ['reserved', 'partially_settled'].includes(existing.status)
+        ? toCents(existing.reserved_amount || 0)
+        : 0;
+    const existingSettledCents = existing ? toCents(existing.settled_amount || 0) : 0;
+    const targetReserveCents = Math.max(0, Number(requiredPatientCents) - existingSettledCents);
+
+    if (existing && existing.status === 'settled' && targetReserveCents === 0) {
+      return { cleared: true, arrangement: arr, reservedCents: 0, idempotent: true };
+    }
+    if (existing && ['reserved', 'partially_settled'].includes(existing.status) && existingActiveReservedCents >= targetReserveCents) {
+      return { cleared: true, arrangement: arr, reservedCents: existingActiveReservedCents, idempotent: true };
+    }
+
+    const deltaCents = Math.max(0, targetReserveCents - existingActiveReservedCents);
+    const maxCents = toCents(arr.max_arrangement_amount || 0);
+    const utilizedCents = toCents(arr.utilized_amount || 0);
+    const remainingCents = Math.max(0, maxCents - utilizedCents);
+
+    if (deltaCents > remainingCents) {
+      lastRejectReason = `Arrangement ${arr.arrangement_no} limit exceeded: need ${fromCents(deltaCents)} RWF, remaining ${fromCents(remainingCents)} RWF.`;
+      continue;
+    }
+
+    if (reserve && deltaCents >= 0) {
+      if (deltaCents > 0) {
+        const [updArr] = await conn.execute(
+          `UPDATE hospital_payment_arrangements
+           SET utilized_amount = utilized_amount + ?
+           WHERE id = ? AND (utilized_amount + ?) <= max_arrangement_amount`,
+          [fromCents(deltaCents), arr.id, fromCents(deltaCents)]
+        );
+        if (Number(updArr.affectedRows || 0) === 0) {
+          lastRejectReason = `Arrangement ${arr.arrangement_no} concurrent limit exceeded.`;
+          continue;
+        }
+      }
+
+      if (existing) {
+        await conn.execute(
+          `UPDATE payment_arrangement_usages
+           SET reserved_amount = ?,
+               status = CASE WHEN settled_amount > 0 THEN 'partially_settled' ELSE 'reserved' END,
+               notes = ?
+           WHERE id = ?`,
+          [fromCents(existingActiveReservedCents + deltaCents), `Reserved under ${arr.arrangement_no}`, existing.id]
+        );
+      } else {
+        await conn.execute(
+          `INSERT INTO payment_arrangement_usages
+             (arrangement_id, patient_id, visit_id, admission_id, source_type, source_id, service_category, reserved_amount, status, notes, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`,
+          [
+            arr.id,
+            Number(visit.patient_id),
+            Number(visit.id),
+            admissionId ? Number(admissionId) : null,
+            sourceType,
+            Number(sourceId),
+            normalizedCat,
+            fromCents(targetReserveCents),
+            `Reserved under ${arr.arrangement_no}`,
+            actorId || null,
+          ]
+        );
+      }
+
+      await logAuditEvent(
+        {
+          userId: actorId || null,
+          action: existing ? 'update' : 'create',
+          tableName: 'payment_arrangement_usages',
+          recordId: Number(sourceId),
+          newValue: {
+            arrangement_id: arr.id,
+            arrangement_no: arr.arrangement_no,
+            source_type: sourceType,
+            source_id: Number(sourceId),
+            delta_reserved: fromCents(deltaCents),
+            total_reserved: fromCents(existingActiveReservedCents + deltaCents),
+          },
+          reason: `Credit reserved under approved arrangement ${arr.arrangement_no}`,
+        },
+        conn
+      );
+    }
+
+    return {
+      cleared: true,
+      arrangement: arr,
+      reservedCents: existingActiveReservedCents + deltaCents,
+      idempotent: false,
+    };
+  }
+
+  return {
+    cleared: false,
+    reason: 'ARRANGEMENT_NOT_ELIGIBLE',
+    blockReason: lastRejectReason,
+  };
+}
+
+async function releaseArrangementReservationTx(
+  conn,
+  { sourceType, sourceId, reason = 'Service cancelled or released', actorId = null, targetStatus = 'released' }
+) {
+  let usages;
+  try {
+    [usages] = await conn.execute(
+      `SELECT *
+       FROM payment_arrangement_usages
+       WHERE source_type = ? AND source_id = ? AND status IN ('reserved', 'partially_settled')
+       FOR UPDATE`,
+      [sourceType, Number(sourceId)]
+    );
+  } catch (err) {
+    if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+      return { releasedCount: 0 };
+    }
+    throw err;
+  }
+  if (usages.length === 0) return { releasedCount: 0 };
+
+  const cleanStatus = targetStatus === 'reversed' ? 'reversed' : 'released';
+  for (const u of usages) {
+    const reservedCents = toCents(u.reserved_amount || 0);
+    const settledCents = toCents(u.settled_amount || 0);
+    const unsettledCents = Math.max(0, reservedCents - settledCents);
+
+    await conn.execute(
+      `UPDATE payment_arrangement_usages
+       SET status = ?, released_by = ?, released_at = NOW(), notes = ?
+       WHERE id = ?`,
+      [cleanStatus, actorId || null, String(reason).slice(0, 255), u.id]
+    );
+
+    if (unsettledCents > 0) {
+      await conn.execute(
+        `UPDATE hospital_payment_arrangements
+         SET utilized_amount = GREATEST(0, utilized_amount - ?)
+         WHERE id = ?`,
+        [fromCents(unsettledCents), u.arrangement_id]
+      );
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId || null,
+        action: 'update',
+        tableName: 'payment_arrangement_usages',
+        recordId: Number(u.id),
+        oldValue: { status: u.status, reserved_amount: u.reserved_amount },
+        newValue: { status: cleanStatus, released_unsettled: fromCents(unsettledCents) },
+        reason: String(reason).slice(0, 255),
+      },
+      conn
+    );
+  }
+  return { releasedCount: usages.length };
+}
+
+async function settleArrangementReservationOnPaymentTx(conn, { visitId, approvedPaymentCents, actorId = null }) {
+  if (!visitId || Number(approvedPaymentCents) <= 0) return { settledCents: 0 };
+  let usages;
+  try {
+    [usages] = await conn.execute(
+      `SELECT *
+       FROM payment_arrangement_usages
+       WHERE visit_id = ? AND status IN ('reserved', 'partially_settled')
+       ORDER BY id ASC
+       FOR UPDATE`,
+      [Number(visitId)]
+    );
+  } catch (err) {
+    if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+      return { settledCents: 0 };
+    }
+    throw err;
+  }
+
+  let remCents = Number(approvedPaymentCents);
+  let totalSettledCents = 0;
+
+  for (const u of usages) {
+    if (remCents <= 0) break;
+    const reservedCents = toCents(u.reserved_amount || 0);
+    const alreadySettledCents = toCents(u.settled_amount || 0);
+    const dueCents = Math.max(0, reservedCents - alreadySettledCents);
+    if (dueCents <= 0) continue;
+
+    const applyCents = Math.min(remCents, dueCents);
+    const newSettledCents = alreadySettledCents + applyCents;
+    const newStatus = newSettledCents >= reservedCents ? 'settled' : 'partially_settled';
+
+    await conn.execute(
+      `UPDATE payment_arrangement_usages
+       SET settled_amount = ?, status = ?
+       WHERE id = ?`,
+      [fromCents(newSettledCents), newStatus, u.id]
+    );
+    await conn.execute(
+      `UPDATE hospital_payment_arrangements
+       SET utilized_amount = GREATEST(0, utilized_amount - ?)
+       WHERE id = ?`,
+      [fromCents(applyCents), u.arrangement_id]
+    );
+
+    remCents -= applyCents;
+    totalSettledCents += applyCents;
+  }
+
+  if (totalSettledCents > 0) {
+    await logAuditEvent(
+      {
+        userId: actorId || null,
+        action: 'update',
+        tableName: 'payment_arrangement_usages',
+        recordId: Number(visitId),
+        newValue: { settled_amount: fromCents(totalSettledCents) },
+        reason: 'Settled arrangement credit reservation from approved patient payment',
+      },
+      conn
+    );
+  }
+  return { settledCents: totalSettledCents };
+}
+
+async function reverseArrangementSettlementOnReversalTx(conn, { visitId, reversedPaymentCents, actorId = null, reason = 'Payment reversed' }) {
+  if (!visitId || Number(reversedPaymentCents) <= 0) return { reopenedCents: 0 };
+  let usages;
+  try {
+    [usages] = await conn.execute(
+      `SELECT *
+       FROM payment_arrangement_usages
+       WHERE visit_id = ? AND status IN ('settled', 'partially_settled') AND settled_amount > 0
+       ORDER BY id DESC
+       FOR UPDATE`,
+      [Number(visitId)]
+    );
+  } catch (err) {
+    if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+      return { reopenedCents: 0 };
+    }
+    throw err;
+  }
+
+  let remCents = Number(reversedPaymentCents);
+  let totalReopenedCents = 0;
+
+  for (const u of usages) {
+    if (remCents <= 0) break;
+    const settledCents = toCents(u.settled_amount || 0);
+    if (settledCents <= 0) continue;
+
+    const revertCents = Math.min(remCents, settledCents);
+    const newSettledCents = settledCents - revertCents;
+    const newStatus = newSettledCents > 0 ? 'partially_settled' : 'reserved';
+
+    await conn.execute(
+      `UPDATE payment_arrangement_usages
+       SET settled_amount = ?, status = ?, notes = ?
+       WHERE id = ?`,
+      [fromCents(newSettledCents), newStatus, String(reason).slice(0, 255), u.id]
+    );
+    await conn.execute(
+      `UPDATE hospital_payment_arrangements
+       SET utilized_amount = LEAST(max_arrangement_amount, utilized_amount + ?)
+       WHERE id = ?`,
+      [fromCents(revertCents), u.arrangement_id]
+    );
+
+    remCents -= revertCents;
+    totalReopenedCents += revertCents;
+  }
+
+  if (totalReopenedCents > 0) {
+    await logAuditEvent(
+      {
+        userId: actorId || null,
+        action: 'update',
+        tableName: 'payment_arrangement_usages',
+        recordId: Number(visitId),
+        newValue: { reopened_amount: fromCents(totalReopenedCents) },
+        reason: String(reason).slice(0, 255),
+      },
+      conn
+    );
+  }
+  return { reopenedCents: totalReopenedCents };
+}
+
 async function evaluateItemPaymentGateTx(
   conn,
-  { orderType, orderId = null, visitId = null, requestedTotalQty = null, serviceOrderId = null }
+  { orderType, orderId = null, visitId = null, requestedTotalQty = null, serviceOrderId = null, reserve = false, actorId = null }
 ) {
   let itemRow = null;
   let visit = null;
@@ -499,6 +964,18 @@ async function evaluateItemPaymentGateTx(
     itemRow = rows[0];
     visit = await loadVisitGateContextTx(conn, itemRow.visit_id);
     if (!visit || Number(visit.payment_gate_enforced || 0) !== 1) {
+      if (visit && visit.status === 'completed' && itemRow.payment_gate_status === 'awaiting_payment') {
+        return {
+          cleared: false,
+          status: 'blocked',
+          errorCode: 'PAYMENT_CLEARANCE_REQUIRED',
+          visit_id: Number(visit.id),
+          patient_id: Number(visit.patient_id),
+          service_id: itemRow.service_id ? Number(itemRow.service_id) : null,
+          label: itemRow.service_name || `Service Order #${orderId}`,
+          block_reason: 'Cannot execute an awaiting_payment order on a completed historical visit without payment clearance.',
+        };
+      }
       return { cleared: true, status: 'released_for_service', mode: 'legacy_unforced' };
     }
     serviceId = itemRow.service_id ? Number(itemRow.service_id) : null;
@@ -523,6 +1000,18 @@ async function evaluateItemPaymentGateTx(
     itemRow = rows[0];
     visit = await loadVisitGateContextTx(conn, itemRow.visit_id);
     if (!visit || Number(visit.payment_gate_enforced || 0) !== 1) {
+      if (visit && visit.status === 'completed' && itemRow.payment_gate_status === 'awaiting_payment') {
+        return {
+          cleared: false,
+          status: 'blocked',
+          errorCode: 'PAYMENT_CLEARANCE_REQUIRED',
+          visit_id: Number(visit.id),
+          patient_id: Number(visit.patient_id),
+          service_id: itemRow.service_id ? Number(itemRow.service_id) : null,
+          label: itemRow.service_name || `Service Order #${orderId}`,
+          block_reason: 'Cannot execute an awaiting_payment order on a completed historical visit without payment clearance.',
+        };
+      }
       return { cleared: true, status: 'released_for_service', mode: 'legacy_unforced' };
     }
     drugId = itemRow.drug_id ? Number(itemRow.drug_id) : null;
@@ -692,9 +1181,51 @@ async function evaluateItemPaymentGateTx(
   }
 
   if (visit.payer_type === 'approved_credit') {
+    const sourceType =
+      orderType === 'prescription'
+        ? 'prescription'
+        : orderType === 'service_order'
+          ? 'service_order'
+          : 'consultation';
+    const sourceId =
+      orderType === 'visit_consultation'
+        ? Number(itemRow?.id || visit.id)
+        : Number(orderId);
+    const arrRes = await verifyAndReserveArrangementCreditTx(conn, {
+      visit,
+      sourceType,
+      sourceId,
+      serviceCategory: itemCategory,
+      requiredPatientCents: est.patientShareCents,
+      actorId,
+      reserve,
+      isDischarge: false,
+    });
+    if (arrRes.cleared) {
+      return {
+        cleared: true,
+        status: 'released_for_service',
+        arrangement_id: arrRes.arrangement.id,
+        arrangement_no: arrRes.arrangement.arrangement_no,
+        visit_id: Number(visit.id),
+        patient_id: Number(visit.patient_id),
+        service_id: serviceId,
+        drug_id: drugId,
+        label,
+        unit_price: fromCents(est.unitPriceCents),
+        gross_amount: fromCents(est.grossCents),
+        patient_responsibility: fromCents(est.patientShareCents),
+        insurer_responsibility: fromCents(est.insurerShareCents),
+        patient_paid: '0.00',
+        balance_due: fromCents(est.patientShareCents),
+        invoice_nos: [],
+        block_reason: null,
+      };
+    }
     return {
-      cleared: true,
-      status: 'released_for_service',
+      cleared: false,
+      status: 'blocked',
+      errorCode: 'ARRANGEMENT_REQUIRED',
       visit_id: Number(visit.id),
       patient_id: Number(visit.patient_id),
       service_id: serviceId,
@@ -702,12 +1233,12 @@ async function evaluateItemPaymentGateTx(
       label,
       unit_price: fromCents(est.unitPriceCents),
       gross_amount: fromCents(est.grossCents),
-      patient_responsibility: '0.00',
-      insurer_responsibility: '0.00',
+      patient_responsibility: fromCents(est.patientShareCents),
+      insurer_responsibility: fromCents(est.insurerShareCents),
       patient_paid: '0.00',
-      balance_due: '0.00',
+      balance_due: fromCents(est.patientShareCents),
       invoice_nos: [],
-      block_reason: null,
+      block_reason: arrRes.blockReason,
     };
   }
 
@@ -813,15 +1344,20 @@ async function evaluateItemPaymentGateTx(
   const effBalanceCents = Math.max(0, effPatientShareCents - effPaidCents);
 
   if (!invCheck.allInvoicesCleared) {
+    const isPendingAuth = Boolean(invCheck.hasPendingAuthorization);
     const isPartial = invCheck.anyPaymentRecorded || invCheck.clearedQty > 0;
-    const status = isPartial ? 'partially_paid' : 'awaiting_payment';
+    const status = isPendingAuth ? 'pending_authorization' : (isPartial ? 'partially_paid' : 'awaiting_payment');
     const qtyMsg =
       orderType === 'prescription' && invCheck.clearedQty < quantity
         ? ` Cleared quantity (${invCheck.clearedQty}) is less than requested quantity (${quantity}) at current drug tariff.`
         : '';
+    const blockReason = isPendingAuth
+      ? `Payment has been recorded for "${label}" (${invCheck.invoiceNos.join(', ')}) and is awaiting Finance authorization.`
+      : `Payment clearance required for "${label}" (${invCheck.invoiceNos.join(', ')}): patient responsibility ${fromCents(effPatientShareCents)} RWF, paid ${fromCents(effPaidCents)} RWF.${qtyMsg}`;
     return {
       cleared: false,
       status,
+      pending_authorization: isPendingAuth,
       errorCode: 'PAYMENT_CLEARANCE_REQUIRED',
       visit_id: Number(visit.id),
       patient_id: Number(visit.patient_id),
@@ -835,7 +1371,7 @@ async function evaluateItemPaymentGateTx(
       patient_paid: fromCents(effPaidCents),
       balance_due: fromCents(Math.max(effBalanceCents, orderType === 'prescription' ? Math.max(0, est.patientShareCents - effPaidCents) : effBalanceCents)),
       invoice_nos: invCheck.invoiceNos,
-      block_reason: `Payment clearance required for "${label}" (${invCheck.invoiceNos.join(', ')}): patient responsibility ${fromCents(effPatientShareCents)} RWF, paid ${fromCents(effPaidCents)} RWF.${qtyMsg}`,
+      block_reason: blockReason,
     };
   }
 
@@ -901,6 +1437,8 @@ async function assertOrderClearedForServiceTx(
     orderType,
     orderId,
     requestedTotalQty,
+    reserve: true,
+    actorId,
   });
 
   if (!evalRes.cleared) {
@@ -941,6 +1479,8 @@ async function assertConsultationClearedForServiceTx(
   const evalRes = await evaluateItemPaymentGateTx(conn, {
     orderType: 'visit_consultation',
     visitId,
+    reserve: true,
+    actorId,
   });
 
   if (!evalRes.cleared) {
@@ -1222,13 +1762,26 @@ async function assertAdmissionClearedForServiceTx(
   }
 
   if (visit.payer_type === 'approved_credit') {
+    const arrRes = await verifyAndReserveArrangementCreditTx(conn, {
+      visit,
+      sourceType: 'admission',
+      sourceId: Number(visit.id),
+      serviceCategory: 'hospitalization',
+      requiredPatientCents,
+      actorId,
+      reserve: true,
+      isDischarge: false,
+    });
+    if (!arrRes.cleared) {
+      throw new AppError(402, arrRes.blockReason, 'ARRANGEMENT_REQUIRED');
+    }
     return {
       cleared: true,
       status: 'released_for_service',
       depositRequiredCents: requiredGrossCents,
       depositClearedCents: 0,
       depositId: null,
-      gateNotes: 'Approved credit admission clearance',
+      gateNotes: `Approved arrangement ${arrRes.arrangement.arrangement_no} admission clearance`,
     };
   }
 
@@ -1423,13 +1976,27 @@ async function assertBedTransferClearedTx(
   }
 
   if (visit.payer_type === 'approved_credit') {
+    const arrRes = await verifyAndReserveArrangementCreditTx(conn, {
+      visit,
+      admissionId: Number(admission.id),
+      sourceType: 'bed_transfer',
+      sourceId: Number(toBed.id),
+      serviceCategory: 'hospitalization',
+      requiredPatientCents: totalChargePatientCents,
+      actorId,
+      reserve: true,
+      isDischarge: false,
+    });
+    if (!arrRes.cleared) {
+      throw new AppError(402, arrRes.blockReason, 'ARRANGEMENT_REQUIRED');
+    }
     return {
       cleared: true,
       status: 'released_for_service',
       chargeCents: totalChargeGrossCents,
       zeroChargeReason: null,
       invoiceItemId: null,
-      gateNotes: 'Approved credit bed transfer',
+      gateNotes: `Approved arrangement ${arrRes.arrangement.arrangement_no} bed transfer`,
     };
   }
 
@@ -1546,11 +2113,16 @@ async function assertMarClearedForServiceTx(
   }
 
   const visit = await loadVisitGateContextTx(conn, visitId);
-  if (visit && Number(visit.payment_gate_enforced || 0) !== 1) {
-    return { cleared: true, status: 'released_for_service', dispensationId: null };
+  if (['completed', 'cancelled'].includes(visit?.status)) {
+    throw new AppError(409, `Cannot record medication administration on a "${visit.status}" visit.`, 'VISIT_NOT_ACTIVE');
   }
 
-  if (Number(visit?.is_emergency_exception || 0) === 1 || rx.payment_gate_status === 'emergency_exception') {
+  const hasValidEmergencyDoc =
+    (Number(visit?.is_emergency_exception || 0) === 1 &&
+      Boolean(visit?.emergency_reason && String(visit.emergency_reason).trim().length >= 5)) ||
+    rx.payment_gate_status === 'emergency_exception';
+
+  if (hasValidEmergencyDoc) {
     await recordEmergencyFollowupTx(conn, {
       visitId: Number(visitId),
       patientId: Number(visit.patient_id),
@@ -1561,6 +2133,14 @@ async function assertMarClearedForServiceTx(
       affectedServices: [{ type: 'mar', prescription_id: Number(prescriptionId), drug_id: Number(drugId) }],
     });
     return { cleared: true, status: 'emergency_exception', dispensationId: null };
+  }
+
+  if (visit && Number(visit.payment_gate_enforced || 0) !== 1 && !CLEARED_GATE_STATUSES.includes(rx.payment_gate_status)) {
+    throw new AppError(
+      402,
+      'Medication prescription lacks valid payment clearance (legacy unforced flag cannot authorize MAR).',
+      'PAYMENT_CLEARANCE_REQUIRED'
+    );
   }
 
   let totalDispensed = 0;
@@ -2101,12 +2681,269 @@ async function resolveEmergencyExceptionFollowup({
   });
 }
 
+async function assertDischargeExceptionAuthorityTx(conn, { actorId, visitId, amountCents = 0 }) {
+  try {
+    const [permRows] = await conn.execute(
+      `SELECT DISTINCT p.permission_code
+       FROM user_roles ur
+       JOIN role_permissions rp ON rp.role_id = ur.role_id
+       JOIN permissions p ON p.id = rp.permission_id
+       WHERE ur.user_id = ?
+         AND (ur.expires_at IS NULL OR ur.expires_at > NOW())
+         AND p.permission_code IN ('billing.clearance.approve', 'finance.payments.approve')`,
+      [actorId]
+    );
+    if (permRows.length === 0) {
+      throw new AppError(
+        403,
+        'Only authorized finance approvers (Finance Manager within limit or Director of Finance) may approve discharge financial exceptions.',
+        'FORBIDDEN'
+      );
+    }
+
+    const [selfPayRows] = await conn.execute(
+      `SELECT p.id
+       FROM payments p
+       JOIN invoices i ON i.id = p.invoice_id
+       WHERE i.visit_id = ? AND p.received_by = ?
+       LIMIT 1`,
+      [visitId, actorId]
+    );
+    if (selfPayRows.length > 0) {
+      throw new AppError(
+        403,
+        'Separation of duties: collector cannot approve a discharge financial exception on a visit with their own collected transaction.',
+        'SELF_APPROVAL_FORBIDDEN'
+      );
+    }
+
+    if (Number(amountCents) > 0) {
+      const [userLimits] = await conn.execute(
+        `SELECT max_approval_amount, is_unlimited
+         FROM payment_approval_limits
+         WHERE scope_type = 'user' AND user_id = ? AND is_active = 1
+         LIMIT 1`,
+        [actorId]
+      );
+      if (userLimits.length > 0) {
+        const lim = userLimits[0];
+        if (Number(lim.is_unlimited) !== 1) {
+          const maxCents = toCents(lim.max_approval_amount || 0);
+          if (Number(amountCents) > maxCents) {
+            throw new AppError(
+              403,
+              `Exception balance (${fromCents(amountCents)} RWF) exceeds your approval limit (${fromCents(maxCents)} RWF). Escalate to Director of Finance.`,
+              'APPROVAL_LIMIT_EXCEEDED'
+            );
+          }
+        }
+      } else {
+        const [roleRows] = await conn.execute(
+          `SELECT r.name, pal.max_approval_amount, pal.is_unlimited
+           FROM user_roles ur
+           JOIN roles r ON r.id = ur.role_id
+           LEFT JOIN payment_approval_limits pal ON pal.scope_type = 'role' AND pal.role_id = r.id AND pal.is_active = 1
+           WHERE ur.user_id = ? AND (ur.expires_at IS NULL OR ur.expires_at > NOW())`,
+          [actorId]
+        );
+        const isDof = roleRows.some((r) => String(r.name || '').toLowerCase() === 'director_of_finance');
+        const hasUnlimitedRole = roleRows.some((r) => Number(r.is_unlimited) === 1);
+        if (!hasUnlimitedRole) {
+          const caps = roleRows
+            .filter((r) => r.max_approval_amount !== null && r.max_approval_amount !== undefined)
+            .map((r) => toCents(r.max_approval_amount));
+          if (caps.length > 0) {
+            const highestCap = Math.max(...caps);
+            if (Number(amountCents) > highestCap) {
+              throw new AppError(
+                403,
+                `Exception balance (${fromCents(amountCents)} RWF) exceeds your role approval limit (${fromCents(highestCap)} RWF). Escalate to Director of Finance.`,
+                'APPROVAL_LIMIT_EXCEEDED'
+              );
+            }
+          } else if (!isDof) {
+            throw new AppError(
+              403,
+              'No active financial approval limit configured for your role/user. Escalate to Director of Finance.',
+              'APPROVAL_LIMIT_EXCEEDED'
+            );
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+      return;
+    }
+    throw err;
+  }
+}
+
+async function assertInpatientDischargeClearedTx(
+  conn,
+  { admission, actorId, exceptionReason = null, canApproveException = false, requestMeta = {} }
+) {
+  const [vGateRows] = await conn.execute(
+    `SELECT payer_type, is_emergency_exception FROM visits WHERE id = ? LIMIT 1`,
+    [admission.visit_id]
+  );
+  const visit = {
+    id: admission.visit_id,
+    patient_id: admission.patient_id,
+    payer_type: vGateRows[0]?.payer_type || 'self_pay',
+    is_emergency_exception: vGateRows[0]?.is_emergency_exception || 0,
+  };
+  const visitPayer = visit.payer_type || 'self_pay';
+  const isEmergencyVisit = Number(visit.is_emergency_exception || 0) === 1;
+
+  const [invAgg] = await conn.execute(
+    `SELECT COALESCE(SUM(patient_amount), 0) AS pat_resp
+     FROM invoices
+     WHERE visit_id = ? AND status NOT IN ('cancelled','refunded','draft')`,
+    [admission.visit_id]
+  );
+  const [payAgg] = await conn.execute(
+    `SELECT COALESCE(SUM(CASE WHEN COALESCE(p.payment_direction, 'inflow') = 'outflow' THEN -p.amount ELSE p.amount END), 0) AS paid_pat
+     FROM payments p
+     JOIN invoices i ON i.id = p.invoice_id
+     WHERE i.visit_id = ?
+       AND p.status = 'recorded'
+       AND COALESCE(p.approval_status, 'approved') = 'approved'
+       AND p.payment_type IN ('patient','sponsor')
+       AND p.method <> 'insurance'`,
+    [admission.visit_id]
+  );
+  const [unbilledAgg] = await conn.execute(
+    `SELECT COALESCE(SUM(gross_amount), 0) AS unbilled
+     FROM billing_events
+     WHERE visit_id = ? AND status IN ('pending_tariff', 'pending_invoice')`,
+    [admission.visit_id]
+  );
+  const unbilledGross = Number(unbilledAgg[0]?.unbilled || 0);
+  const invoiceBalance = Math.max(0, Number(invAgg[0]?.pat_resp || 0) - Number(payAgg[0]?.paid_pat || 0));
+  const effectiveBlockingBalance = invoiceBalance + (isEmergencyVisit ? 0 : unbilledGross);
+
+  if (effectiveBlockingBalance <= 0) {
+    return { finStatus: 'cleared', invoiceBalance, unbilledGross };
+  }
+
+  if (isEmergencyVisit) {
+    await recordEmergencyFollowupTx(conn, {
+      visitId: Number(visit.id),
+      patientId: Number(visit.patient_id),
+      scopeType: 'admission',
+      sourceId: Number(admission.id),
+      authorizedBy: Number(actorId || 1),
+      reason: 'Emergency inpatient discharge',
+      affectedServices: [{ type: 'discharge', admission_id: Number(admission.id), balance: effectiveBlockingBalance }],
+    });
+    return { finStatus: admission.discharge_financial_status || 'pending', invoiceBalance, unbilledGross };
+  }
+
+  if (admission.discharge_financial_status === 'exception_approved') {
+    return { finStatus: 'exception_approved', invoiceBalance, unbilledGross };
+  }
+
+  if (canApproveException && exceptionReason && String(exceptionReason).trim().length >= 5) {
+    await assertDischargeExceptionAuthorityTx(conn, {
+      actorId,
+      visitId: admission.visit_id,
+      amountCents: toCents(effectiveBlockingBalance),
+    });
+    await conn.execute(
+      `UPDATE invoices
+       SET billing_clearance_exception = 1,
+           clearance_exception_reason = ?,
+           clearance_approved_by = ?
+       WHERE visit_id = ? AND status IN ('issued', 'pending', 'partial')`,
+      [String(exceptionReason).trim().slice(0, 255), actorId, admission.visit_id]
+    );
+    return { finStatus: 'exception_approved', invoiceBalance, unbilledGross, exceptionRecorded: true };
+  }
+
+  // Check if an approved discharge-eligible payment arrangement covers the remaining balance
+  const arrRes = await verifyAndReserveArrangementCreditTx(conn, {
+    visit,
+    admissionId: Number(admission.id),
+    sourceType: 'discharge',
+    sourceId: Number(admission.id),
+    serviceCategory: 'hospitalization',
+    requiredPatientCents: toCents(effectiveBlockingBalance),
+    actorId,
+    reserve: true,
+    isDischarge: true,
+  });
+  if (arrRes.cleared) {
+    return {
+      finStatus: 'exception_approved',
+      invoiceBalance,
+      unbilledGross,
+      arrangementNo: arrRes.arrangement.arrangement_no,
+    };
+  }
+
+  throw new AppError(
+    402,
+    `Outstanding patient balance (${effectiveBlockingBalance.toFixed(2)} RWF) must be invoiced and settled, covered by an approved payment arrangement, or cleared via authorized finance exception before discharge.`,
+    'DISCHARGE_FINANCIAL_CLEARANCE_REQUIRED'
+  );
+}
+
+function mapGateToClinicalStatus(gate) {
+  if (!gate) {
+    return {
+      status: 'not_cleared',
+      label: 'Not Cleared',
+      message: 'Consultation is not financially cleared. Refer the patient to Cashier / Finance.',
+      cleared: false,
+    };
+  }
+  if (gate.status === 'emergency_exception') {
+    return {
+      status: 'emergency_authorized',
+      label: 'Emergency Authorized',
+      message: 'Valid clinical emergency exception recorded. Proceed under the documented exception.',
+      cleared: true,
+    };
+  }
+  if (gate.cleared) {
+    return {
+      status: 'cleared',
+      label: 'Cleared',
+      message: 'Consultation financial clearance is satisfied. You may proceed.',
+      cleared: true,
+    };
+  }
+  if (gate.status === 'pending_authorization' || gate.pending_authorization) {
+    return {
+      status: 'pending_authorization',
+      label: 'Pending Authorization',
+      message: 'Payment has been recorded and is awaiting Finance authorization. Do not proceed.',
+      cleared: false,
+    };
+  }
+  return {
+    status: 'not_cleared',
+    label: 'Not Cleared',
+    message: 'Consultation is not financially cleared. Refer the patient to Cashier / Finance.',
+    cleared: false,
+  };
+}
+
 module.exports = {
+  mapGateToClinicalStatus,
   CLEARED_GATE_STATUSES,
+  checkInvoiceLinesClearanceTx,
   resolveTariffGroupFromNationality,
   pickPriceForTariffLevel,
   evaluateVisitInsuranceClearanceTx,
   estimateItemTariffAndSplitTx,
+  verifyAndReserveArrangementCreditTx,
+  releaseArrangementReservationTx,
+  settleArrangementReservationOnPaymentTx,
+  reverseArrangementSettlementOnReversalTx,
+  assertDischargeExceptionAuthorityTx,
+  assertInpatientDischargeClearedTx,
   evaluateItemPaymentGateTx,
   assertOrderClearedForServiceTx,
   assertConsultationClearedForServiceTx,

@@ -3,7 +3,12 @@ const { logAuditEvent } = require('./audit.service');
 const { toCents, fromCents, generateCode, formatDateOnly } = require('../utils/money');
 
 function resolvePaymentAccountCode(method) {
-  return method === 'cash' ? '1010' : '1020';
+  const m = String(method || '').trim().toLowerCase();
+  if (m === 'cash') return '1010';
+  if (m === 'momo') return '1030';
+  if (m === 'airtel') return '1035';
+  if (m === 'card') return '1040';
+  return '1020';
 }
 
 /**
@@ -42,6 +47,7 @@ async function postJournalEntryTx(
     facilityId = null,
     reversedEntryId = null,
     reversalReason = null,
+    allowClosedPeriodAdjustment = false,
     requestMeta = {},
   }
 ) {
@@ -106,6 +112,26 @@ async function postJournalEntryTx(
   const entryNo = generateCode('JE');
   const effDate = formatDateOnly(entryDate) || new Date().toISOString().slice(0, 10);
 
+  if (!allowClosedPeriodAdjustment) {
+    const [closedPeriods] = await conn.execute(
+      `SELECT id, period_code, start_date, end_date
+       FROM accounting_periods
+       WHERE status = 'closed'
+         AND ? BETWEEN start_date AND end_date
+         AND (? IS NULL OR facility_id IS NULL OR facility_id = ?)
+       LIMIT 1`,
+      [effDate, facilityId || null, facilityId || null]
+    );
+    if (closedPeriods.length > 0) {
+      const cp = closedPeriods[0];
+      throw new AppError(
+        409,
+        `Accounting period ${cp.period_code} (${cp.start_date} to ${cp.end_date}) is closed. Backdated postings require period reopening.`,
+        'ACCOUNTING_PERIOD_CLOSED'
+      );
+    }
+  }
+
   const [ins] = await conn.execute(
     `INSERT INTO journal_entries
        (entry_no, entry_date, source_type, source_id, description, status, reversed_entry_id, reversal_reason, posted_by, facility_id)
@@ -145,7 +171,7 @@ async function postJournalEntryTx(
  * Convenience helper for automated GL posting from operational workflows using account codes.
  * Gracefully no-ops if COA rows are absent in unit-test mock DBs.
  */
-async function postSystemJournalByCodesTx(conn, { entryDate = null, sourceType, sourceId = null, description, lines = [], actorId, requestMeta = {} }) {
+async function postSystemJournalByCodesTx(conn, { entryDate = null, sourceType, sourceId = null, description, lines = [], actorId, facilityId = null, requestMeta = {} }) {
   const nonZeroLines = lines.filter((l) => toCents(l.debitAmount || 0) > 0 || toCents(l.creditAmount || 0) > 0);
   if (nonZeroLines.length < 2) return null;
 
@@ -171,6 +197,7 @@ async function postSystemJournalByCodesTx(conn, { entryDate = null, sourceType, 
     description,
     lines: resolved,
     actorId,
+    facilityId,
     requestMeta,
   });
 }

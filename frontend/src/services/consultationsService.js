@@ -117,3 +117,15 @@ export async function completeServiceOrderProcedure(orderId, payload = {}) {
   const response = await apiClient.post(`/clinical/service-orders/${orderId}/complete`, payload);
   return response.data?.data;
 }
+
+export async function reopenConsultation(consultationId, payload) {
+  const response = await apiClient.post(`/clinical/consultations/${consultationId}/reopen`, payload);
+  return response.data?.data;
+}
+
+export async function getConsultationLifecycle(consultationId, params = {}) {
+  const response = await apiClient.get(`/clinical/consultations/${consultationId}/lifecycle`, {
+    params,
+  });
+  return response.data?.data;
+}

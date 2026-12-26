@@ -14,6 +14,7 @@ import { getVisitOptions } from '../services/visitsService';
 import { listDoctorQueue } from '../services/consultationsService';
 import StatCard from '../components/common/StatCard';
 import StatusBadge from '../components/common/StatusBadge';
+import ClinicalClearanceBadge from '../components/common/ClinicalClearanceBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import EmptyState from '../components/common/EmptyState';
@@ -243,6 +244,9 @@ export default function DoctorWorkstationPage() {
                               {v.patient_name}
                             </Link>
                             {v.urgent_flagged && <StatusBadge label="Urgent" tone="red" />}
+                            {Boolean(v.requires_clinical_followup) && (
+                              <StatusBadge label="Clinical Follow-Up" tone="amber" />
+                            )}
                           </div>
                           <p className="font-mono text-[11px] text-slate-500">
                             {v.patient_no} · {v.patient_sex} · DOB {v.patient_dob}
@@ -264,6 +268,9 @@ export default function DoctorWorkstationPage() {
                           <div className="flex flex-col items-start gap-1">
                             <StatusBadge label={qBadge.label} tone={qBadge.tone} />
                             <StatusBadge label={vBadge.label} tone={vBadge.tone} />
+                            {v.consultation_clinical_status?.status && (
+                              <ClinicalClearanceBadge status={v.consultation_clinical_status.status} />
+                            )}
                           </div>
                         </td>
                         <td className="px-5 py-3.5 text-xs text-slate-600 space-y-0.5">

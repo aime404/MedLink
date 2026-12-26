@@ -33,6 +33,7 @@ import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import EmptyState from '../components/common/EmptyState';
 import Pagination from '../components/common/Pagination';
+import GoogleCalendarSyncPanel from '../components/appointments/GoogleCalendarSyncPanel';
 import { formatDateTime, formatNumber } from '../utils/formatters';
 import { PAYER_TYPE_LABELS, VISIT_TYPES } from '../utils/visitsHelpers';
 import {
@@ -1123,6 +1124,10 @@ export default function AppointmentsPage() {
           </div>
         </div>
       </div>
+
+      {hasPermission(user, 'calendar.google.sync') && (
+        <GoogleCalendarSyncPanel canConnect={hasPermission(user, 'calendar.google.connect')} />
+      )}
 
       {/* Appointments Table */}
       <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden">

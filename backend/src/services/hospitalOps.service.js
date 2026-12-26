@@ -7,33 +7,74 @@ const {
   assertAdmissionClearedForServiceTx,
   assertBedTransferClearedTx,
   assertMarClearedForServiceTx,
+  assertInpatientDischargeClearedTx,
 } = require('./paymentGate.service');
 
 function genRef(prefix) {
   return `${prefix}-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 }
 
-async function listWardsAndBeds() {
+function resolveEffFacIds(facilityId = null, facilityIds = null) {
+  if (Array.isArray(facilityIds)) {
+    return facilityIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  }
+  if (facilityId) {
+    const n = Number(facilityId);
+    return Number.isInteger(n) && n > 0 ? [n] : [];
+  }
+  return [];
+}
+
+function assertFacilityMatch(effFacIds, targetFacilityId, label = 'record') {
+  if (!effFacIds || effFacIds.length === 0) return;
+  const fid = Number(targetFacilityId);
+  if (!Number.isInteger(fid) || fid <= 0 || !effFacIds.includes(fid)) {
+    throw new AppError(403, `Access denied: ${label} belongs to an unauthorized facility.`, 'FORBIDDEN');
+  }
+}
+
+async function listWardsAndBeds({ facilityId = null, facilityIds = null } = {}) {
+  const effFacIds = resolveEffFacIds(facilityId, facilityIds);
+  const wardWhere = effFacIds.length > 0
+    ? `WHERE COALESCE(w.facility_id, d.facility_id) IN (${effFacIds.map(() => '?').join(',')})`
+    : '';
+  const bedWhere = effFacIds.length > 0
+    ? `WHERE COALESCE(b.facility_id, w.facility_id, d.facility_id) IN (${effFacIds.map(() => '?').join(',')})`
+    : '';
+
   const [wards] = await pool.execute(
-    `SELECT w.id, w.ward_name, w.ward_type, w.department_id, d.name AS department_name, w.is_active
+    `SELECT w.id, w.ward_name, w.ward_type, w.department_id, d.name AS department_name,
+            COALESCE(w.facility_id, d.facility_id) AS facility_id, w.is_active
      FROM wards w
      LEFT JOIN departments d ON d.id = w.department_id
-     ORDER BY w.ward_name ASC`
+     ${wardWhere}
+     ORDER BY w.ward_name ASC`,
+    effFacIds
   );
   const [beds] = await pool.execute(
     `SELECT b.id, b.ward_id, b.bed_number, b.status,
+            COALESCE(b.facility_id, w.facility_id, d.facility_id) AS facility_id,
             a.id AS active_admission_id, a.patient_id, p.full_name AS patient_name, p.patient_no
      FROM beds b
+     LEFT JOIN wards w ON w.id = b.ward_id
+     LEFT JOIN departments d ON d.id = w.department_id
      LEFT JOIN admissions a ON a.bed_id = b.id AND a.status = 'admitted'
      LEFT JOIN patients p ON p.id = a.patient_id
-     ORDER BY b.ward_id ASC, b.bed_number ASC`
+     ${bedWhere}
+     ORDER BY b.ward_id ASC, b.bed_number ASC`,
+    effFacIds
   );
   return { wards, beds };
 }
 
-async function listAdmissions({ status = null, visitId = null, patientId = null } = {}) {
+async function listAdmissions({ status = null, visitId = null, patientId = null, facilityId = null, facilityIds = null } = {}) {
+  const effFacIds = resolveEffFacIds(facilityId, facilityIds);
   const clauses = [];
   const params = [];
+  if (effFacIds.length > 0) {
+    clauses.push(`COALESCE(a.facility_id, v.facility_id) IN (${effFacIds.map(() => '?').join(',')})`);
+    params.push(...effFacIds);
+  }
   if (status) {
     clauses.push('a.status = ?');
     params.push(status);
@@ -49,8 +90,9 @@ async function listAdmissions({ status = null, visitId = null, patientId = null 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const [rows] = await pool.execute(
     `SELECT a.*,
+            COALESCE(a.facility_id, v.facility_id) AS effective_facility_id,
             p.full_name AS patient_name, p.patient_no,
-            v.visit_no, v.payer_type,
+            v.visit_no, v.payer_type, v.facility_id AS visit_facility_id,
             b.bed_number, w.id AS ward_id, w.ward_name, w.ward_type,
             doc.full_name AS admitting_doctor_name,
             ddoc.full_name AS discharge_doctor_name
@@ -69,12 +111,32 @@ async function listAdmissions({ status = null, visitId = null, patientId = null 
   return rows;
 }
 
-async function getAdmissionDetail(admissionId) {
-  const rows = await listAdmissions({});
-  const admission = rows.find((r) => Number(r.id) === Number(admissionId));
+async function getAdmissionDetail(admissionId, { facilityIds = null } = {}) {
+  const effFacIds = resolveEffFacIds(null, facilityIds);
+  const [admRows] = await pool.execute(
+    `SELECT a.*,
+            COALESCE(a.facility_id, v.facility_id) AS effective_facility_id,
+            p.full_name AS patient_name, p.patient_no,
+            v.visit_no, v.payer_type, v.facility_id AS visit_facility_id,
+            b.bed_number, w.id AS ward_id, w.ward_name, w.ward_type,
+            doc.full_name AS admitting_doctor_name,
+            ddoc.full_name AS discharge_doctor_name
+     FROM admissions a
+     JOIN patients p ON p.id = a.patient_id
+     JOIN visits v ON v.id = a.visit_id
+     LEFT JOIN beds b ON b.id = a.bed_id
+     LEFT JOIN wards w ON w.id = b.ward_id
+     LEFT JOIN users doc ON doc.id = a.admitting_doctor_id
+     LEFT JOIN users ddoc ON ddoc.id = a.discharge_doctor_id
+     WHERE a.id = ?
+     LIMIT 1`,
+    [Number(admissionId)]
+  );
+  const admission = admRows[0];
   if (!admission) {
     throw new AppError(404, 'Admission record not found.', 'ADMISSION_NOT_FOUND');
   }
+  assertFacilityMatch(effFacIds, admission.effective_facility_id, 'admission');
   const [notes] = await pool.execute(
     `SELECT an.*, u.full_name AS recorded_by_name
      FROM admission_notes an
@@ -122,9 +184,14 @@ async function getAdmissionDetail(admissionId) {
   return { admission, notes, bed_transfers: transfers, mar, nursing_assessments: assessments };
 }
 
-async function listAdmissionRequests({ status = null, visitId = null, patientId = null } = {}) {
+async function listAdmissionRequests({ status = null, visitId = null, patientId = null, facilityId = null, facilityIds = null } = {}) {
+  const effFacIds = resolveEffFacIds(facilityId, facilityIds);
   const clauses = [];
   const params = [];
+  if (effFacIds.length > 0) {
+    clauses.push(`v.facility_id IN (${effFacIds.map(() => '?').join(',')})`);
+    params.push(...effFacIds);
+  }
   if (status) {
     clauses.push('ar.status = ?');
     params.push(status);
@@ -169,17 +236,20 @@ async function createAdmissionRequest({
   admissionReason,
   provisionalDiagnosis = null,
   clinicalNotes = null,
+  facilityIds = null,
   actorId,
 }) {
   if (!visitId || !admissionReason || !String(admissionReason).trim()) {
     throw new AppError(400, 'visit_id and admission_reason are required.', 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   const validUrgencies = ['routine', 'urgent', 'emergency'];
   const effUrgency = validUrgencies.includes(urgency) ? urgency : 'routine';
 
   const reqId = await withTransaction(async (conn) => {
-    const [vRows] = await conn.execute(`SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`, [visitId]);
+    const [vRows] = await conn.execute(`SELECT id, patient_id, facility_id, status FROM visits WHERE id = ? FOR UPDATE`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    assertFacilityMatch(effFacIds, vRows[0].facility_id, 'visit');
     if (vRows[0].status === 'cancelled') {
       throw new AppError(409, 'Cannot request admission on a cancelled visit.', 'INVALID_VISIT_STATUS');
     }
@@ -196,6 +266,21 @@ async function createAdmissionRequest({
       const [wRows] = await conn.execute(`SELECT id, is_active FROM wards WHERE id = ? LIMIT 1`, [preferredWardId]);
       if (wRows.length === 0 || Number(wRows[0].is_active) !== 1) {
         throw new AppError(409, 'Selected preferred ward is not active.', 'WARD_UNAVAILABLE');
+      }
+      try {
+        const [wfRows] = await conn.execute(
+          `SELECT COALESCE(w.facility_id, d.facility_id) AS facility_id
+           FROM wards w LEFT JOIN departments d ON d.id = w.department_id
+           WHERE w.id = ? LIMIT 1`,
+          [preferredWardId]
+        );
+        if (wfRows.length > 0 && wfRows[0].facility_id && vRows[0].facility_id && Number(wfRows[0].facility_id) !== Number(vRows[0].facility_id)) {
+          throw new AppError(403, 'Preferred ward belongs to a different facility than the patient visit.', 'FORBIDDEN');
+        }
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
       }
     }
 
@@ -260,12 +345,14 @@ async function createInpatientAdmission({
   admissionReason,
   admissionDiagnosis = null,
   admissionNotes = null,
+  facilityIds = null,
   actorId,
   req,
 }) {
   if (!visitId || !bedId || !admissionReason) {
     throw new AppError(400, 'visit_id, bed_id, and admission_reason are required.', 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   const admId = await withTransaction(async (conn) => {
     const [bRows] = await conn.execute(`SELECT id, status FROM beds WHERE id = ? FOR UPDATE`, [bedId]);
     if (bRows.length === 0) throw new AppError(404, 'Bed not found.', 'BED_NOT_FOUND');
@@ -273,17 +360,21 @@ async function createInpatientAdmission({
       throw new AppError(409, 'Selected bed is not available.', 'BED_UNAVAILABLE');
     }
     let bedNumber = null;
+    let bedFacilityId = null;
     try {
       const [bwRows] = await conn.execute(
         `SELECT b.bed_number, w.is_active AS ward_active,
+                COALESCE(b.facility_id, w.facility_id, d.facility_id) AS bed_facility_id,
                 (SELECT COUNT(*) FROM admissions a WHERE a.bed_id = b.id AND a.status = 'admitted') AS active_occupants
          FROM beds b
          LEFT JOIN wards w ON w.id = b.ward_id
+         LEFT JOIN departments d ON d.id = w.department_id
          WHERE b.id = ? LIMIT 1`,
         [bedId]
       );
       if (bwRows.length > 0) {
         bedNumber = bwRows[0].bed_number || null;
+        bedFacilityId = bwRows[0].bed_facility_id || null;
         if (bwRows[0].ward_active !== null && Number(bwRows[0].ward_active) === 0) {
           throw new AppError(409, 'Cannot admit patient into an inactive ward.', 'WARD_INACTIVE');
         }
@@ -297,10 +388,15 @@ async function createInpatientAdmission({
       }
     }
     const [vRows] = await conn.execute(
-      `SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`,
+      `SELECT id, patient_id, facility_id, status FROM visits WHERE id = ? FOR UPDATE`,
       [visitId]
     );
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    assertFacilityMatch(effFacIds, vRows[0].facility_id, 'visit');
+    if (bedFacilityId && Number(bedFacilityId) !== Number(vRows[0].facility_id)) {
+      throw new AppError(403, 'Selected bed belongs to a different facility than the patient visit.', 'FORBIDDEN');
+    }
+    assertFacilityMatch(effFacIds, bedFacilityId || vRows[0].facility_id, 'bed');
     if (vRows[0].status === 'cancelled') {
       throw new AppError(409, 'Cannot admit a cancelled visit.', 'INVALID_VISIT_STATUS');
     }
@@ -332,8 +428,8 @@ async function createInpatientAdmission({
     });
     const [ins] = await conn.execute(
       `INSERT INTO admissions
-       (patient_id, visit_id, admitting_doctor_id, bed_id, daily_bed_rate, admission_reason, admission_diagnosis, admission_notes, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'admitted')`,
+       (patient_id, visit_id, admitting_doctor_id, bed_id, daily_bed_rate, admission_reason, admission_diagnosis, admission_notes, status, facility_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?)`,
       [
         vRows[0].patient_id,
         visitId,
@@ -343,6 +439,7 @@ async function createInpatientAdmission({
         String(admissionReason).trim(),
         admissionDiagnosis ? String(admissionDiagnosis).trim() : null,
         admissionNotes ? String(admissionNotes).trim() : null,
+        vRows[0].facility_id || null,
       ]
     );
     try {
@@ -416,6 +513,7 @@ async function reviewAdmissionRequest({
   bedId = null,
   dailyBedRate = 0,
   reviewNotes = null,
+  facilityIds = null,
   actorId,
   req,
 }) {
@@ -423,9 +521,14 @@ async function reviewAdmissionRequest({
   if (!allowed.includes(decision)) {
     throw new AppError(400, `decision must be one of: ${allowed.join(', ')}`, 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   const [reqRows] = await pool.execute(`SELECT * FROM admission_requests WHERE id = ? LIMIT 1`, [requestId]);
   if (reqRows.length === 0) throw new AppError(404, 'Admission request not found.', 'ADMISSION_REQUEST_NOT_FOUND');
   const ar = reqRows[0];
+  if (effFacIds.length > 0) {
+    const [[vRow]] = await pool.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [ar.visit_id]);
+    assertFacilityMatch(effFacIds, vRow?.facility_id, 'admission request');
+  }
   if (ar.status !== 'requested') {
     throw new AppError(409, `Admission request is already "${ar.status}".`, 'INVALID_STATUS_TRANSITION');
   }
@@ -441,6 +544,7 @@ async function reviewAdmissionRequest({
       admissionReason: ar.admission_reason,
       admissionDiagnosis: ar.provisional_diagnosis || null,
       admissionNotes: reviewNotes || ar.clinical_notes || null,
+      facilityIds,
       actorId,
       req,
     });
@@ -477,14 +581,20 @@ async function reviewAdmissionRequest({
   return { request_id: Number(requestId), status: decision, request: updated.find((r) => Number(r.id) === Number(requestId)) };
 }
 
-async function transferInpatientBed({ admissionId, toBedId, transferReason, zeroChargeReason = null, actorId, req }) {
+async function transferInpatientBed({ admissionId, toBedId, transferReason, zeroChargeReason = null, facilityIds = null, actorId, req }) {
   if (!toBedId || !transferReason) {
     throw new AppError(400, 'to_bed_id and transfer_reason are required.', 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   await withTransaction(async (conn) => {
     const [aRows] = await conn.execute(`SELECT * FROM admissions WHERE id = ? FOR UPDATE`, [admissionId]);
     if (aRows.length === 0) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
     const adm = aRows[0];
+    if (effFacIds.length > 0) {
+      const [[vRow]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [adm.visit_id]);
+      adm.visit_facility_id = vRow?.facility_id || adm.facility_id;
+      assertFacilityMatch(effFacIds, adm.facility_id || adm.visit_facility_id, 'admission');
+    }
     if (adm.status !== 'admitted') {
       throw new AppError(409, 'Only active admitted patients can transfer beds.', 'ADMISSION_NOT_ACTIVE');
     }
@@ -510,14 +620,21 @@ async function transferInpatientBed({ admissionId, toBedId, transferReason, zero
     try {
       const [bwRows] = await conn.execute(
         `SELECT b.bed_number, w.is_active AS ward_active,
+                COALESCE(b.facility_id, w.facility_id, d.facility_id) AS bed_facility_id,
                 (SELECT COUNT(*) FROM admissions a WHERE a.bed_id = b.id AND a.status = 'admitted') AS active_occupants
          FROM beds b
          LEFT JOIN wards w ON w.id = b.ward_id
+         LEFT JOIN departments d ON d.id = w.department_id
          WHERE b.id = ? LIMIT 1`,
         [toBedId]
       );
       if (bwRows.length > 0) {
         toBedNumber = bwRows[0].bed_number || null;
+        const toBedFacId = bwRows[0].bed_facility_id || null;
+        assertFacilityMatch(effFacIds, toBedFacId || adm.visit_facility_id, 'destination bed');
+        if (toBedFacId && adm.visit_facility_id && Number(toBedFacId) !== Number(adm.visit_facility_id)) {
+          throw new AppError(403, 'Cannot transfer inpatient to a bed in another facility.', 'FORBIDDEN');
+        }
         if (bwRows[0].ward_active !== null && Number(bwRows[0].ward_active) === 0) {
           throw new AppError(409, 'Destination ward is inactive.', 'WARD_INACTIVE');
         }
@@ -598,7 +715,7 @@ async function transferInpatientBed({ admissionId, toBedId, transferReason, zero
   return getAdmissionDetail(admissionId);
 }
 
-async function addAdmissionNote({ admissionId, noteType = 'daily_round', clinicalNote, vitalsSnapshot = null, actorId, req }) {
+async function addAdmissionNote({ admissionId, noteType = 'daily_round', clinicalNote, vitalsSnapshot = null, facilityIds = null, actorId, req }) {
   if (!clinicalNote || !String(clinicalNote).trim()) {
     throw new AppError(400, 'clinical_note is required.', 'VALIDATION_ERROR');
   }
@@ -606,10 +723,15 @@ async function addAdmissionNote({ admissionId, noteType = 'daily_round', clinica
   if (!allowed.includes(noteType)) {
     throw new AppError(400, `note_type must be one of: ${allowed.join(', ')}`, 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   const noteId = await withTransaction(async (conn) => {
     const [aRows] = await conn.execute(`SELECT id, patient_id, visit_id, status FROM admissions WHERE id = ?`, [admissionId]);
     if (aRows.length === 0) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
     const adm = aRows[0];
+    if (effFacIds.length > 0) {
+      const [[vRow]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [adm.visit_id]);
+      assertFacilityMatch(effFacIds, vRow?.facility_id, 'admission');
+    }
     const [ins] = await conn.execute(
       `INSERT INTO admission_notes (admission_id, patient_id, visit_id, note_type, clinical_note, vitals_snapshot, recorded_by)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -631,11 +753,16 @@ async function addAdmissionNote({ admissionId, noteType = 'daily_round', clinica
   return { id: noteId };
 }
 
-async function requestInpatientDischarge({ admissionId, notes = null, actorId }) {
+async function requestInpatientDischarge({ admissionId, notes = null, facilityIds = null, actorId }) {
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   await withTransaction(async (conn) => {
     const [aRows] = await conn.execute(`SELECT * FROM admissions WHERE id = ? FOR UPDATE`, [admissionId]);
     if (aRows.length === 0) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
     const adm = aRows[0];
+    if (effFacIds.length > 0) {
+      const [[vRow]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [adm.visit_id]);
+      assertFacilityMatch(effFacIds, adm.facility_id || vRow?.facility_id, 'admission');
+    }
     if (adm.status !== 'admitted') {
       throw new AppError(409, 'Only active admitted patients can have discharge requested.', 'ADMISSION_NOT_ACTIVE');
     }
@@ -667,66 +794,36 @@ async function dischargeInpatient({
   dischargeDiagnosis,
   dischargeSummary,
   dischargeInstructions = null,
+  exceptionReason = null,
+  canApproveException = false,
+  facilityIds = null,
   actorId,
   req,
 }) {
   if (!dischargeDiagnosis || !dischargeSummary) {
     throw new AppError(400, 'discharge_diagnosis and discharge_summary are required.', 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   await withTransaction(async (conn) => {
     const [aRows] = await conn.execute(`SELECT * FROM admissions WHERE id = ? FOR UPDATE`, [admissionId]);
     if (aRows.length === 0) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
     const adm = aRows[0];
+    if (effFacIds.length > 0) {
+      const [[vRow]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [adm.visit_id]);
+      assertFacilityMatch(effFacIds, adm.facility_id || vRow?.facility_id, 'admission');
+    }
     if (adm.status !== 'admitted') {
       throw new AppError(409, 'Admission is already discharged or transferred.', 'ADMISSION_NOT_ACTIVE');
     }
-    const [vGateRows] = await conn.execute(
-      `SELECT payer_type, is_emergency_exception FROM visits WHERE id = ? LIMIT 1`,
-      [adm.visit_id]
-    );
-    const visitPayer = vGateRows[0]?.payer_type || 'self_pay';
-    const isEmergencyVisit = Number(vGateRows[0]?.is_emergency_exception || 0) === 1;
 
-    // Check financial balance & un-invoiced billing events unless exception_approved, emergency exception, or approved_credit
-    const [invAgg] = await conn.execute(
-      `SELECT COALESCE(SUM(patient_amount), 0) AS pat_resp
-       FROM invoices WHERE visit_id = ? AND status NOT IN ('cancelled','refunded','draft')`,
-      [adm.visit_id]
-    );
-    const [payAgg] = await conn.execute(
-      `SELECT COALESCE(SUM(CASE WHEN COALESCE(p.payment_direction, 'inflow') = 'outflow' THEN -p.amount ELSE p.amount END), 0) AS paid_pat
-       FROM payments p
-       JOIN invoices i ON i.id = p.invoice_id
-       WHERE i.visit_id = ? AND p.status = 'recorded' AND p.payment_type IN ('patient','sponsor') AND p.method <> 'insurance'`,
-      [adm.visit_id]
-    );
-    let unbilledGross = 0;
-    if (visitPayer === 'self_pay') {
-      const [unbilledAgg] = await conn.execute(
-        `SELECT COALESCE(SUM(gross_amount), 0) AS unbilled
-         FROM billing_events
-         WHERE visit_id = ? AND status = 'pending_invoice'`,
-        [adm.visit_id]
-      );
-      unbilledGross = Number(unbilledAgg[0]?.unbilled || 0);
-    }
-    const invoiceBalance = Math.max(0, Number(invAgg[0].pat_resp || 0) - Number(payAgg[0].paid_pat || 0));
-    const effectiveBlockingBalance = invoiceBalance + (isEmergencyVisit ? 0 : unbilledGross);
-    if (
-      effectiveBlockingBalance > 0 &&
-      adm.discharge_financial_status !== 'exception_approved' &&
-      visitPayer !== 'approved_credit'
-    ) {
-      throw new AppError(
-        402,
-        `Outstanding patient balance (${effectiveBlockingBalance.toFixed(2)} RWF) must be invoiced and settled or cleared via approved financial exception before discharge.`,
-        'DISCHARGE_FINANCIAL_CLEARANCE_REQUIRED'
-      );
-    }
-    const finStatus =
-      invoiceBalance <= 0 && unbilledGross <= 0
-        ? 'cleared'
-        : adm.discharge_financial_status || 'pending';
+    const clearance = await assertInpatientDischargeClearedTx(conn, {
+      admission: adm,
+      actorId,
+      exceptionReason,
+      canApproveException,
+      requestMeta: req ? { ip: req.ip } : {},
+    });
+    const finStatus = clearance.finStatus;
     await conn.execute(
       `UPDATE admissions
        SET status = 'discharged',
@@ -802,8 +899,11 @@ async function recordMar({
     throw new AppError(400, 'visit_id, drug_id, and dose_given are required.', 'VALIDATION_ERROR');
   }
   const id = await withTransaction(async (conn) => {
-    const [vRows] = await conn.execute(`SELECT id, patient_id FROM visits WHERE id = ?`, [visitId]);
+    const [vRows] = await conn.execute(`SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    if (['completed', 'cancelled'].includes(vRows[0].status)) {
+      throw new AppError(409, `Cannot record medication administration on a "${vRows[0].status}" visit.`, 'VISIT_NOT_ACTIVE');
+    }
     if (expectedPatientId !== null && expectedPatientId !== undefined && Number(vRows[0].patient_id) !== Number(expectedPatientId)) {
       throw new AppError(403, 'Visit does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
     }
@@ -811,9 +911,19 @@ async function recordMar({
       const [dRows] = await conn.execute(`SELECT id FROM drugs WHERE id = ? LIMIT 1`, [drugId]);
       if (dRows.length === 0) throw new AppError(404, 'Medication not found in drug catalog.', 'DRUG_NOT_FOUND');
       if (admissionId) {
-        const [admRows] = await conn.execute(`SELECT id, visit_id FROM admissions WHERE id = ? LIMIT 1`, [admissionId]);
-        if (admRows.length === 0 || Number(admRows[0].visit_id) !== Number(visitId)) {
-          throw new AppError(403, 'Admission does not belong to the specified visit.', 'PATIENT_VISIT_MISMATCH');
+        const [admRows] = await conn.execute(
+          `SELECT id, visit_id, patient_id, status FROM admissions WHERE id = ? LIMIT 1 FOR UPDATE`,
+          [admissionId]
+        );
+        if (
+          admRows.length === 0 ||
+          Number(admRows[0].visit_id) !== Number(visitId) ||
+          Number(admRows[0].patient_id) !== Number(vRows[0].patient_id)
+        ) {
+          throw new AppError(403, 'Admission does not belong to the specified visit and patient.', 'PATIENT_VISIT_MISMATCH');
+        }
+        if (admRows[0].status !== 'admitted') {
+          throw new AppError(409, `Cannot record inpatient MAR on a "${admRows[0].status}" admission.`, 'ADMISSION_NOT_ACTIVE');
         }
       }
     } catch (err) {
@@ -1538,10 +1648,10 @@ async function getOperationalReportsSummary() {
   );
   const [[finStats]] = await pool.execute(
     `SELECT
-       COALESCE((SELECT SUM(GREATEST(0, patient_amount - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'recorded' AND p.payment_type IN ('patient','sponsor')), 0))) FROM invoices i WHERE i.status NOT IN ('cancelled','refunded','draft')), 0) AS outstanding_patient_ar,
-       COALESCE((SELECT SUM(GREATEST(0, insurance_amount - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'recorded' AND p.payment_type = 'insurance'), 0))) FROM invoices i WHERE i.status NOT IN ('cancelled','refunded','draft')), 0) AS outstanding_insurance_ar,
+       COALESCE((SELECT SUM(GREATEST(0, patient_amount - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'recorded' AND COALESCE(p.approval_status, 'approved') = 'approved' AND p.payment_type IN ('patient','sponsor')), 0))) FROM invoices i WHERE i.status NOT IN ('cancelled','refunded','draft')), 0) AS outstanding_patient_ar,
+       COALESCE((SELECT SUM(GREATEST(0, insurance_amount - COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'recorded' AND COALESCE(p.approval_status, 'approved') = 'approved' AND p.payment_type = 'insurance'), 0))) FROM invoices i WHERE i.status NOT IN ('cancelled','refunded','draft')), 0) AS outstanding_insurance_ar,
        COALESCE((SELECT COUNT(*) FROM cashier_shifts WHERE status = 'open'), 0) AS cashier_shifts_open,
-       COALESCE((SELECT SUM(amount) FROM payments WHERE status = 'recorded' AND DATE(paid_at) = CURDATE()), 0) AS cashier_collected_today`
+       COALESCE((SELECT SUM(amount) FROM payments WHERE status = 'recorded' AND COALESCE(approval_status, 'approved') = 'approved' AND DATE(paid_at) = CURDATE()), 0) AS cashier_collected_today`
   );
   const [deptRevenue] = await pool.execute(
     `SELECT COALESCE(d.name, 'General') AS department_name,

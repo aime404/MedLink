@@ -1,9 +1,23 @@
 const opsService = require('../services/hospitalOps.service');
+const inpatientBillingService = require('../services/inpatientBilling.service');
 const { AppError } = require('../middleware/error.middleware');
+const { resolveReportFacilityScope } = require('../services/reportScope.service');
+
+function resolveInpatientScope(user, perms, requestedFacilityId = null) {
+  const scope = resolveReportFacilityScope(user, perms, requestedFacilityId);
+  if (!scope.consolidated && requestedFacilityId && (!Array.isArray(scope.allowedFacilityIds) || !scope.allowedFacilityIds.includes(Number(requestedFacilityId)))) {
+    throw new AppError(403, 'Access denied to requested facility.', 'FORBIDDEN');
+  }
+  return scope;
+}
 
 async function getWardsAndBeds(req, res, next) {
   try {
-    const data = await opsService.listWardsAndBeds();
+    const scope = resolveInpatientScope(req.user, ['admissions.view', 'admissions.manage'], req.query?.facility_id);
+    const data = await opsService.listWardsAndBeds({
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
+    });
     res.json({ success: true, data });
   } catch (err) {
     next(err);
@@ -12,10 +26,13 @@ async function getWardsAndBeds(req, res, next) {
 
 async function listAdmissions(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['admissions.view', 'admissions.manage'], req.query?.facility_id);
     const data = await opsService.listAdmissions({
       status: req.query.status || null,
       visitId: req.query.visit_id || null,
       patientId: req.query.patient_id || null,
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
     });
     res.json({ success: true, data });
   } catch (err) {
@@ -27,7 +44,8 @@ async function getAdmission(req, res, next) {
   try {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) throw new AppError(400, 'Invalid admission id.', 'VALIDATION_ERROR');
-    const data = await opsService.getAdmissionDetail(id);
+    const scope = resolveInpatientScope(req.user, ['admissions.view', 'admissions.manage']);
+    const data = await opsService.getAdmissionDetail(id, { facilityIds: scope.effectiveFacilityIds });
     res.json({ success: true, data });
   } catch (err) {
     next(err);
@@ -36,10 +54,13 @@ async function getAdmission(req, res, next) {
 
 async function listAdmissionRequests(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['admissions.view', 'admissions.create', 'admissions.manage', 'consultations.create'], req.query?.facility_id);
     const data = await opsService.listAdmissionRequests({
       status: req.query.status || null,
       visitId: req.query.visit_id || null,
       patientId: req.query.patient_id || null,
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
     });
     res.json({ success: true, data });
   } catch (err) {
@@ -49,6 +70,7 @@ async function listAdmissionRequests(req, res, next) {
 
 async function createAdmissionRequest(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['consultations.create', 'consultations.update', 'admissions.create']);
     const data = await opsService.createAdmissionRequest({
       visitId: Number(req.body.visit_id),
       consultationId: req.body.consultation_id ? Number(req.body.consultation_id) : null,
@@ -57,6 +79,7 @@ async function createAdmissionRequest(req, res, next) {
       admissionReason: req.body.admission_reason,
       provisionalDiagnosis: req.body.provisional_diagnosis || null,
       clinicalNotes: req.body.clinical_notes || null,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
     });
     res.status(201).json({ success: true, data });
@@ -71,12 +94,14 @@ async function reviewAdmissionRequest(req, res, next) {
     if (!Number.isInteger(requestId) || requestId <= 0) {
       throw new AppError(400, 'Invalid admission request id.', 'VALIDATION_ERROR');
     }
+    const scope = resolveInpatientScope(req.user, ['admissions.create', 'admissions.manage']);
     const data = await opsService.reviewAdmissionRequest({
       requestId,
       decision: req.body.decision,
       bedId: req.body.bed_id ? Number(req.body.bed_id) : null,
       dailyBedRate: req.body.daily_bed_rate || 0,
       reviewNotes: req.body.review_notes || null,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -92,9 +117,11 @@ async function requestDischarge(req, res, next) {
     if (!Number.isInteger(admissionId) || admissionId <= 0) {
       throw new AppError(400, 'Invalid admission id.', 'VALIDATION_ERROR');
     }
+    const scope = resolveInpatientScope(req.user, ['admissions.create', 'admissions.manage', 'admissions.update', 'consultations.create', 'consultations.update']);
     const data = await opsService.requestInpatientDischarge({
       admissionId,
       notes: req.body?.notes || null,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
     });
     res.json({ success: true, data });
@@ -105,6 +132,7 @@ async function requestDischarge(req, res, next) {
 
 async function createAdmission(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['admissions.create', 'admissions.manage']);
     const data = await opsService.createInpatientAdmission({
       visitId: Number(req.body.visit_id),
       bedId: Number(req.body.bed_id),
@@ -112,6 +140,7 @@ async function createAdmission(req, res, next) {
       admissionReason: req.body.admission_reason,
       admissionDiagnosis: req.body.admission_diagnosis,
       admissionNotes: req.body.admission_notes,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -124,11 +153,13 @@ async function createAdmission(req, res, next) {
 async function transferBed(req, res, next) {
   try {
     const admissionId = Number(req.params.id);
+    const scope = resolveInpatientScope(req.user, ['admissions.update', 'admissions.manage']);
     const data = await opsService.transferInpatientBed({
       admissionId,
       toBedId: Number(req.body.to_bed_id),
       transferReason: req.body.transfer_reason,
       zeroChargeReason: req.body.zero_charge_reason || null,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -141,11 +172,13 @@ async function transferBed(req, res, next) {
 async function addAdmissionNote(req, res, next) {
   try {
     const admissionId = Number(req.params.id);
+    const scope = resolveInpatientScope(req.user, ['admissions.update', 'admissions.manage', 'consultations.create', 'clinical.mar.record']);
     const data = await opsService.addAdmissionNote({
       admissionId,
       noteType: req.body.note_type || 'daily_round',
       clinicalNote: req.body.clinical_note,
       vitalsSnapshot: req.body.vitals_snapshot || null,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -158,11 +191,18 @@ async function addAdmissionNote(req, res, next) {
 async function dischargeAdmission(req, res, next) {
   try {
     const admissionId = Number(req.params.id);
+    const scope = resolveInpatientScope(req.user, ['admissions.create', 'admissions.manage', 'consultations.update']);
+    const perms = req.user.permissions || [];
+    const canApproveException =
+      perms.includes('billing.clearance.approve') || perms.includes('finance.payments.approve');
     const data = await opsService.dischargeInpatient({
       admissionId,
       dischargeDiagnosis: req.body.discharge_diagnosis,
       dischargeSummary: req.body.discharge_summary,
       dischargeInstructions: req.body.discharge_instructions,
+      exceptionReason: req.body?.exception_reason ? String(req.body.exception_reason).trim().slice(0, 255) : null,
+      canApproveException,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -408,6 +448,96 @@ async function getOperationalReports(req, res, next) {
   }
 }
 
+async function listConsumables(req, res, next) {
+  try {
+    const data = await inpatientBillingService.listConsumableItems({
+      search: req.query.search || null,
+      activeOnly: req.query.active_only !== 'false',
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listAdmissionConsumables(req, res, next) {
+  try {
+    const data = await inpatientBillingService.listConsumableOrdersForAdmission(Number(req.params.id));
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function requestAdmissionConsumable(req, res, next) {
+  try {
+    const data = await inpatientBillingService.requestInpatientConsumable({
+      admissionId: Number(req.params.id),
+      consumableItemId: Number(req.body.consumable_item_id),
+      quantity: req.body.quantity ?? 1,
+      notes: req.body.notes || null,
+      clientRequestId: req.body.client_request_id || null,
+      actorId: req.user.id,
+      requestMeta: { ip: req.ip },
+    });
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function issueConsumableOrder(req, res, next) {
+  try {
+    const data = await inpatientBillingService.issueInpatientConsumable({
+      orderId: Number(req.params.orderId),
+      quantityToIssue: req.body?.quantity_to_issue !== undefined ? Number(req.body.quantity_to_issue) : null,
+      notes: req.body?.notes || null,
+      actorId: req.user.id,
+      requestMeta: { ip: req.ip },
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function cancelConsumableOrder(req, res, next) {
+  try {
+    const data = await inpatientBillingService.cancelInpatientConsumableOrder({
+      orderId: Number(req.params.orderId),
+      reason: req.body?.reason || 'Cancelled by clinician',
+      actorId: req.user.id,
+      requestMeta: { ip: req.ip },
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function getAdmissionFinancialSummary(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['admissions.view', 'finance.invoices.view', 'billing.manage']);
+    await opsService.getAdmissionDetail(Number(req.params.id), { facilityIds: scope.effectiveFacilityIds });
+    const data = await inpatientBillingService.getAdmissionFinancialSummary(Number(req.params.id));
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function accrueBedCharges(req, res, next) {
+  try {
+    const data = await inpatientBillingService.accrueOverdueBedChargesBatch({
+      asOfDate: req.body?.as_of_date || null,
+      actorId: req.user.id,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getWardsAndBeds,
   listAdmissions,
@@ -435,4 +565,11 @@ module.exports = {
   listCertificates,
   issueCertificate,
   getOperationalReports,
+  listConsumables,
+  listAdmissionConsumables,
+  requestAdmissionConsumable,
+  issueConsumableOrder,
+  cancelConsumableOrder,
+  getAdmissionFinancialSummary,
+  accrueBedCharges,
 };

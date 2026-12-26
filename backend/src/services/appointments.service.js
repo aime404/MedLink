@@ -527,6 +527,13 @@ async function createAppointment({
     return insertedId;
   });
 
+  try {
+    const gcal = require('./googleCalendar.service');
+    await gcal.syncAppointmentToGoogle({ appointmentId: createdId, actorId });
+  } catch {
+    // Non-blocking external calendar sync
+  }
+
   return getAppointmentById(createdId);
 }
 
@@ -663,6 +670,13 @@ async function updateAppointment({
     );
   });
 
+  try {
+    const gcal = require('./googleCalendar.service');
+    await gcal.syncAppointmentToGoogle({ appointmentId, actorId });
+  } catch {
+    // Non-blocking external calendar sync
+  }
+
   return getAppointmentById(appointmentId);
 }
 
@@ -714,6 +728,13 @@ async function cancelAppointment({
       conn
     );
   });
+
+  try {
+    const gcal = require('./googleCalendar.service');
+    await gcal.syncAppointmentToGoogle({ appointmentId, actorId });
+  } catch {
+    // Non-blocking external calendar sync
+  }
 
   return getAppointmentById(appointmentId);
 }

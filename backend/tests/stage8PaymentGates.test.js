@@ -111,9 +111,25 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
   let nurseToken;
   let doctorToken;
   let cashierToken;
+  let financeDirToken;
   let labToken;
   let imagingToken;
   let pharmacistToken;
+
+  async function collectAndApprovePayment(invoiceId, body) {
+    const payRes = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invoiceId}/payments`, {
+      token: cashierToken,
+      body,
+    });
+    assert.equal(payRes.status, 201);
+    assert.equal(payRes.json.data.payment.approval_status, 'pending_approval');
+    const appRes = await request(ctx.baseUrl, 'POST', `/api/finance/payments/${payRes.json.data.payment.id}/approve`, {
+      token: financeDirToken,
+      body: {},
+    });
+    assert.equal(appRes.status, 200);
+    return appRes;
+  }
 
   beforeEach(async () => {
     ctx = await setupIsolatedApp();
@@ -214,6 +230,13 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
       roleName: 'pharmacist',
       extraPermNames: ['pharmacy.view', 'pharmacy.dispense'],
     });
+    seedRoleUser(state, {
+      id: 26,
+      email: 's8.fdir@medlink.test',
+      fullName: 'S8 Finance Director',
+      roleName: 'director_of_finance',
+      extraPermNames: ['finance.payments.approve', 'finance.approve', 'finance.invoices.view'],
+    });
 
     // Give seeded doctor (user 4, role 4) standard clinical permissions
     for (const permCode of [
@@ -237,6 +260,7 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
     receptionistToken = await loginAs(ctx.baseUrl, 's8.reception@medlink.test', 'StaffTest123');
     nurseToken = await loginAs(ctx.baseUrl, 's8.nurse@medlink.test', 'StaffTest123');
     cashierToken = await loginAs(ctx.baseUrl, 's8.cashier@medlink.test', 'StaffTest123');
+    financeDirToken = await loginAs(ctx.baseUrl, 's8.fdir@medlink.test', 'StaffTest123');
     labToken = await loginAs(ctx.baseUrl, 's8.lab@medlink.test', 'StaffTest123');
     imagingToken = await loginAs(ctx.baseUrl, 's8.imaging@medlink.test', 'StaffTest123');
     pharmacistToken = await loginAs(ctx.baseUrl, 's8.pharmacist@medlink.test', 'StaffTest123');
@@ -342,11 +366,12 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
     assert.equal(invNrsA.status, 201);
     assert.equal(Number(invNrsA.json.data.invoice.total_amount), 2000);
 
-    const payNrsA = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invNrsA.json.data.invoice.id}/payments`, {
-      token: cashierToken,
-      body: { amount: 2000, method: 'cash', payment_type: 'patient' },
+    const payNrsA = await collectAndApprovePayment(invNrsA.json.data.invoice.id, {
+      amount: 2000,
+      method: 'cash',
+      payment_type: 'patient',
     });
-    assert.equal(payNrsA.status, 201);
+    assert.equal(payNrsA.status, 200);
 
     // STRICT ISOLATION CHECK 1: Paying Wound Dressing clears Wound Dressing ONLY — Nebulization AND Doctor Consultation remain BLOCKED!
     const compNrsBBlocked = await request(ctx.baseUrl, 'POST', `/api/clinical/service-orders/${nrsOrderBId}/complete`, {
@@ -392,9 +417,10 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
     assert.equal(invCon.status, 201);
     assert.equal(Number(invCon.json.data.invoice.total_amount), 3000);
 
-    await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invCon.json.data.invoice.id}/payments`, {
-      token: cashierToken,
-      body: { amount: 3000, method: 'cash', payment_type: 'patient' },
+    await collectAndApprovePayment(invCon.json.data.invoice.id, {
+      amount: 3000,
+      method: 'cash',
+      payment_type: 'patient',
     });
 
     // Doctor can now record Consultation, order Lab + Imaging, and prescribe medication
@@ -461,9 +487,10 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
     });
     assert.equal(invLab.status, 201);
     assert.equal(Number(invLab.json.data.invoice.total_amount), 4000);
-    await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invLab.json.data.invoice.id}/payments`, {
-      token: cashierToken,
-      body: { amount: 4000, method: 'cash', payment_type: 'patient' },
+    await collectAndApprovePayment(invLab.json.data.invoice.id, {
+      amount: 4000,
+      method: 'cash',
+      payment_type: 'patient',
     });
 
     // Lab now succeeds, while Imaging and Pharmacy STILL return 402!
@@ -499,11 +526,13 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
       },
     });
     assert.equal(invImg.status, 201);
-    const payImg = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invImg.json.data.invoice.id}/payments`, {
-      token: cashierToken,
-      body: { amount: 8000, method: 'momo', payment_reference: 'MOMO-IMG-01', payment_type: 'patient' },
+    const payImg = await collectAndApprovePayment(invImg.json.data.invoice.id, {
+      amount: 8000,
+      method: 'momo',
+      payment_reference: 'MOMO-IMG-01',
+      payment_type: 'patient',
     });
-    assert.equal(payImg.status, 201);
+    assert.equal(payImg.status, 200);
 
     // Independent finance/admin officer reverses Imaging payment before delivery -> Imaging MUST re-lock (402)!
     const revImg = await request(ctx.baseUrl, 'POST', `/api/billing/payments/${payImg.json.data.payment.id}/reverse`, {
@@ -521,9 +550,10 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
     );
 
     // Re-collect Imaging payment -> Imaging now succeeds!
-    await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invImg.json.data.invoice.id}/payments`, {
-      token: cashierToken,
-      body: { amount: 8000, method: 'cash', payment_type: 'patient' },
+    await collectAndApprovePayment(invImg.json.data.invoice.id, {
+      amount: 8000,
+      method: 'cash',
+      payment_type: 'patient',
     });
     assert.equal(
       (await request(ctx.baseUrl, 'POST', `/api/diagnostics/imaging/orders/${imgOrderId}/schedule`, {
@@ -546,9 +576,10 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
     assert.equal(invRxPart.status, 201);
     assert.equal(Number(invRxPart.json.data.invoice.total_amount), 400);
 
-    await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invRxPart.json.data.invoice.id}/payments`, {
-      token: cashierToken,
-      body: { amount: 400, method: 'cash', payment_type: 'patient' },
+    await collectAndApprovePayment(invRxPart.json.data.invoice.id, {
+      amount: 400,
+      method: 'cash',
+      payment_type: 'patient',
     });
 
     // Attempting to dispense 6 when only 4 were paid -> BLOCKED (402)!
@@ -616,9 +647,10 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
         items: [{ source_type: 'visit_consultation', source_id: visit2Id }],
       },
     });
-    await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv2.json.data.invoice.id}/payments`, {
-      token: cashierToken,
-      body: { amount: 3000, method: 'cash', payment_type: 'patient' },
+    await collectAndApprovePayment(inv2.json.data.invoice.id, {
+      amount: 3000,
+      method: 'cash',
+      payment_type: 'patient',
     });
 
     // Patient 2 is cleared, Patient 1 remains blocked!
@@ -750,11 +782,12 @@ describe('MEDLINK Stage 8 — Universal Pay-Before-Service Enforcement & Per-Ite
     );
 
     // Patient pays ONLY their 375 RWF copay (insurer 2,125 RWF remains unpaid receivable) -> Consultation CLEARS!
-    const payCopay = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invIns.json.data.invoice.id}/payments`, {
-      token: cashierToken,
-      body: { amount: 375, method: 'cash', payment_type: 'patient' },
+    const payCopay = await collectAndApprovePayment(invIns.json.data.invoice.id, {
+      amount: 375,
+      method: 'cash',
+      payment_type: 'patient',
     });
-    assert.equal(payCopay.status, 201);
+    assert.equal(payCopay.status, 200);
 
     const conAfterCopay = await request(ctx.baseUrl, 'POST', `/api/clinical/visits/${visitId}/consultations`, {
       token: doctorToken,

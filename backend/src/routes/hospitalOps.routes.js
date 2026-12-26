@@ -18,6 +18,15 @@ router.post('/admissions/:id/notes', authenticateUser, requireAnyPermission('adm
 router.post('/admissions/:id/request-discharge', authenticateUser, requireAnyPermission('admissions.create', 'admissions.manage', 'admissions.update', 'consultations.create', 'consultations.update'), ctrl.requestDischarge);
 router.post('/admissions/:id/discharge', authenticateUser, requireAnyPermission('admissions.create', 'admissions.manage', 'consultations.update'), ctrl.dischargeAdmission);
 
+// Stage 3B: Inpatient Consumables, Automated Daily Bed Accrual & Financial Visibility
+router.get('/consumables', authenticateUser, requireAnyPermission('admissions.view', 'nursing.procedures.record', 'inventory.view', 'inventory.issue'), ctrl.listConsumables);
+router.get('/admissions/:id/consumables', authenticateUser, requireAnyPermission('admissions.view', 'nursing.procedures.record', 'inventory.view'), ctrl.listAdmissionConsumables);
+router.post('/admissions/:id/consumables/request', authenticateUser, requireAnyPermission('nursing.procedures.record', 'consultations.create', 'admissions.update'), ctrl.requestAdmissionConsumable);
+router.post('/consumables/orders/:orderId/issue', authenticateUser, requireAnyPermission('inventory.issue', 'nursing.procedures.record'), ctrl.issueConsumableOrder);
+router.post('/consumables/orders/:orderId/cancel', authenticateUser, requireAnyPermission('nursing.procedures.record', 'consultations.create', 'admissions.update', 'inventory.issue'), ctrl.cancelConsumableOrder);
+router.get('/admissions/:id/financial-summary', authenticateUser, requireAnyPermission('admissions.view', 'finance.invoices.view', 'billing.manage'), ctrl.getAdmissionFinancialSummary);
+router.post('/admissions/:id/accrue-bed-charges', authenticateUser, requireAnyPermission('finance.invoices.create', 'billing.manage', 'admissions.manage'), ctrl.accrueBedCharges);
+
 // Medication Administration Record (MAR) & Nursing Assessments
 router.get('/visits/:visitId/mar', authenticateUser, requireAnyPermission('clinical.mar.record', 'admissions.view', 'consultations.view', 'nursing.procedures.record'), ctrl.listMar);
 router.post('/visits/:visitId/mar', authenticateUser, requirePermission('clinical.mar.record'), ctrl.recordMar);

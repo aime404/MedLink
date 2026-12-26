@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { hasPermission, hasRole } from '../utils/permissions';
+import RepeatedDiagnosisAlertBanner from '../components/clinical/RepeatedDiagnosisAlertBanner';
 import {
   addDiagnosis,
   amendConsultation,
@@ -38,6 +39,7 @@ import {
   getReleasedServiceOrderReport,
   getVisitClinicalWorkspace,
   removeDiagnosis,
+  reopenConsultation,
   updateConsultation,
   updateDiagnosis,
 } from '../services/consultationsService';
@@ -48,7 +50,7 @@ import {
 import { createAdmissionRequest, getWardsAndBeds, listAdmissionRequests } from '../services/operationsService';
 import { acknowledgeCriticalResult } from '../services/diagnosticsService';
 import StatusBadge from '../components/common/StatusBadge';
-import PaymentGateBadge from '../components/common/PaymentGateBadge';
+import ClinicalClearanceBadge, { deriveClinicalClearance } from '../components/common/ClinicalClearanceBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
 import ConfirmationModal from '../components/common/ConfirmationModal';
@@ -63,6 +65,7 @@ import {
   DIAGNOSIS_TYPES,
   DIAGNOSIS_TYPE_META,
   DISCHARGE_STATUS_OPTIONS,
+  canReopenConsultation,
   filterServicesByType,
   formatPhysicalExamText,
   getConsultationBadgeProps,
@@ -70,6 +73,7 @@ import {
   validateAmendmentInput,
   validateConsultationInput,
   validatePrescriptionInput,
+  validateReopenReason,
   validateServiceOrderInput,
 } from '../utils/consultationsHelpers';
 
@@ -103,6 +107,8 @@ export default function DoctorConsultationPage() {
   const canUpdateConsultation = hasPermission(user, 'consultations.update');
   const canPrescribe = hasPermission(user, 'prescriptions.create');
   const canOrderServices = hasPermission(user, 'orders.create');
+  const canViewClinicalAlerts = hasPermission(user, 'clinical_alerts.view');
+  const canAckClinicalAlerts = hasPermission(user, 'clinical_alerts.acknowledge');
 
   const [workspace, setWorkspace] = useState(null);
   const [gateSummary, setGateSummary] = useState(null);
@@ -155,6 +161,12 @@ export default function DoctorConsultationPage() {
   });
   const [amending, setAmending] = useState(false);
   const [amendError, setAmendError] = useState(null);
+
+  // Reopen expired consultation modal
+  const [reopenModal, setReopenModal] = useState({ open: false, consultation: null });
+  const [reopenReason, setReopenReason] = useState('');
+  const [reopening, setReopening] = useState(false);
+  const [reopenError, setReopenError] = useState(null);
 
   // Prescription form state (no pharmacy stock deduction here)
   const [rxForm, setRxForm] = useState({
@@ -564,6 +576,38 @@ export default function DoctorConsultationPage() {
     }
   };
 
+  const handleOpenReopenModal = (consultation) => {
+    setReopenReason('');
+    setReopenError(null);
+    setReopenModal({ open: true, consultation });
+  };
+
+  const handleSubmitReopen = async (e) => {
+    e.preventDefault();
+    if (!reopenModal.consultation) return;
+    const validationErr = validateReopenReason(reopenReason);
+    if (validationErr) {
+      setReopenError(validationErr);
+      return;
+    }
+    setReopening(true);
+    setReopenError(null);
+    setError(null);
+    try {
+      await reopenConsultation(reopenModal.consultation.id, {
+        reason: reopenReason.trim(),
+      });
+      setReopenModal({ open: false, consultation: null });
+      setReopenReason('');
+      setFeedback(`Consultation #${reopenModal.consultation.id} reopened with a new 24-hour draft window.`);
+      await loadWorkspace();
+    } catch (err) {
+      setReopenError(getApiErrorMessage(err, 'Failed to reopen expired consultation.'));
+    } finally {
+      setReopening(false);
+    }
+  };
+
   const handleAuthorizeEmergency = async (e) => {
     e.preventDefault();
     if (!emergReason || emergReason.trim().length < 5) {
@@ -617,17 +661,17 @@ export default function DoctorConsultationPage() {
     service_orders = [],
     previous_visits = [],
     previous_consultations = [],
-    billing_summary = null,
+    consultation_clinical_status = null,
   } = workspace;
   const qBadge = getQueueBadgeProps(visit.queue_status);
   const vBadge = getVisitBadgeProps(visit.status);
   const isClosed = ['completed', 'cancelled'].includes(visit.status);
   const latestTriage = visit.triage_history?.[0] || null;
   const consultationGate = gateSummary?.consultation_gate || null;
+  const clinicalClearance = deriveClinicalClearance(consultationGate || consultation_clinical_status);
   const isConsultationBlocked = Boolean(
-    gateSummary?.visit?.payment_gate_enforced &&
-    consultationGate &&
-    consultationGate.cleared === false
+    (gateSummary?.visit?.payment_gate_enforced ?? visit.payment_gate_enforced) &&
+    !clinicalClearance.cleared
   );
   const gateOrderMap = new Map((gateSummary?.service_orders || []).map((g) => [Number(g.id), g]));
   const gateRxMap = new Map((gateSummary?.prescriptions || []).map((g) => [Number(g.id), g]));
@@ -675,18 +719,6 @@ export default function DoctorConsultationPage() {
               ? `Assigned: Dr. ${visit.assigned_doctor_name}`
               : 'Assigned Doctor: Pending'}
             {' · '}Registered {formatDateTime(visit.created_at)}
-            {billing_summary && (
-              <>
-                {' · '}
-                {Number(billing_summary.invoice_count) > 0 ? (
-                  <span className="font-medium text-slate-700">
-                    Billing: {billing_summary.invoice_count} invoice(s) · Total {formatRwf(billing_summary.total_amount)} · Paid {formatRwf(billing_summary.paid_amount)} · Balance {formatRwf(billing_summary.balance_due)}
-                  </span>
-                ) : (
-                  <span className="text-slate-500">Billing: Not yet invoiced</span>
-                )}
-              </>
-            )}
           </p>
         </div>
 
@@ -712,7 +744,7 @@ export default function DoctorConsultationPage() {
               onClick={handleCompleteVisit}
               title={
                 isConsultationBlocked
-                  ? consultationGate?.block_reason || 'Consultation payment clearance required'
+                  ? clinicalClearance.message
                   : consultations.length === 0
                     ? 'Save a consultation note before completing visit'
                     : 'Complete consultation and close visit'
@@ -933,21 +965,15 @@ export default function DoctorConsultationPage() {
       {/* TAB 1: CONSULTATIONS & DIAGNOSES */}
       {activeTab === 'consultation' && (
         <div className="space-y-6">
-          {consultationGate && (
-            <div
-              className={`rounded-xl border p-4 space-y-2.5 text-xs ${
-                isConsultationBlocked
-                  ? 'border-amber-300 bg-amber-50 text-amber-950'
-                  : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
-              }`}
-            >
+          {(consultationGate || consultation_clinical_status) && (
+            <div className={`rounded-xl border p-4 space-y-2.5 text-xs ${clinicalClearance.bannerClass}`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <Lock className="h-4 w-4" />
                   <span className="font-semibold">
-                    Doctor Consultation Individual Payment Gate
+                    Consultation Clinical Clearance
                   </span>
-                  <PaymentGateBadge status={consultationGate.payment_gate_status || consultationGate.status} />
+                  <ClinicalClearanceBadge gate={consultationGate || consultation_clinical_status} />
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -957,35 +983,9 @@ export default function DoctorConsultationPage() {
                   >
                     Refresh Clearance
                   </button>
-                  {isConsultationBlocked && (
-                    <Link
-                      to={`/billing?visit_id=${visit.id}`}
-                      className="rounded-lg bg-blue-600 px-3 py-1 font-semibold text-white hover:bg-blue-700"
-                    >
-                      Invoice &amp; Collect Payment
-                    </Link>
-                  )}
                 </div>
               </div>
-              <div className="flex flex-wrap gap-4 text-[11px]">
-                <span>
-                  Patient Share: <strong>{formatRwf(consultationGate.patient_responsibility || 0)}</strong>
-                </span>
-                <span>
-                  Insurer Share: <strong>{formatRwf(consultationGate.insurer_responsibility || 0)}</strong>
-                </span>
-                <span>
-                  Paid: <strong>{formatRwf(consultationGate.patient_paid ?? consultationGate.patient_paid_allocated ?? 0)}</strong>
-                </span>
-                <span>
-                  Balance Due: <strong>{formatRwf(consultationGate.balance_due || 0)}</strong>
-                </span>
-              </div>
-              {isConsultationBlocked && (
-                <p className="font-medium text-amber-900">
-                  Blocked: {consultationGate.block_reason || 'Consultation fee requires payment clearance before clinical consultation delivery.'}
-                </p>
-              )}
+              <p className="font-medium">{clinicalClearance.message}</p>
               {isConsultationBlocked && (canCreateConsultation || canUpdateConsultation) && !isClosed && (
                 <form onSubmit={handleAuthorizeEmergency} className="flex flex-wrap items-center gap-2 pt-2 border-t border-amber-200">
                   <input
@@ -1288,7 +1288,7 @@ export default function DoctorConsultationPage() {
                 <button
                   type="submit"
                   disabled={savingConsult || isConsultationBlocked}
-                  title={isConsultationBlocked ? consultationGate?.block_reason || 'Consultation payment clearance required' : undefined}
+                  title={isConsultationBlocked ? clinicalClearance.message : undefined}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-60"
                 >
                   <FilePlus2 className="h-4 w-4" />
@@ -1302,7 +1302,7 @@ export default function DoctorConsultationPage() {
                   <button
                     type="button"
                     disabled={savingConsult || isConsultationBlocked}
-                    title={isConsultationBlocked ? consultationGate?.block_reason || 'Consultation payment clearance required' : undefined}
+                    title={isConsultationBlocked ? clinicalClearance.message : undefined}
                     onClick={() => handleSaveConsultation(null, 'finalized')}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-60"
                   >
@@ -1342,6 +1342,16 @@ export default function DoctorConsultationPage() {
                           Consultation #{c.id} · Recorded {formatDateTime(c.created_at)}
                         </span>
                         <StatusBadge label={statusBadge.label} tone={statusBadge.tone} />
+                        {isDraft && c.expires_at && (
+                          <span className="text-[11px] text-amber-700">
+                            Expires {formatDateTime(c.expires_at)}
+                          </span>
+                        )}
+                        {c.status === 'expired' && c.expired_at && (
+                          <span className="text-[11px] text-red-700">
+                            Expired {formatDateTime(c.expired_at)}
+                          </span>
+                        )}
                         {c.finalized_at && (
                           <span className="text-[11px] text-emerald-700">
                             Finalized {formatDateTime(c.finalized_at)}
@@ -1371,17 +1381,30 @@ export default function DoctorConsultationPage() {
                             </button>
                           </>
                         )}
-                        {canUpdateConsultation && !isDraft && canMutateThis && visit.status !== 'cancelled' && (
+                        {canUpdateConsultation &&
+                          ['finalized', 'amended'].includes(c.status) &&
+                          canMutateThis &&
+                          visit.status !== 'cancelled' && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAmendModal(c)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                            >
+                              <History className="h-3.5 w-3.5" />
+                              Formal Amendment
+                            </button>
+                          )}
+                        {c.status === 'expired' && canReopenConsultation(c, user) && !isClosed && (
                           <button
                             type="button"
-                            onClick={() => handleOpenAmendModal(c)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                            onClick={() => handleOpenReopenModal(c)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800 hover:bg-amber-100"
                           >
                             <History className="h-3.5 w-3.5" />
-                            Formal Amendment
+                            Reopen Consultation
                           </button>
                         )}
-                        {!isDraft && !canMutateThis && (
+                        {['finalized', 'amended'].includes(c.status) && !canMutateThis && (
                           <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
                             <Lock className="h-3 w-3" />
                             Author-Locked
@@ -1389,6 +1412,14 @@ export default function DoctorConsultationPage() {
                         )}
                       </div>
                     </div>
+
+                    {c.status === 'expired' && (
+                      <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                        <strong>Expired (Read-Only):</strong>{' '}
+                        {c.expiration_reason ||
+                          'Draft exceeded the 24-hour window from creation. Clinical records, orders, and payments remain intact.'}
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       {c.complaints && (
@@ -1472,6 +1503,13 @@ export default function DoctorConsultationPage() {
                       <p className="font-semibold text-slate-800">
                         Diagnoses ({c.diagnoses?.length || 0})
                       </p>
+                      {canViewClinicalAlerts && (
+                        <RepeatedDiagnosisAlertBanner
+                          consultationId={c.id}
+                          canAcknowledge={canAckClinicalAlerts}
+                          refreshTrigger={c.diagnoses?.length || 0}
+                        />
+                      )}
                       <div className="space-y-1.5">
                         {(c.diagnoses || []).map((d) => {
                           const dBadge = getDiagnosisTypeBadgeProps(d.diagnosis_type);
@@ -1878,17 +1916,12 @@ export default function DoctorConsultationPage() {
                              }
                            />
                            {pr.status !== 'cancelled' && (
-                             <PaymentGateBadge
-                               status={gateRxMap.get(Number(pr.id))?.payment_gate_status || pr.payment_gate_status}
+                             <ClinicalClearanceBadge
+                               gate={gateRxMap.get(Number(pr.id))}
+                               status={pr.payment_gate_status}
                              />
                            )}
                          </div>
-                         {gateRxMap.get(Number(pr.id)) && pr.status !== 'cancelled' && (
-                           <p className="mt-1 text-[11px] text-slate-500">
-                             Patient: {formatRwf(gateRxMap.get(Number(pr.id)).patient_responsibility || 0)} · Insurer:{' '}
-                             {formatRwf(gateRxMap.get(Number(pr.id)).insurer_responsibility || 0)}
-                           </p>
-                         )}
                         {pr.dispensed_by_name && pr.status !== 'cancelled' && (
                           <p className="mt-1 text-[11px] text-slate-500">
                             By {pr.dispensed_by_name}
@@ -2103,23 +2136,15 @@ export default function DoctorConsultationPage() {
                             }
                           />
                           {o.status !== 'cancelled' && (
-                            <PaymentGateBadge
-                              status={gateOrderMap.get(Number(o.id))?.payment_gate_status || o.payment_gate_status}
+                            <ClinicalClearanceBadge
+                              gate={gateOrderMap.get(Number(o.id))}
+                              status={o.payment_gate_status}
                             />
                           )}
                           {o.abnormal_flag && o.abnormal_flag !== 'normal' && (
                             <StatusBadge label={String(o.abnormal_flag).toUpperCase()} tone="red" />
                           )}
                         </div>
-                        {gateOrderMap.get(Number(o.id)) && o.status !== 'cancelled' && (
-                          <p className="mt-1 text-[11px] text-slate-500">
-                            Patient: {formatRwf(gateOrderMap.get(Number(o.id)).patient_responsibility || 0)} · Insurer:{' '}
-                            {formatRwf(gateOrderMap.get(Number(o.id)).insurer_responsibility || 0)}
-                            {gateOrderMap.get(Number(o.id)).cleared === false && gateOrderMap.get(Number(o.id)).block_reason
-                              ? ` · ${gateOrderMap.get(Number(o.id)).block_reason}`
-                              : ''}
-                          </p>
-                        )}
                         {o.specimen_collection_status === 'rejected' && o.specimen_rejection_reason && (
                           <p className="mt-1 text-[11px] text-red-600">
                             Specimen rejected: {o.specimen_rejection_reason}
@@ -2194,7 +2219,7 @@ export default function DoctorConsultationPage() {
                               }
                               title={
                                 gateOrderMap.get(Number(o.id))?.cleared === false
-                                  ? gateOrderMap.get(Number(o.id))?.block_reason || 'Payment clearance required'
+                                  ? 'Service requires clearance before completion'
                                   : 'Deliver and complete procedure'
                               }
                               onClick={() => handleCompleteProcedureOrder(o.id)}
@@ -2667,6 +2692,68 @@ export default function DoctorConsultationPage() {
                 )}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {reopenModal.open && reopenModal.consultation && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl">
+            <div className="mb-4 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Reopen Expired Consultation #{reopenModal.consultation.id}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Grants a fresh 24-hour draft window while preserving full lifecycle history.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReopenModal({ open: false, consultation: null })}
+                className="rounded p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {reopenError && (
+              <div role="alert" className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {reopenError}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmitReopen} className="space-y-4">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Mandatory Reopening Reason (5–500 characters)
+                </label>
+                <textarea
+                  rows={3}
+                  value={reopenReason}
+                  onChange={(e) => setReopenReason(e.target.value)}
+                  placeholder="Explain why this expired consultation must be reopened..."
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                  required
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReopenModal({ open: false, consultation: null })}
+                  className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={reopening}
+                  className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                >
+                  {reopening ? 'Reopening...' : 'Confirm Reopen'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

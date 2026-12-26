@@ -13,6 +13,10 @@ export default function AdmissionsPage() {
   const [requestBeds, setRequestBeds] = useState({});
   const [drugCatalog, setDrugCatalog] = useState([]);
   const [selected, setSelected] = useState(null);
+  const [finSummary, setFinSummary] = useState(null);
+  const [consumableCatalog, setConsumableCatalog] = useState([]);
+  const [consumableOrders, setConsumableOrders] = useState([]);
+  const [consumableForm, setConsumableForm] = useState({ consumable_item_id: '', quantity: '1', notes: '' });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
@@ -44,6 +48,8 @@ export default function AdmissionsPage() {
   const canRequestDischarge = hasAnyPermission(user, ['admissions.create', 'admissions.manage', 'admissions.update', 'consultations.update']);
   const canMar = hasPermission(user, 'clinical.mar.record');
   const canNursingAssess = hasAnyPermission(user, ['triage.record', 'nursing.procedures.record', 'admissions.update']);
+  const canRequestConsumables = hasAnyPermission(user, ['nursing.procedures.record', 'consultations.create', 'admissions.update']);
+  const canIssueConsumables = hasAnyPermission(user, ['inventory.issue', 'nursing.procedures.record']);
 
   const loadAll = useCallback(async () => {
     try {
@@ -73,10 +79,62 @@ export default function AdmissionsPage() {
   async function selectAdmission(id) {
     try {
       setError('');
-      const detail = await opsService.getAdmissionDetail(id);
+      const [detail, fin, consList, consCat] = await Promise.all([
+        opsService.getAdmissionDetail(id),
+        opsService.getAdmissionFinancialSummary(id).catch(() => null),
+        opsService.listAdmissionConsumables(id).catch(() => []),
+        opsService.listConsumables().catch(() => []),
+      ]);
       setSelected(detail);
+      setFinSummary(fin);
+      setConsumableOrders(consList || []);
+      setConsumableCatalog(consCat || []);
     } catch (err) {
       setError(err?.response?.data?.error?.message || 'Failed to load admission detail.');
+    }
+  }
+
+  async function handleRequestConsumable(e) {
+    e.preventDefault();
+    if (!selected?.admission?.id || !consumableForm.consumable_item_id) return;
+    try {
+      setError('');
+      setFeedback('');
+      await opsService.requestAdmissionConsumable(selected.admission.id, {
+        consumable_item_id: Number(consumableForm.consumable_item_id),
+        quantity: Number(consumableForm.quantity || 1),
+        notes: consumableForm.notes || null,
+        client_request_id: `cons_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      });
+      setConsumableForm({ consumable_item_id: '', quantity: '1', notes: '' });
+      setFeedback('Inpatient consumable requested and reserved awaiting payment clearance.');
+      await selectAdmission(selected.admission.id);
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Failed to request consumable.');
+    }
+  }
+
+  async function handleIssueConsumable(orderId) {
+    if (!selected?.admission?.id) return;
+    try {
+      setError('');
+      await opsService.issueConsumableOrder(orderId, {});
+      setFeedback(`Consumable order #${orderId} issued.`);
+      await selectAdmission(selected.admission.id);
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Cannot issue consumable (verify payment clearance).');
+    }
+  }
+
+  async function handleCancelConsumable(orderId) {
+    if (!selected?.admission?.id) return;
+    try {
+      setError('');
+      await opsService.cancelConsumableOrder(orderId, { reason: 'Cancelled by clinical staff' });
+      setFeedback(`Consumable order #${orderId} cancelled and reserved stock released.`);
+      await selectAdmission(selected.admission.id);
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Failed to cancel consumable order.');
     }
   }
 
@@ -733,6 +791,91 @@ export default function AdmissionsPage() {
                   </div>
                 ))}
               </div>
+            </div>
+
+            {/* Stage 3B: Admission Financial Summary & Consumables */}
+            {finSummary && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2">
+                <h3 className="text-sm font-semibold text-slate-800">
+                  Inpatient Financial Summary ({finSummary.visit_no})
+                </h3>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                  <div className="rounded bg-white p-2 border border-slate-200">
+                    <span className="text-slate-500">Bed Days ({finSummary.admission_linked?.bed_days_count || 0})</span>
+                    <p className="font-semibold text-slate-900">{Number(finSummary.admission_linked?.accrued_bed_charges || 0).toLocaleString()} RWF</p>
+                  </div>
+                  <div className="rounded bg-white p-2 border border-slate-200">
+                    <span className="text-slate-500">Consumables</span>
+                    <p className="font-semibold text-slate-900">{Number(finSummary.admission_linked?.consumables_charges || 0).toLocaleString()} RWF</p>
+                  </div>
+                  <div className="rounded bg-white p-2 border border-slate-200">
+                    <span className="text-slate-500">Approved Paid (Net)</span>
+                    <p className="font-semibold text-emerald-700">{Number(finSummary.totals?.approved_payments_net || 0).toLocaleString()} RWF</p>
+                  </div>
+                  <div className="rounded bg-white p-2 border border-slate-200">
+                    <span className="text-slate-500">Patient Balance Due</span>
+                    <p className="font-semibold text-rose-700">{Number(finSummary.totals?.outstanding_patient_balance || 0).toLocaleString()} RWF</p>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Pending approvals: {finSummary.totals?.pending_payments_count || 0} ({Number(finSummary.totals?.pending_payments_amount || 0).toLocaleString()} RWF) · Rejected: {finSummary.totals?.rejected_payments_count || 0} · Visit-linked Rx/Lab/Proc: {(Number(finSummary.visit_linked?.pharmacy_charges || 0) + Number(finSummary.visit_linked?.lab_imaging_charges || 0) + Number(finSummary.visit_linked?.procedures_charges || 0)).toLocaleString()} RWF
+                </p>
+              </div>
+            )}
+
+            <div className="rounded-lg border border-slate-200 p-4 space-y-3">
+              <h3 className="text-sm font-semibold text-slate-800">Consumables &amp; Medical Supplies</h3>
+              {canRequestConsumables && selected.admission.status === 'admitted' && (
+                <form onSubmit={handleRequestConsumable} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <select
+                    required
+                    value={consumableForm.consumable_item_id}
+                    onChange={(e) => setConsumableForm({ ...consumableForm, consumable_item_id: e.target.value })}
+                    className="sm:col-span-2 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="">Select consumable / supply...</option>
+                    {consumableCatalog.map((ci) => (
+                      <option key={ci.id} value={ci.id}>
+                        {ci.name} ({ci.item_code}) — Avail: {ci.available_qty}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    min="1"
+                    required
+                    value={consumableForm.quantity}
+                    onChange={(e) => setConsumableForm({ ...consumableForm, quantity: e.target.value })}
+                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                  />
+                  <button type="submit" className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700">
+                    Request Supply
+                  </button>
+                </form>
+              )}
+              {consumableOrders.length > 0 && (
+                <div className="space-y-1.5 text-xs">
+                  {consumableOrders.map((co) => (
+                    <div key={co.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 px-3 py-2">
+                      <div>
+                        <span className="font-semibold text-slate-800">{co.consumable_name}</span> · {co.fulfilled_quantity}/{co.quantity} issued · Gate: <span className="font-mono">{co.payment_gate_status}</span>
+                      </div>
+                      <div className="flex gap-1.5">
+                        {canIssueConsumables && co.status === 'ordered' && (
+                          <button type="button" onClick={() => handleIssueConsumable(co.id)} className="rounded bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700">
+                            Issue
+                          </button>
+                        )}
+                        {canRequestConsumables && co.status === 'ordered' && Number(co.fulfilled_quantity || 0) === 0 && (
+                          <button type="button" onClick={() => handleCancelConsumable(co.id)} className="rounded border border-slate-300 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-50">
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Discharge (Clinician / Ward Authorization Only — Hidden from Nurses) */}

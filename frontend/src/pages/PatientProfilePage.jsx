@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import PatientDocumentsPanel from '../components/common/PatientDocumentsPanel';
+import IpsSummaryPanel from '../components/common/IpsSummaryPanel';
+import RecordCorrectionsPanel from '../components/common/RecordCorrectionsPanel';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -1407,12 +1410,21 @@ export default function PatientProfilePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-slate-500" />
-            <span>
-              Documents stored in <code>patient_documents</code>: {formatNumber(counts.documents)} file record(s).
-            </span>
-          </div>
+          <PatientDocumentsPanel patientId={patient.id} heading="Patient Documents & Clinical Attachments" />
+          {hasPermission(user, 'ips.view') && (
+            <IpsSummaryPanel
+              patientId={patient.id}
+              canManage={hasPermission(user, 'ips.manage')}
+              canApprove={hasPermission(user, 'ips.approve')}
+            />
+          )}
+          {hasPermission(user, 'records.correction.view') && (
+            <RecordCorrectionsPanel
+              patientId={patient.id}
+              canRequest={hasPermission(user, 'records.correction.request')}
+              canApprove={hasPermission(user, 'records.correction.approve')}
+            />
+          )}
         </div>
       )}
 

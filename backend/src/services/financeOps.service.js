@@ -6,7 +6,11 @@ const { getInvoiceDetail, getReconciliationReport, syncOpenShiftTotalsTx, PAYMEN
 const { emitBillingEventTx } = require('./billingEngine.service');
 const mfaService = require('./mfa.service');
 const { postSystemJournalByCodesTx, resolvePaymentAccountCode } = require('./glPosting.service');
-const { syncVisitPaymentGatesTx } = require('./paymentGate.service');
+const {
+  syncVisitPaymentGatesTx,
+  assertDischargeExceptionAuthorityTx,
+  assertInpatientDischargeClearedTx,
+} = require('./paymentGate.service');
 
 const DEPOSIT_METHODS = PAYMENT_METHODS.filter((m) => m !== 'insurance');
 
@@ -44,34 +48,24 @@ async function recordPatientDeposit({
       }
     }
 
-    const shiftId = await syncOpenShiftTotalsTx(conn, {
+    const shiftRes = await syncOpenShiftTotalsTx(conn, {
       cashierId: actorId,
       direction: 'inflow',
       method,
       transactionKind: 'payment',
       amountCents: amtCents,
+      stage: 'collect',
     });
+    const shiftId = shiftRes?.shift_id || null;
 
     const depositNo = generateCode('DEP');
     const [ins] = await conn.execute(
       `INSERT INTO patient_deposits
          (deposit_no, patient_id, visit_id, admission_id, amount, allocated_amount, refunded_amount,
-          method, payment_reference, shift_id, status, notes, received_by, received_at)
-       VALUES (?, ?, ?, ?, ?, 0.00, 0.00, ?, ?, ?, 'active', ?, ?, NOW())`,
+          method, payment_reference, shift_id, status, approval_status, cash_resolution_status, notes, received_by, received_at)
+       VALUES (?, ?, ?, ?, ?, 0.00, 0.00, ?, ?, ?, 'active', 'pending_approval', 'not_applicable', ?, ?, NOW())`,
       [depositNo, patientId, visitId || null, admissionId || null, fromCents(amtCents), method, paymentReference, shiftId, notes, actorId]
     );
-
-    await postSystemJournalByCodesTx(conn, {
-      sourceType: 'patient_deposit',
-      sourceId: ins.insertId,
-      description: `Patient deposit ${depositNo}`,
-      lines: [
-        { accountCode: resolvePaymentAccountCode(method), debitAmount: fromCents(amtCents), creditAmount: 0, memo: depositNo },
-        { accountCode: '2100', debitAmount: 0, creditAmount: fromCents(amtCents), memo: depositNo },
-      ],
-      actorId,
-      requestMeta,
-    });
 
     await logAuditEvent(
       {
@@ -86,9 +80,10 @@ async function recordPatientDeposit({
           amount: fromCents(amtCents),
           method,
           shift_id: shiftId,
+          approval_status: 'pending_approval',
           ...requestMeta,
         },
-        reason: `Recorded advance patient deposit ${depositNo} (${fromCents(amtCents)} RWF)`,
+        reason: `Recorded advance patient deposit ${depositNo} (${fromCents(amtCents)} RWF) — awaiting finance approval`,
       },
       conn
     );
@@ -179,6 +174,13 @@ async function allocateDepositToInvoice({
     if (dep.status !== 'active') {
       throw new AppError(409, `Deposit in status "${dep.status}" cannot be allocated.`, 'DEPOSIT_NOT_ACTIVE');
     }
+    if (dep.approval_status && dep.approval_status !== 'approved') {
+      throw new AppError(
+        409,
+        `Deposit "${dep.deposit_no}" is "${dep.approval_status}" and must be approved by finance before allocation.`,
+        'DEPOSIT_NOT_APPROVED'
+      );
+    }
 
     const depAvailCents = Math.max(0, toCents(dep.amount) - toCents(dep.allocated_amount) - toCents(dep.refunded_amount));
     if (depAvailCents <= 0) {
@@ -201,7 +203,7 @@ async function allocateDepositToInvoice({
          COALESCE(SUM(CASE WHEN method <> 'insurance' AND payment_type <> 'insurance'
            THEN (CASE WHEN COALESCE(payment_direction, 'inflow') = 'outflow' THEN -amount ELSE amount END) ELSE 0 END), 0) AS paid_patient
        FROM payments
-       WHERE invoice_id = ? AND status = 'recorded'
+       WHERE invoice_id = ? AND status = 'recorded' AND COALESCE(approval_status, 'approved') = 'approved'
        FOR UPDATE`,
       [invoiceId]
     );
@@ -239,8 +241,8 @@ async function allocateDepositToInvoice({
     const [insPay] = await conn.execute(
       `INSERT INTO payments
          (invoice_id, payment_type, transaction_kind, payment_direction, deposit_id, payer_name,
-          amount, method, payment_reference, notes, received_by, receipt_no, status, paid_at, facility_id)
-       VALUES (?, 'patient', 'advance_allocation', 'inflow', ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', NOW(), NULL)`,
+          amount, method, payment_reference, notes, received_by, receipt_no, status, approval_status, approved_by, approved_at, cash_resolution_status, paid_at, facility_id)
+       VALUES (?, 'patient', 'advance_allocation', 'inflow', ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', 'approved', ?, NOW(), 'not_applicable', NOW(), NULL)`,
       [
         invoiceId,
         depositId,
@@ -251,6 +253,7 @@ async function allocateDepositToInvoice({
         notes || `Allocated from advance deposit ${dep.deposit_no}`,
         actorId,
         receiptNo,
+        dep.approved_by || actorId,
       ]
     );
 
@@ -400,6 +403,13 @@ async function assertPaymentRefundEligibleTx(
   const orig = pRows[0];
   if (orig.status !== 'recorded') {
     throw new AppError(409, `Cannot refund a "${orig.status}" payment.`, 'INVALID_STATUS_TRANSITION');
+  }
+  if (orig.approval_status && orig.approval_status !== 'approved') {
+    throw new AppError(
+      409,
+      `Only finance-approved payments can be refunded (current approval status: "${orig.approval_status}").`,
+      'PAYMENT_NOT_APPROVED'
+    );
   }
   if ((orig.payment_direction || 'inflow') === 'outflow' || orig.transaction_kind === 'refund') {
     throw new AppError(409, 'Cannot refund a refund outflow record.', 'INVALID_REFUND_TARGET');
@@ -1073,13 +1083,15 @@ async function executeApprovedRefundRequest({ requestId, actorId, requestMeta = 
       excludeRequestId: requestId,
     });
 
-    const shiftId = await syncOpenShiftTotalsTx(conn, {
+    const shiftRes = await syncOpenShiftTotalsTx(conn, {
       cashierId: actorId,
       direction: 'outflow',
       method: reqRow.refund_method,
       transactionKind: 'refund',
       amountCents: reqRefundCents,
+      stage: 'collect_approved',
     });
+    const shiftId = shiftRes?.shift_id || null;
 
     const refundReceiptNo = generateCode('RFD');
     const [insRef] = await conn.execute(
@@ -1107,7 +1119,7 @@ async function executeApprovedRefundRequest({ requestId, actorId, requestMeta = 
 
     const [[netRow]] = await conn.execute(
       `SELECT COALESCE(SUM(CASE WHEN COALESCE(payment_direction, 'inflow') = 'outflow' THEN -amount ELSE amount END), 0) AS net_paid
-       FROM payments WHERE invoice_id = ? AND status = 'recorded'`,
+       FROM payments WHERE invoice_id = ? AND status = 'recorded' AND COALESCE(approval_status, 'approved') = 'approved'`,
       [orig.invoice_id]
     );
     const netPaidCents = toCents(netRow?.net_paid || 0);
@@ -1361,7 +1373,18 @@ async function closeCashierShift({ shiftId, actualCashClosing, reviewNotes = nul
   return shifts.find((s) => s.id === Number(shiftId)) || null;
 }
 
-async function reviewCashierShift({ shiftId, reviewNotes = null, actorId, requestMeta = {} }) {
+async function reviewCashierShift({
+  shiftId,
+  reviewNotes = null,
+  allowPendingDocumentation = false,
+  pendingAcknowledgementNotes = null,
+  investigationAcknowledgementNotes = null,
+  exceptionalSignoff = false,
+  exceptionalSignoffReason = null,
+  actorId,
+  actorPermissions = [],
+  requestMeta = {},
+}) {
   await withTransaction(async (conn) => {
     const [rows] = await conn.execute(`SELECT * FROM cashier_shifts WHERE id = ? FOR UPDATE`, [shiftId]);
     if (rows.length === 0) throw new AppError(404, 'Cashier shift not found.', 'SHIFT_NOT_FOUND');
@@ -1377,14 +1400,83 @@ async function reviewCashierShift({ shiftId, reviewNotes = null, actorId, reques
       );
     }
 
+    const pendingCents = toCents(shift.total_pending_approval || 0);
+    const rejectedHeldCents = toCents(shift.total_rejected_held || 0);
+
+    if (pendingCents > 0 && (!allowPendingDocumentation || !pendingAcknowledgementNotes || String(pendingAcknowledgementNotes).trim().length < 5)) {
+      throw new AppError(
+        409,
+        `Shift has ${fromCents(pendingCents)} RWF in pending_approval payments. Resolve them or provide pending_acknowledgement_notes (min 5 chars) with allow_pending_documentation=true.`,
+        'SHIFT_HAS_PENDING_PAYMENTS'
+      );
+    }
+
+    const [[invCheck]] = await conn.execute(
+      `SELECT COUNT(*) AS cnt FROM payments WHERE shift_id = ? AND cash_resolution_status = 'under_investigation'`,
+      [shiftId]
+    );
+    if (Number(invCheck?.cnt || 0) > 0 && (!investigationAcknowledgementNotes || String(investigationAcknowledgementNotes).trim().length < 5)) {
+      throw new AppError(
+        409,
+        'Shift has digital payment(s) under investigation. Document investigation_acknowledgement_notes (min 5 chars) before sign-off.',
+        'SHIFT_HAS_INVESTIGATIONS'
+      );
+    }
+
+    if (rejectedHeldCents > 0) {
+      if (!exceptionalSignoff) {
+        throw new AppError(
+          409,
+          `Ordinary shift sign-off is blocked: ${fromCents(rejectedHeldCents)} RWF in rejected physical cash is still held in the drawer. Return/resolve the cash or perform an authorized exceptional sign-off.`,
+          'REJECTED_CASH_HELD_IN_DRAWER'
+        );
+      }
+      const perms = new Set(Array.isArray(actorPermissions) ? actorPermissions : []);
+      if (!perms.has('finance.cashier_shifts.exceptional_signoff')) {
+        throw new AppError(
+          403,
+          'Missing permission finance.cashier_shifts.exceptional_signoff for exceptional shift sign-off.',
+          'FORBIDDEN'
+        );
+      }
+      if (!exceptionalSignoffReason || String(exceptionalSignoffReason).trim().length < 10) {
+        throw new AppError(
+          400,
+          'exceptional_signoff_reason is required (minimum 10 characters).',
+          'VALIDATION_ERROR'
+        );
+      }
+    }
+
     await conn.execute(
       `UPDATE cashier_shifts
        SET status = 'reviewed',
            reviewed_by = ?,
            reviewed_at = NOW(),
-           review_notes = COALESCE(?, review_notes)
+           review_notes = COALESCE(?, review_notes),
+           pending_acknowledgement_notes = COALESCE(?, pending_acknowledgement_notes),
+           investigation_acknowledgement_notes = COALESCE(?, investigation_acknowledgement_notes),
+           exceptional_signoff = CASE WHEN ? = 1 THEN 1 ELSE exceptional_signoff END,
+           exceptional_signoff_by = CASE WHEN ? = 1 THEN ? ELSE exceptional_signoff_by END,
+           exceptional_signoff_at = CASE WHEN ? = 1 THEN NOW() ELSE exceptional_signoff_at END,
+           exceptional_signoff_reason = CASE WHEN ? = 1 THEN ? ELSE exceptional_signoff_reason END,
+           exceptional_outstanding_amount = CASE WHEN ? = 1 THEN ? ELSE exceptional_outstanding_amount END
        WHERE id = ?`,
-      [actorId, reviewNotes, shiftId]
+      [
+        actorId,
+        reviewNotes,
+        pendingAcknowledgementNotes ? String(pendingAcknowledgementNotes).trim().slice(0, 500) : null,
+        investigationAcknowledgementNotes ? String(investigationAcknowledgementNotes).trim().slice(0, 500) : null,
+        exceptionalSignoff && rejectedHeldCents > 0 ? 1 : 0,
+        exceptionalSignoff && rejectedHeldCents > 0 ? 1 : 0,
+        actorId,
+        exceptionalSignoff && rejectedHeldCents > 0 ? 1 : 0,
+        exceptionalSignoff && rejectedHeldCents > 0 ? 1 : 0,
+        exceptionalSignoffReason ? String(exceptionalSignoffReason).trim().slice(0, 500) : null,
+        exceptionalSignoff && rejectedHeldCents > 0 ? 1 : 0,
+        fromCents(rejectedHeldCents),
+        shiftId,
+      ]
     );
 
     await logAuditEvent(
@@ -1394,8 +1486,17 @@ async function reviewCashierShift({ shiftId, reviewNotes = null, actorId, reques
         tableName: 'cashier_shifts',
         recordId: shiftId,
         oldValue: { status: 'closed' },
-        newValue: { status: 'reviewed', review_notes: reviewNotes, ...requestMeta },
-        reason: `Supervisor reviewed shift ${shift.shift_no} (variance ${Number(shift.variance_amount || 0)})`,
+        newValue: {
+          status: 'reviewed',
+          review_notes: reviewNotes,
+          exceptional_signoff: Boolean(exceptionalSignoff && rejectedHeldCents > 0),
+          exceptional_outstanding_amount: rejectedHeldCents > 0 ? fromCents(rejectedHeldCents) : 0,
+          exceptional_signoff_reason: exceptionalSignoffReason || null,
+          ...requestMeta,
+        },
+        reason: exceptionalSignoff && rejectedHeldCents > 0
+          ? `Exceptional supervisor sign-off on shift ${shift.shift_no}: ${exceptionalSignoffReason}`
+          : `Supervisor reviewed shift ${shift.shift_no} (variance ${Number(shift.variance_amount || 0)})`,
       },
       conn
     );
@@ -1405,23 +1506,196 @@ async function reviewCashierShift({ shiftId, reviewNotes = null, actorId, reques
   return shifts.find((s) => s.id === Number(shiftId)) || null;
 }
 
+async function approvePatientDeposit({ depositId, notes = null, actorId, actorRoles = [], requestMeta = {} }) {
+  const { assertPaymentApprovalLimitTx } = require('./billing.service');
+  await withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM patient_deposits WHERE id = ? FOR UPDATE`, [depositId]);
+    if (rows.length === 0) throw new AppError(404, 'Patient deposit not found.', 'DEPOSIT_NOT_FOUND');
+    const dep = rows[0];
+    if (dep.approval_status === 'approved' || dep.gl_journal_entry_id) {
+      throw new AppError(409, 'Patient deposit has already been approved.', 'ALREADY_APPROVED');
+    }
+    if (dep.approval_status === 'rejected') {
+      throw new AppError(409, 'Rejected deposits cannot be approved.', 'DEPOSIT_ALREADY_REJECTED');
+    }
+    if (Number(dep.received_by) === Number(actorId)) {
+      throw new AppError(403, 'Separation of duties: cashiers cannot approve deposits they collected themselves.', 'SELF_APPROVAL_FORBIDDEN');
+    }
+
+    const amtCents = toCents(dep.amount);
+    await assertPaymentApprovalLimitTx(conn, actorId, amtCents, { actorRoles });
+
+    await conn.execute(
+      `UPDATE patient_deposits
+       SET approval_status = 'approved', approved_by = ?, approved_at = NOW(), notes = COALESCE(?, notes)
+       WHERE id = ? AND approval_status = 'pending_approval'`,
+      [actorId, notes ? String(notes).slice(0, 255) : null, depositId]
+    );
+
+    if (dep.shift_id) {
+      await syncOpenShiftTotalsTx(conn, {
+        shiftId: Number(dep.shift_id),
+        direction: 'inflow',
+        method: dep.method,
+        transactionKind: 'payment',
+        amountCents: amtCents,
+        stage: 'approve',
+      });
+    }
+
+    let jeRes = null;
+    try {
+      jeRes = await postSystemJournalByCodesTx(conn, {
+        sourceType: 'patient_deposit',
+        sourceId: Number(dep.id),
+        description: `Approved patient deposit ${dep.deposit_no}`,
+        lines: [
+          { accountCode: resolvePaymentAccountCode(dep.method), debitAmount: fromCents(amtCents), creditAmount: 0, memo: dep.deposit_no },
+          { accountCode: '2100', debitAmount: 0, creditAmount: fromCents(amtCents), memo: dep.deposit_no },
+        ],
+        actorId,
+        requestMeta,
+      });
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY') {
+        throw new AppError(409, 'Deposit journal entry already exists.', 'DUPLICATE_GL_ENTRY');
+      }
+      throw err;
+    }
+
+    if (jeRes?.id) {
+      await conn.execute(`UPDATE patient_deposits SET gl_journal_entry_id = ? WHERE id = ?`, [jeRes.id, depositId]);
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'patient_deposits',
+        recordId: Number(depositId),
+        oldValue: { approval_status: 'pending_approval' },
+        newValue: { approval_status: 'approved', approved_by: actorId, gl_journal_entry_id: jeRes?.id || null, ...requestMeta },
+        reason: `Finance approved patient deposit ${dep.deposit_no} (${fromCents(amtCents)} RWF)`,
+      },
+      conn
+    );
+  });
+
+  const { deposits } = await listPatientDeposits({});
+  return deposits.find((d) => d.id === Number(depositId)) || null;
+}
+
+async function rejectPatientDeposit({ depositId, reason, actorId, requestMeta = {} }) {
+  if (!reason || String(reason).trim().length < 5) {
+    throw new AppError(400, 'Rejection reason is required (minimum 5 characters).', 'VALIDATION_ERROR');
+  }
+  const cleanReason = String(reason).trim().slice(0, 255);
+  await withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM patient_deposits WHERE id = ? FOR UPDATE`, [depositId]);
+    if (rows.length === 0) throw new AppError(404, 'Patient deposit not found.', 'DEPOSIT_NOT_FOUND');
+    const dep = rows[0];
+    if (dep.approval_status !== 'pending_approval') {
+      throw new AppError(409, `Deposit is already "${dep.approval_status}".`, 'INVALID_STATUS_TRANSITION');
+    }
+    if (Number(dep.received_by) === Number(actorId)) {
+      throw new AppError(403, 'Separation of duties: cashiers cannot reject deposits they collected themselves.', 'SELF_APPROVAL_FORBIDDEN');
+    }
+
+    const cashResolution = dep.method === 'cash' ? 'held_in_drawer' : 'under_investigation';
+    await conn.execute(
+      `UPDATE patient_deposits
+       SET approval_status = 'rejected', rejected_by = ?, rejected_at = NOW(),
+           rejection_reason = ?, cash_resolution_status = ?
+       WHERE id = ?`,
+      [actorId, cleanReason, cashResolution, depositId]
+    );
+
+    if (dep.shift_id) {
+      await syncOpenShiftTotalsTx(conn, {
+        shiftId: Number(dep.shift_id),
+        direction: 'inflow',
+        method: dep.method,
+        transactionKind: 'payment',
+        amountCents: toCents(dep.amount),
+        stage: 'reject',
+      });
+    }
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'patient_deposits',
+        recordId: Number(depositId),
+        oldValue: { approval_status: 'pending_approval' },
+        newValue: { approval_status: 'rejected', rejection_reason: cleanReason, cash_resolution_status: cashResolution, ...requestMeta },
+        reason: `Finance rejected patient deposit ${dep.deposit_no}: ${cleanReason}`,
+      },
+      conn
+    );
+  });
+
+  const { deposits } = await listPatientDeposits({});
+  return deposits.find((d) => d.id === Number(depositId)) || null;
+}
+
 // ============================================================================
 // 6H-D. Inpatient Beds, Daily Bed Billing & Non-Blocking Discharge Clearance
 // ============================================================================
-async function listWardsAndBeds() {
+function resolveInpatientFacIds(facilityId = null, facilityIds = null) {
+  if (Array.isArray(facilityIds)) {
+    return facilityIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  }
+  if (facilityId) {
+    const n = Number(facilityId);
+    return Number.isInteger(n) && n > 0 ? [n] : [];
+  }
+  return [];
+}
+
+function assertInpatientFacilityMatch(effFacIds, targetFacilityId, label = 'record') {
+  if (!effFacIds || effFacIds.length === 0) return;
+  const fid = Number(targetFacilityId);
+  if (!Number.isInteger(fid) || fid <= 0 || !effFacIds.includes(fid)) {
+    throw new AppError(403, `Access denied: ${label} belongs to an unauthorized facility.`, 'FORBIDDEN');
+  }
+}
+
+async function listWardsAndBeds({ facilityId = null, facilityIds = null } = {}) {
+  const effFacIds = resolveInpatientFacIds(facilityId, facilityIds);
+  const wardWhere = effFacIds.length > 0
+    ? `WHERE COALESCE(w.facility_id, d.facility_id) IN (${effFacIds.map(() => '?').join(',')})`
+    : '';
+  const bedWhere = effFacIds.length > 0
+    ? `WHERE COALESCE(b.facility_id, w.facility_id, d.facility_id) IN (${effFacIds.map(() => '?').join(',')})`
+    : '';
   const [wards] = await pool.execute(
     `SELECT w.*, d.name AS department_name
      FROM wards w
      LEFT JOIN departments d ON d.id = w.department_id
-     ORDER BY w.ward_name ASC`
+     ${wardWhere}
+     ORDER BY w.ward_name ASC`,
+    effFacIds
   );
-  const [beds] = await pool.execute(
-    `SELECT b.*, a.id AS active_admission_id, a.patient_id, p.full_name AS patient_name
-     FROM beds b
-     LEFT JOIN admissions a ON a.bed_id = b.id AND a.status = 'admitted'
-     LEFT JOIN patients p ON p.id = a.patient_id
-     ORDER BY b.ward_id ASC, b.bed_number ASC`
-  );
+  const [beds] = effFacIds.length > 0
+    ? await pool.execute(
+        `SELECT b.*, a.id AS active_admission_id, a.patient_id, p.full_name AS patient_name
+         FROM beds b
+         LEFT JOIN wards w ON w.id = b.ward_id
+         LEFT JOIN departments d ON d.id = w.department_id
+         LEFT JOIN admissions a ON a.bed_id = b.id AND a.status = 'admitted'
+         LEFT JOIN patients p ON p.id = a.patient_id
+         ${bedWhere}
+         ORDER BY b.ward_id ASC, b.bed_number ASC`,
+        effFacIds
+      )
+    : await pool.execute(
+        `SELECT b.*, a.id AS active_admission_id, a.patient_id, p.full_name AS patient_name
+         FROM beds b
+         LEFT JOIN admissions a ON a.bed_id = b.id AND a.status = 'admitted'
+         LEFT JOIN patients p ON p.id = a.patient_id
+         ORDER BY b.ward_id ASC, b.bed_number ASC`
+      );
 
   const bedMap = new Map();
   for (const b of beds) {
@@ -1451,40 +1725,49 @@ async function listWardsAndBeds() {
   };
 }
 
-async function createWard({ wardName, wardType = null, departmentId = null, actorId, requestMeta = {} }) {
+async function createWard({ wardName, wardType = null, departmentId = null, facilityId = null, facilityIds = null, actorId, requestMeta = {} }) {
+  const effFacIds = resolveInpatientFacIds(facilityId, facilityIds);
+  const targetFacId = facilityId || (effFacIds.length > 0 ? effFacIds[0] : null);
   const id = await withTransaction(async (conn) => {
     const [ins] = await conn.execute(
-      `INSERT INTO wards (ward_name, ward_type, department_id, is_active, facility_id) VALUES (?, ?, ?, 1, NULL)`,
-      [wardName, wardType, departmentId]
+      `INSERT INTO wards (ward_name, ward_type, department_id, is_active, facility_id) VALUES (?, ?, ?, 1, ?)`,
+      [wardName, wardType, departmentId, targetFacId]
     );
     await logAuditEvent(
-      { userId: actorId, action: 'create', tableName: 'wards', recordId: ins.insertId, newValue: { ward_name: wardName, ward_type: wardType, ...requestMeta }, reason: `Configured ward ${wardName}` },
+      { userId: actorId, action: 'create', tableName: 'wards', recordId: ins.insertId, newValue: { ward_name: wardName, ward_type: wardType, facility_id: targetFacId, ...requestMeta }, reason: `Configured ward ${wardName}` },
       conn
     );
     return ins.insertId;
   });
-  const { wards } = await listWardsAndBeds();
+  const { wards } = await listWardsAndBeds({ facilityId: targetFacId, facilityIds: effFacIds });
   return wards.find((w) => w.id === Number(id)) || null;
 }
 
-async function createBed({ wardId, bedNumber, actorId, requestMeta = {} }) {
+async function createBed({ wardId, bedNumber, facilityIds = null, actorId, requestMeta = {} }) {
+  const effFacIds = resolveInpatientFacIds(null, facilityIds);
   const id = await withTransaction(async (conn) => {
-    const [wRows] = await conn.execute(`SELECT id, ward_name FROM wards WHERE id = ? LIMIT 1`, [wardId]);
+    const [wRows] = await conn.execute(
+      `SELECT w.id, w.ward_name, COALESCE(w.facility_id, d.facility_id) AS facility_id
+       FROM wards w LEFT JOIN departments d ON d.id = w.department_id
+       WHERE w.id = ? LIMIT 1`,
+      [wardId]
+    );
     if (wRows.length === 0) throw new AppError(404, 'Ward not found.', 'WARD_NOT_FOUND');
+    assertInpatientFacilityMatch(effFacIds, wRows[0].facility_id, 'ward');
     const [dup] = await conn.execute(`SELECT id FROM beds WHERE ward_id = ? AND bed_number = ? LIMIT 1`, [wardId, bedNumber]);
     if (dup.length > 0) throw new AppError(409, `Bed "${bedNumber}" already exists in this ward.`, 'DUPLICATE_BED');
 
     const [ins] = await conn.execute(
-      `INSERT INTO beds (ward_id, bed_number, status, facility_id) VALUES (?, ?, 'available', NULL)`,
-      [wardId, bedNumber]
+      `INSERT INTO beds (ward_id, bed_number, status, facility_id) VALUES (?, ?, 'available', ?)`,
+      [wardId, bedNumber, wRows[0].facility_id || null]
     );
     await logAuditEvent(
-      { userId: actorId, action: 'create', tableName: 'beds', recordId: ins.insertId, newValue: { ward_id: wardId, bed_number: bedNumber, ...requestMeta }, reason: `Added bed ${bedNumber} to ward ${wRows[0].ward_name}` },
+      { userId: actorId, action: 'create', tableName: 'beds', recordId: ins.insertId, newValue: { ward_id: wardId, bed_number: bedNumber, facility_id: wRows[0].facility_id, ...requestMeta }, reason: `Added bed ${bedNumber} to ward ${wRows[0].ward_name}` },
       conn
     );
     return ins.insertId;
   });
-  const { wards } = await listWardsAndBeds();
+  const { wards } = await listWardsAndBeds({ facilityIds: effFacIds });
   for (const w of wards) {
     const b = w.beds.find((x) => x.id === Number(id));
     if (b) return b;
@@ -1492,9 +1775,14 @@ async function createBed({ wardId, bedNumber, actorId, requestMeta = {} }) {
   return null;
 }
 
-async function listAdmissions({ visitId = null, patientId = null, status = null } = {}) {
+async function listAdmissions({ visitId = null, patientId = null, status = null, facilityId = null, facilityIds = null } = {}) {
+  const effFacIds = resolveInpatientFacIds(facilityId, facilityIds);
   const cond = [];
   const params = [];
+  if (effFacIds.length > 0) {
+    cond.push(`COALESCE(a.facility_id, v.facility_id) IN (${effFacIds.map(() => '?').join(',')})`);
+    params.push(...effFacIds);
+  }
   if (visitId) {
     cond.push('a.visit_id = ?');
     params.push(visitId);
@@ -1548,14 +1836,16 @@ async function listAdmissions({ visitId = null, patientId = null, status = null 
   };
 }
 
-async function admitVisitPatient({ visitId, bedId, dailyBedRate = 0, actorId, requestMeta = {} }) {
+async function admitVisitPatient({ visitId, bedId, dailyBedRate = 0, facilityIds = null, actorId, requestMeta = {} }) {
+  const effFacIds = resolveInpatientFacIds(null, facilityIds);
   const rateCents = toCents(dailyBedRate);
   if (rateCents < 0) throw new AppError(400, 'daily_bed_rate cannot be negative.', 'VALIDATION_ERROR');
 
   const admId = await withTransaction(async (conn) => {
-    const [vRows] = await conn.execute(`SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`, [visitId]);
+    const [vRows] = await conn.execute(`SELECT id, patient_id, facility_id, status FROM visits WHERE id = ? FOR UPDATE`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
     const v = vRows[0];
+    assertInpatientFacilityMatch(effFacIds, v.facility_id, 'visit');
     if (v.status === 'cancelled') throw new AppError(409, 'Cannot admit a cancelled visit.', 'VISIT_CANCELLED');
 
     const [activeAdm] = await conn.execute(
@@ -1568,6 +1858,18 @@ async function admitVisitPatient({ visitId, bedId, dailyBedRate = 0, actorId, re
 
     const [bRows] = await conn.execute(`SELECT * FROM beds WHERE id = ? FOR UPDATE`, [bedId]);
     if (bRows.length === 0) throw new AppError(404, 'Bed not found.', 'BED_NOT_FOUND');
+    if (effFacIds.length > 0) {
+      const [[bfRow]] = await conn.execute(
+        `SELECT COALESCE(b.facility_id, w.facility_id, d.facility_id) AS eff_facility_id
+         FROM beds b LEFT JOIN wards w ON w.id = b.ward_id LEFT JOIN departments d ON d.id = w.department_id
+         WHERE b.id = ? LIMIT 1`,
+        [bedId]
+      );
+      assertInpatientFacilityMatch(effFacIds, bfRow?.eff_facility_id || v.facility_id, 'bed');
+      if (bfRow?.eff_facility_id && v.facility_id && Number(bfRow.eff_facility_id) !== Number(v.facility_id)) {
+        throw new AppError(403, 'Selected bed belongs to a different facility than the visit.', 'FORBIDDEN');
+      }
+    }
     if (bRows[0].status !== 'available') {
       throw new AppError(409, `Bed "${bRows[0].bed_number}" is currently "${bRows[0].status}".`, 'BED_UNAVAILABLE');
     }
@@ -1577,8 +1879,8 @@ async function admitVisitPatient({ visitId, bedId, dailyBedRate = 0, actorId, re
     const [ins] = await conn.execute(
       `INSERT INTO admissions
          (patient_id, visit_id, bed_id, daily_bed_rate, status, admitted_at, discharge_financial_status, facility_id)
-       VALUES (?, ?, ?, ?, 'admitted', NOW(), 'pending', NULL)`,
-      [v.patient_id, visitId, bedId, fromCents(rateCents)]
+       VALUES (?, ?, ?, ?, 'admitted', NOW(), 'pending', ?)`,
+      [v.patient_id, visitId, bedId, fromCents(rateCents), v.facility_id || null]
     );
 
     await logAuditEvent(
@@ -1608,9 +1910,11 @@ async function postDailyBedCharge({
   chargeDate = null,
   dailyRate = null,
   serviceId = null,
+  facilityIds = null,
   actorId,
   requestMeta = {},
 }) {
+  const effFacIds = resolveInpatientFacIds(null, facilityIds);
   const dateStr = chargeDate || new Date().toISOString().slice(0, 10);
   const sourceKey = `bed:${admissionId}:${dateStr}`;
 
@@ -1625,6 +1929,10 @@ async function postDailyBedCharge({
     );
     if (aRows.length === 0) throw new AppError(404, 'Admission record not found.', 'ADMISSION_NOT_FOUND');
     const adm = aRows[0];
+    if (effFacIds.length > 0) {
+      const [[vRow]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [adm.visit_id]);
+      assertInpatientFacilityMatch(effFacIds, adm.facility_id || vRow?.facility_id, 'admission');
+    }
     if (adm.status !== 'admitted') {
       throw new AppError(409, `Cannot post daily bed charge for "${adm.status}" admission.`, 'INVALID_STATUS_TRANSITION');
     }
@@ -1688,43 +1996,31 @@ async function dischargeAdmission({
   admissionId,
   exceptionReason = null,
   canApproveException = false,
+  facilityIds = null,
   actorId,
   requestMeta = {},
 }) {
+  const effFacIds = resolveInpatientFacIds(null, facilityIds);
   await withTransaction(async (conn) => {
     const [aRows] = await conn.execute(`SELECT * FROM admissions WHERE id = ? FOR UPDATE`, [admissionId]);
     if (aRows.length === 0) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
     const adm = aRows[0];
+    if (effFacIds.length > 0) {
+      const [[vRow]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [adm.visit_id]);
+      assertInpatientFacilityMatch(effFacIds, adm.facility_id || vRow?.facility_id, 'admission');
+    }
     if (adm.status !== 'admitted') {
       throw new AppError(409, `Admission is already "${adm.status}".`, 'INVALID_STATUS_TRANSITION');
     }
 
-    const [unbilledRows] = await conn.execute(
-      `SELECT COUNT(*) AS cnt FROM billing_events WHERE visit_id = ? AND status IN ('pending_tariff', 'pending_invoice')`,
-      [adm.visit_id]
-    );
-    const [unpaidRows] = await conn.execute(
-      `SELECT COUNT(*) AS cnt FROM invoices WHERE visit_id = ? AND status IN ('issued', 'pending', 'partial', 'draft')`,
-      [adm.visit_id]
-    );
-    const hasPendingFinancials = Number(unbilledRows[0]?.cnt || 0) > 0 || Number(unpaidRows[0]?.cnt || 0) > 0;
-
-    let finStatus = 'cleared';
-    if (hasPendingFinancials) {
-      if (canApproveException && exceptionReason && String(exceptionReason).trim().length >= 5) {
-        finStatus = 'exception_approved';
-        await conn.execute(
-          `UPDATE invoices
-           SET billing_clearance_exception = 1,
-               clearance_exception_reason = ?,
-               clearance_approved_by = ?
-           WHERE visit_id = ? AND status IN ('issued', 'pending', 'partial')`,
-          [String(exceptionReason).trim().slice(0, 255), actorId, adm.visit_id]
-        );
-      } else {
-        finStatus = 'pending';
-      }
-    }
+    const clearance = await assertInpatientDischargeClearedTx(conn, {
+      admission: adm,
+      actorId,
+      exceptionReason,
+      canApproveException,
+      requestMeta,
+    });
+    const finStatus = clearance.finStatus;
 
     if (adm.bed_id) {
       await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
@@ -1754,15 +2050,48 @@ async function dischargeAdmission({
   return admissions.find((a) => a.id === Number(admissionId)) || null;
 }
 
-async function approveDischargeBillingException({ admissionId, reason, actorId, requestMeta = {} }) {
+async function approveDischargeBillingException({ admissionId, reason, facilityIds = null, actorId, requestMeta = {} }) {
   if (!reason || String(reason).trim().length < 5) {
     throw new AppError(400, 'An exception approval reason (5+ characters) is required.', 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveInpatientFacIds(null, facilityIds);
 
   await withTransaction(async (conn) => {
     const [aRows] = await conn.execute(`SELECT * FROM admissions WHERE id = ? FOR UPDATE`, [admissionId]);
     if (aRows.length === 0) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
     const adm = aRows[0];
+    if (effFacIds.length > 0) {
+      const [[vRow]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [adm.visit_id]);
+      assertInpatientFacilityMatch(effFacIds, adm.facility_id || vRow?.facility_id, 'admission');
+    }
+
+    const [invAgg] = await conn.execute(
+      `SELECT COALESCE(SUM(patient_amount), 0) AS pat_resp
+       FROM invoices WHERE visit_id = ? AND status NOT IN ('cancelled','refunded','draft')`,
+      [adm.visit_id]
+    );
+    const [payAgg] = await conn.execute(
+      `SELECT COALESCE(SUM(CASE WHEN COALESCE(p.payment_direction, 'inflow') = 'outflow' THEN -p.amount ELSE p.amount END), 0) AS paid_pat
+       FROM payments p
+       JOIN invoices i ON i.id = p.invoice_id
+       WHERE i.visit_id = ? AND p.status = 'recorded' AND COALESCE(p.approval_status, 'approved') = 'approved' AND p.payment_type IN ('patient','sponsor') AND p.method <> 'insurance'`,
+      [adm.visit_id]
+    );
+    const [unbilledAgg] = await conn.execute(
+      `SELECT COALESCE(SUM(gross_amount), 0) AS unbilled
+       FROM billing_events
+       WHERE visit_id = ? AND status IN ('pending_tariff', 'pending_invoice')`,
+      [adm.visit_id]
+    );
+    const blockingCents =
+      Math.max(0, toCents(invAgg[0]?.pat_resp || 0) - toCents(payAgg[0]?.paid_pat || 0)) +
+      toCents(unbilledAgg[0]?.unbilled || 0);
+
+    await assertDischargeExceptionAuthorityTx(conn, {
+      actorId,
+      visitId: adm.visit_id,
+      amountCents: blockingCents,
+    });
 
     await conn.execute(
       `UPDATE admissions SET discharge_financial_status = 'exception_approved' WHERE id = ?`,
@@ -1798,9 +2127,18 @@ async function approveDischargeBillingException({ admissionId, reason, actorId, 
 // ============================================================================
 // 6H-D. Expanded Financial Dashboard & Reconciliation (Aging, Dept, Trends)
 // ============================================================================
-async function getExtendedReconciliationReport({ from = null, to = null, method = null } = {}) {
-  const base = await getReconciliationReport({ from, to, method });
+async function getExtendedReconciliationReport({ from = null, to = null, method = null, facilityId = null, facilityIds = null } = {}) {
+  const effFacIds = Array.isArray(facilityIds)
+    ? facilityIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+    : (facilityId ? [Number(facilityId)] : null);
+  const facIn = (col) => {
+    if (!Array.isArray(effFacIds)) return { sql: '', params: [] };
+    if (effFacIds.length === 0) return { sql: '1=0', params: [] };
+    return { sql: `${col} IN (${effFacIds.map(() => '?').join(',')})`, params: [...effFacIds] };
+  };
+  const base = await getReconciliationReport({ from, to, method, facilityId, facilityIds });
 
+  const icFac = facIn('ic.facility_id');
   const [agingRows] = await pool.execute(
     `SELECT
        ic.id, ic.claim_no, ic.status, ic.claimed_amount, ic.approved_amount, ic.paid_amount,
@@ -1808,7 +2146,8 @@ async function getExtendedReconciliationReport({ from = null, to = null, method 
        DATEDIFF(CURDATE(), COALESCE(DATE(ic.submitted_at), DATE(ic.created_at))) AS age_days
      FROM insurance_claims ic
      INNER JOIN insurers ins ON ins.id = ic.insurer_id
-     WHERE ic.status NOT IN ('settled', 'cancelled')`
+     WHERE ic.status NOT IN ('settled', 'cancelled')${icFac.sql ? ` AND ${icFac.sql}` : ''}`,
+    icFac.params
   );
 
   const buckets = {
@@ -1838,6 +2177,7 @@ async function getExtendedReconciliationReport({ from = null, to = null, method 
     if (days > 30) im.over_30_days_count += 1;
   }
 
+  const beFac = facIn('be.facility_id');
   const [deptRows] = await pool.execute(
     `SELECT
        COALESCE(d.name, 'Unassigned / General') AS department_name,
@@ -1845,11 +2185,13 @@ async function getExtendedReconciliationReport({ from = null, to = null, method 
        COALESCE(SUM(be.gross_amount), 0) AS billed_gross
      FROM billing_events be
      LEFT JOIN departments d ON d.id = be.department_id
-     WHERE be.status IN ('pending_invoice', 'invoiced')
+     WHERE be.status IN ('pending_invoice', 'invoiced')${beFac.sql ? ` AND ${beFac.sql}` : ''}
      GROUP BY d.name
-     ORDER BY billed_gross DESC`
+     ORDER BY billed_gross DESC`,
+    beFac.params
   );
 
+  const csFac = facIn('facility_id');
   const [shiftRows] = await pool.execute(
     `SELECT
        status,
@@ -1858,28 +2200,34 @@ async function getExtendedReconciliationReport({ from = null, to = null, method 
        COALESCE(SUM(actual_cash_closing), 0) AS total_actual_cash,
        COALESCE(SUM(variance_amount), 0) AS total_variance
      FROM cashier_shifts
-     GROUP BY status`
+     ${csFac.sql ? `WHERE ${csFac.sql}` : ''}
+     GROUP BY status`,
+    csFac.params
   );
 
+  const payFac = facIn('COALESCE(p.facility_id, (SELECT i2.facility_id FROM invoices i2 WHERE i2.id = p.invoice_id LIMIT 1))');
   const [dailyTrends] = await pool.execute(
     `SELECT
        DATE(p.paid_at) AS period_date,
        COUNT(*) AS tx_count,
        COALESCE(SUM(CASE WHEN COALESCE(p.payment_direction, 'inflow') = 'outflow' THEN -p.amount ELSE p.amount END), 0) AS net_collected
      FROM payments p
-     WHERE p.status = 'recorded'
+     WHERE p.status = 'recorded' AND COALESCE(p.approval_status, 'approved') = 'approved'${payFac.sql ? ` AND ${payFac.sql}` : ''}
      GROUP BY DATE(p.paid_at)
      ORDER BY period_date DESC
-     LIMIT 30`
+     LIMIT 30`,
+    payFac.params
   );
 
+  const admFac = facIn('a.facility_id');
   const [clearanceQueue] = await pool.execute(
     `SELECT a.id AS admission_id, a.visit_id, a.discharge_financial_status, p.patient_no, p.full_name AS patient_name
      FROM admissions a
      LEFT JOIN patients p ON p.id = a.patient_id
-     WHERE a.status = 'discharged' AND a.discharge_financial_status IN ('pending', 'exception_approved')
+     WHERE a.status = 'discharged' AND a.discharge_financial_status IN ('pending', 'exception_approved')${admFac.sql ? ` AND ${admFac.sql}` : ''}
      ORDER BY a.discharged_at DESC
-     LIMIT 25`
+     LIMIT 25`,
+    admFac.params
   );
 
   return {
@@ -1916,7 +2264,10 @@ async function getExtendedReconciliationReport({ from = null, to = null, method 
 module.exports = {
   DEPOSIT_METHODS,
   assertDirectorOfFinanceTx,
+  assertPaymentRefundEligibleTx,
   recordPatientDeposit,
+  approvePatientDeposit,
+  rejectPatientDeposit,
   listPatientDeposits,
   allocateDepositToInvoice,
   refundPatientPayment,

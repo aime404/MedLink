@@ -132,7 +132,7 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
       { role_id: 7, permission_id: 12 }, { role_id: 7, permission_id: 15 }, { role_id: 7, permission_id: 25 }, { role_id: 7, permission_id: 26 },
       { role_id: 5, permission_id: 12 }, { role_id: 5, permission_id: 15 }, { role_id: 5, permission_id: 27 }, { role_id: 5, permission_id: 28 }, { role_id: 5, permission_id: 29 },
       { role_id: 8, permission_id: 42 }, { role_id: 8, permission_id: 44 }, { role_id: 8, permission_id: 46 }, { role_id: 8, permission_id: 51 },
-      { role_id: 51, permission_id: 8 }, { role_id: 51, permission_id: 42 }, { role_id: 51, permission_id: 45 }, { role_id: 51, permission_id: 46 }, { role_id: 51, permission_id: 47 }, { role_id: 51, permission_id: 49 }, { role_id: 51, permission_id: 50 }, { role_id: 51, permission_id: 51 }, { role_id: 51, permission_id: 52 }, { role_id: 51, permission_id: 53 }
+      { role_id: 51, permission_id: 8 }, { role_id: 51, permission_id: 42 }, { role_id: 51, permission_id: 45 }, { role_id: 51, permission_id: 46 }, { role_id: 51, permission_id: 47 }, { role_id: 51, permission_id: 49 }, { role_id: 51, permission_id: 50 }, { role_id: 51, permission_id: 51 }, { role_id: 51, permission_id: 52 }, { role_id: 51, permission_id: 53 }, { role_id: 51, permission_id: 70 }, { role_id: 51, permission_id: 71 }
     );
 
     adminToken = (await loginAs(ctx.baseUrl, 'admin@stmichel.rw', 'AdminTest123')).token;
@@ -747,7 +747,7 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     });
     const visitId = visit.json.data.visit.id;
 
-    // 1. Nurse forbidden from taking deposits; Cashier records 2,000 RWF cash advance deposit
+    // 1. Nurse forbidden from taking deposits; Cashier records 2,000 RWF cash advance deposit; Finance Director approves
     assert.equal((await request(ctx.baseUrl, 'POST', '/api/billing/deposits', { token: nurseToken, body: { patient_id: patId, visit_id: visitId, amount: 2000 } })).status, 403);
     const dep = await request(ctx.baseUrl, 'POST', '/api/billing/deposits', {
       token: cashierToken,
@@ -756,6 +756,10 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     assert.equal(dep.status, 201);
     const depositId = dep.json.data.deposit.id;
     assert.equal(dep.json.data.deposit.available_balance, 2000);
+    assert.equal(
+      (await request(ctx.baseUrl, 'POST', `/api/finance/deposits/${depositId}/approve`, { token: financeDirToken, body: {} })).status,
+      200
+    );
 
     // Issue invoice (10,000 total: 8,500 Ins / 1,500 Pat)
     const inv = await request(ctx.baseUrl, 'POST', '/api/billing/invoices', {
@@ -784,14 +788,19 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     });
     assert.equal(excessAlloc.status, 409);
 
-    // 3. Cashier collects final 500 RWF in momo
+    // 3. Cashier collects final 500 RWF in momo; Finance Director approves
     const payRem = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invoiceId}/payments`, {
       token: cashierToken,
       body: { amount: 500, method: 'momo', payment_reference: 'MOMO-6HC-1' },
     });
     assert.equal(payRem.status, 201);
     const momoPayId = payRem.json.data.payment.id;
-    assert.equal(payRem.json.data.invoice.patient_balance, 0);
+    const payRemApp = await request(ctx.baseUrl, 'POST', `/api/finance/payments/${momoPayId}/approve`, {
+      token: financeDirToken,
+      body: {},
+    });
+    assert.equal(payRemApp.status, 200);
+    assert.equal(payRemApp.json.data.invoice.patient_balance, 0);
 
     // 4. Legacy direct refund disabled (403 REFUND_APPROVAL_REQUIRED); two-stage refund request -> Director approval -> execution!
     const stateForRole = ctx.mockDb.getState();
@@ -927,25 +936,57 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     const invoiceId = invRes.json.data.invoice.id;
     assert.equal(invRes.json.data.invoice.total_amount, 30000);
 
-    // 3. Cashier collects 20,000 cash -> expected_cash_closing = 5,000 + 20,000 = 25,000
-    assert.equal((await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invoiceId}/payments`, {
+    // 3. Approve payment arrangement for partial 20,000 cash on 30,000 invoice, cashier collects, Finance Director approves -> expected_cash_closing = 5,000 + 20,000 = 25,000
+    const inpArr = await request(ctx.baseUrl, 'POST', '/api/finance/payment-arrangements', {
+      token: adminToken,
+      body: {
+        patient_id: invRes.json.data.invoice.patient_id,
+        visit_id: visitId,
+        invoice_id: invoiceId,
+        arrangement_type: 'approved_installment',
+        max_arrangement_amount: 15000,
+        minimum_upfront_percent: 50,
+        minimum_upfront_amount: 15000,
+        reason: 'Inpatient installment arrangement',
+      },
+    });
+    if (inpArr.status === 201) {
+      await request(ctx.baseUrl, 'POST', `/api/finance/payment-arrangements/${inpArr.json.data.arrangement.id}/approve`, {
+        token: financeDirToken,
+        body: {},
+      });
+    }
+    const inpPay = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invoiceId}/payments`, {
       token: cashierToken,
       body: { amount: 20000, method: 'cash' },
-    })).status, 201);
+    });
+    assert.equal(inpPay.status, 201);
+    assert.equal(
+      (await request(ctx.baseUrl, 'POST', `/api/finance/payments/${inpPay.json.data.payment.id}/approve`, { token: financeDirToken, body: {} })).status,
+      200
+    );
 
-    // 4. Doctor discharges patient WITHOUT being blocked by 10,000 remaining unpaid balance!
-    const disch = await request(ctx.baseUrl, 'POST', `/api/billing/admissions/${admissionId}/discharge`, {
+    // 4. Stage 3A Policy: Doctor is BLOCKED (402) from discharging with 10,000 remaining unpaid balance until financial clearance exception is approved
+    const dischBlocked = await request(ctx.baseUrl, 'POST', `/api/billing/admissions/${admissionId}/discharge`, {
       token: doctorToken,
     });
-    assert.equal(disch.status, 200);
-    assert.equal(disch.json.data.admission.status, 'discharged');
-    assert.equal(disch.json.data.admission.discharge_financial_status, 'pending');
+    assert.equal(dischBlocked.status, 402);
 
     // Authorized billing clearance exception approval
     const exc = await request(ctx.baseUrl, 'POST', `/api/billing/admissions/${admissionId}/clearance-exception`, {
       token: financeDirToken,
       body: { reason: 'Approved social-welfare deferred payment plan' },
     });
+    assert.equal(exc.status, 200);
+    assert.equal(exc.json.data.admission.discharge_financial_status, 'exception_approved');
+
+    // Now Doctor can complete clinical discharge cleanly
+    const disch = await request(ctx.baseUrl, 'POST', `/api/billing/admissions/${admissionId}/discharge`, {
+      token: doctorToken,
+    });
+    assert.equal(disch.status, 200);
+    assert.equal(disch.json.data.admission.status, 'discharged');
+    assert.equal(disch.json.data.admission.discharge_financial_status, 'exception_approved');
     assert.equal(exc.status, 200);
     assert.equal(exc.json.data.admission.discharge_financial_status, 'exception_approved');
 
@@ -1206,6 +1247,25 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     });
     assert.equal(sh.status, 201);
     const reqKey = 'r1-idem-key-001';
+    const r1Arr = await request(ctx.baseUrl, 'POST', '/api/finance/payment-arrangements', {
+      token: adminToken,
+      body: {
+        patient_id: invRes.json.data.invoice.patient_id,
+        visit_id: invRes?.json?.data?.invoice?.visit_id || null,
+        invoice_id: invId,
+        arrangement_type: 'approved_installment',
+        max_arrangement_amount: 3000,
+        minimum_upfront_percent: 25,
+        minimum_upfront_amount: 1000,
+        reason: 'R1 installment arrangement',
+      },
+    });
+    if (r1Arr.status === 201) {
+      await request(ctx.baseUrl, 'POST', `/api/finance/payment-arrangements/${r1Arr.json.data.arrangement.id}/approve`, {
+        token: financeDirToken,
+        body: {},
+      });
+    }
     const p1 = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/payments`, {
       token: cashierToken,
       body: { amount: 2000, method: 'cash', client_request_id: reqKey },
@@ -1222,6 +1282,11 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     const activeShift = shList.json.data.shifts.find((s) => s.id === sh.json.data.shift.id);
     assert.equal(activeShift.total_cash_in, 2000);
     assert.equal(activeShift.expected_cash_closing, 7000);
+
+    await request(ctx.baseUrl, 'POST', `/api/finance/payments/${p1.json.data.payment.id}/approve`, {
+      token: financeDirToken,
+      body: {},
+    });
 
     // Credit note reducing total below already-paid 2000 (e.g. 2500 -> 1500 < 2000) is blocked (409)
     const belowPaid = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/adjustments`, {
@@ -1292,7 +1357,7 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
         claim_no: `CLM-R1-${cid}`,
         invoice_id: invId,
         visit_id: visitId,
-        patient_id: patId,
+        patient_id: invRes.json.data.invoice.patient_id,
         insurer_id: insurerId,
         patient_insurance_id: null,
         plan_id: null,
@@ -1402,7 +1467,7 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     const billingService = require('../src/services/billing.service');
     const raceRes = await billingService.recordPayment({
       invoiceId: inv1Id,
-      amount: 1500,
+      amount: 5000,
       method: 'cash',
       clientRequestId: raceKey,
       actorId: 9,
@@ -1438,6 +1503,10 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
       body: { patient_id: pat1Id, visit_id: vis1.json.data.visit.id, amount: 1000, method: 'cash' },
     });
     assert.equal(dep.status, 201);
+    await request(ctx.baseUrl, 'POST', `/api/finance/deposits/${dep.json.data.deposit.id}/approve`, {
+      token: financeDirToken,
+      body: {},
+    });
     const alloc = await request(ctx.baseUrl, 'POST', `/api/billing/deposits/${dep.json.data.deposit.id}/allocate`, {
       token: cashierToken,
       body: { invoice_id: inv1Id, amount: 1000 },
@@ -1464,12 +1533,35 @@ describe('MEDLINK Milestone 6H Extended Suites (6H-A Auto Billing, 6H-B Coverage
     });
     assert.equal(allocReverse.status, 200);
 
-    // Normal cash payment refund works via two-stage workflow
+    // Normal cash payment refund works via two-stage workflow (after finance approval)
+    const r1fArr = await request(ctx.baseUrl, 'POST', '/api/finance/payment-arrangements', {
+      token: adminToken,
+      body: {
+        patient_id: pat1Id,
+        visit_id: vis1.json.data.visit.id,
+        invoice_id: inv1Id,
+        arrangement_type: 'approved_installment',
+        max_arrangement_amount: 4500,
+        minimum_upfront_percent: 10,
+        minimum_upfront_amount: 500,
+        reason: 'R1F installment arrangement',
+      },
+    });
+    if (r1fArr.status === 201) {
+      await request(ctx.baseUrl, 'POST', `/api/finance/payment-arrangements/${r1fArr.json.data.arrangement.id}/approve`, {
+        token: financeDirToken,
+        body: {},
+      });
+    }
     const cashPay = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv1Id}/payments`, {
       token: cashierToken,
       body: { amount: 1000, method: 'cash' },
     });
     assert.equal(cashPay.status, 201);
+    await request(ctx.baseUrl, 'POST', `/api/finance/payments/${cashPay.json.data.payment.id}/approve`, {
+      token: financeDirToken,
+      body: {},
+    });
     const rfrNormal = await request(ctx.baseUrl, 'POST', '/api/billing/refund-requests', {
       token: cashierToken,
       body: { payment_id: cashPay.json.data.payment.id, amount: 400, method: 'cash', reason: 'Valid normal payment refund' },

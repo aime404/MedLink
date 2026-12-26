@@ -151,7 +151,7 @@ router.get(
 router.get(
   '/visits/:visitId/billing-events',
   authenticateUser,
-  requireAnyPermission('finance.invoices.view', 'finance.invoices.create', 'billing.manage', 'consultations.view'),
+  requireAnyPermission('finance.invoices.view', 'finance.invoices.create', 'billing.manage'),
   billingController.listVisitBillingEvents
 );
 
@@ -165,7 +165,7 @@ router.post(
 router.get(
   '/visits/:visitId/coverage-preview',
   authenticateUser,
-  requireAnyPermission('finance.invoices.view', 'insurance.view', 'visits.view', 'consultations.view', 'billing.manage'),
+  requireAnyPermission('finance.invoices.view', 'insurance.view', 'billing.manage'),
   billingController.previewVisitCoverage
 );
 
@@ -231,6 +231,13 @@ router.post(
   authenticateUser,
   requireAnyPermission('finance.approve', 'billing.manage'),
   billingController.cancelInvoice
+);
+
+router.post(
+  '/invoices/:id/payment-arrangement',
+  authenticateUser,
+  requireAnyPermission('finance.invoices.create', 'billing.manage', 'finance.approve'),
+  billingController.attachArrangementToInvoice
 );
 
 // Payments & receipts
@@ -460,14 +467,14 @@ router.post(
 router.post(
   '/admissions/:id/discharge',
   authenticateUser,
-  requireAnyPermission('consultations.create', 'visits.update', 'billing.manage'),
+  requireAnyPermission('consultations.create', 'visits.update', 'billing.manage', 'billing.clearance.approve', 'finance.payments.approve'),
   billingController.dischargeAdmission
 );
 
 router.post(
   '/admissions/:id/clearance-exception',
   authenticateUser,
-  requireAnyPermission('billing.clearance.approve', 'finance.approve', 'billing.manage'),
+  requireAnyPermission('billing.clearance.approve', 'finance.payments.approve'),
   billingController.approveDischargeBillingException
 );
 
@@ -475,7 +482,7 @@ router.post(
 router.get(
   '/reconciliation',
   authenticateUser,
-  requireAnyPermission('reports.view', 'finance.approve', 'billing.manage'),
+  requireAnyPermission('finance.reports.view', 'finance.approve', 'billing.manage'),
   billingController.getReconciliationReport
 );
 

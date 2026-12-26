@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canReopenConsultation,
   filterServicesByType,
   formatPhysicalExamText,
   getConsultationBadgeProps,
@@ -8,6 +9,7 @@ import {
   validateAmendmentInput,
   validateConsultationInput,
   validatePrescriptionInput,
+  validateReopenReason,
   validateServiceOrderInput,
 } from '../src/utils/consultationsHelpers.js';
 
@@ -53,5 +55,60 @@ describe('consultationsHelpers — Doctor Workstation frontend validation & util
     assert.equal(filterServicesByType(services, 'lab').length, 1);
     assert.equal(filterServicesByType(services, 'imaging').length, 1);
     assert.equal(filterServicesByType(services, 'all').length, 3);
+  });
+
+  it('validates expired consultation badge, reopen authorization, and mandatory reopen reason', () => {
+    const expiredBadge = getConsultationBadgeProps('expired');
+    assert.equal(expiredBadge.label, 'Expired (Read-Only)');
+    assert.equal(expiredBadge.tone, 'red');
+
+    const expiredConsult = { id: 10, status: 'expired', doctor_id: 42 };
+    const draftConsult = { id: 11, status: 'draft', doctor_id: 42 };
+
+    assert.equal(
+      canReopenConsultation(expiredConsult, {
+        id: 42,
+        roles: ['doctor'],
+        permissions: ['consultations.reopen'],
+      }),
+      true
+    );
+    assert.equal(
+      canReopenConsultation(expiredConsult, {
+        id: 99,
+        roles: ['doctor'],
+        permissions: ['consultations.reopen'],
+      }),
+      false
+    );
+    assert.equal(
+      canReopenConsultation(expiredConsult, {
+        id: 99,
+        roles: ['clinical_director'],
+        permissions: ['consultations.reopen'],
+      }),
+      true
+    );
+    assert.equal(
+      canReopenConsultation(expiredConsult, {
+        id: 1,
+        roles: ['admin'],
+        permissions: ['consultations.read'],
+      }),
+      false
+    );
+    assert.equal(
+      canReopenConsultation(draftConsult, {
+        id: 42,
+        roles: ['doctor'],
+        permissions: ['consultations.reopen'],
+      }),
+      false
+    );
+
+    assert.ok(validateReopenReason(''));
+    assert.ok(validateReopenReason('abc'));
+    assert.ok(validateReopenReason('x'.repeat(501)));
+    assert.equal(validateReopenReason('Patient returned with updated lab results.'), null);
   });
 });

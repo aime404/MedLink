@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import PatientDocumentsPanel from '../components/common/PatientDocumentsPanel';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -1624,6 +1625,16 @@ export default function DiagnosticOrderPage({ modality = 'lab' }) {
             </div>
           </div>
         </div>
+      )}
+
+      {order?.patient_id && (
+        <PatientDocumentsPanel
+          patientId={order.patient_id}
+          visitId={order.visit_id}
+          serviceOrderId={order.id}
+          defaultDocType={order.service_type === 'imaging' ? 'radiology_image' : 'lab_report'}
+          heading="Order Radiology / Diagnostic Attachments"
+        />
       )}
 
       {/* Audit History Card */}

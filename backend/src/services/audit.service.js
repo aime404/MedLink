@@ -5,9 +5,13 @@ const ALLOWED_ACTIONS = new Set([
   'update',
   'delete',
   'login',
+  'view',
+  'export',
   'print',
   'reopen',
 ]);
+
+const SENSITIVE_REPORT_ACTIONS = new Set(['view', 'export', 'print']);
 
 const SENSITIVE_KEYS = new Set([
   'password',
@@ -93,13 +97,15 @@ async function logAuditEvent(
     newValue = null,
     reason = null,
   },
-  connection = null
+  connection = null,
+  { throwOnError = false } = {}
 ) {
   const isTransactional = Boolean(connection);
+  const mustThrow = isTransactional || Boolean(throwOnError);
 
   if (!ALLOWED_ACTIONS.has(action)) {
     const err = new Error(`Invalid audit action: ${action}`);
-    if (isTransactional) {
+    if (mustThrow) {
       throw err;
     }
     console.error('[MEDLINK Audit] Rejected invalid audit action:', action);
@@ -127,7 +133,7 @@ async function logAuditEvent(
       ]
     );
   } catch (err) {
-    if (isTransactional) {
+    if (mustThrow) {
       throw err;
     }
     // Non-transactional audit logging failures must not crash authentication flows.
@@ -135,8 +141,48 @@ async function logAuditEvent(
   }
 }
 
+async function logSensitiveReportEvent({
+  userId,
+  roles = [],
+  action = 'view',
+  reportType,
+  tableName = 'financial_reports',
+  facilityScope = null,
+  departmentScope = null,
+  filters = {},
+  format = 'json',
+  requestMeta = {},
+}) {
+  const normalizedAction = String(action || 'view').trim().toLowerCase();
+  if (!SENSITIVE_REPORT_ACTIONS.has(normalizedAction)) {
+    throw new Error(`Invalid sensitive report audit action: ${action}`);
+  }
+  await logAuditEvent(
+    {
+      userId,
+      action: normalizedAction,
+      tableName,
+      recordId: userId,
+      newValue: {
+        report_type: reportType,
+        roles,
+        facility_scope: facilityScope,
+        department_scope: departmentScope,
+        filters,
+        format,
+        success: true,
+        ...requestMeta,
+      },
+      reason: `Sensitive report ${normalizedAction}: ${reportType} (${format})`,
+    },
+    null,
+    { throwOnError: true }
+  );
+}
+
 module.exports = {
   logAuditEvent,
+  logSensitiveReportEvent,
   extractRequestMeta,
   redactSensitive,
 };

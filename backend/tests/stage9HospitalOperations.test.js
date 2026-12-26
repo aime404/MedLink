@@ -297,7 +297,24 @@ describe('MEDLINK Stage 9 — Hospital Operations, Clinical Lifecycle, Diagnosti
     });
     assert.equal(badMar.status, 403);
 
-    // Valid MAR succeeds
+    // Unpaid/undispensed MAR is blocked (402) even on legacy unforced mock visit
+    const blockedMar = await request(ctx.baseUrl, 'POST', `/api/operations/visits/${visitId}/mar`, {
+      token: nurseToken,
+      body: { admission_id: admissionId, prescription_id: rxId, drug_id: 1, dose_given: '500mg', route: 'oral', administration_status: 'administered' },
+    });
+    assert.equal(blockedMar.status, 402);
+
+    // Clear payment gate and record pharmacy dispensation in mock state, then valid MAR succeeds (201)
+    const stMar = ctx.mockDb.getState();
+    const rxMock = stMar.prescriptions.find((r) => Number(r.id) === Number(rxId));
+    if (rxMock) {
+      rxMock.payment_gate_status = 'payment_confirmed';
+      rxMock.dispensed_quantity = 6;
+      rxMock.status = 'dispensed';
+    }
+    stMar.prescription_dispensations = stMar.prescription_dispensations || [];
+    stMar.prescription_dispensations.push({ id: 9001, prescription_id: rxId, quantity_dispensed: 6, status: 'recorded' });
+
     const okMar = await request(ctx.baseUrl, 'POST', `/api/operations/visits/${visitId}/mar`, {
       token: nurseToken,
       body: { admission_id: admissionId, prescription_id: rxId, drug_id: 1, dose_given: '500mg', route: 'oral', administration_status: 'administered' },

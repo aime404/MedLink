@@ -119,13 +119,16 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
       { role_id: 59, permission_id: 8 }, { role_id: 59, permission_id: 10 }, { role_id: 59, permission_id: 42 }, { role_id: 59, permission_id: 43 }, { role_id: 59, permission_id: 46 },
       // cashier (8): finance.invoices.view(42), finance.payments.collect(44), finance.export(46)
       { role_id: 8, permission_id: 42 }, { role_id: 8, permission_id: 44 }, { role_id: 8, permission_id: 46 },
-      // director_of_finance (51): reports.view(8), finance.invoices.view(42), finance.approve(45), finance.export(46), insurance.view(47), insurance.claims.approve(49)
-      { role_id: 51, permission_id: 8 }, { role_id: 51, permission_id: 42 }, { role_id: 51, permission_id: 45 }, { role_id: 51, permission_id: 46 }, { role_id: 51, permission_id: 47 }, { role_id: 51, permission_id: 49 },
+      // director_of_finance (51): reports.view(8), finance.invoices.view(42), finance.approve(45), finance.export(46), insurance.view(47), insurance.claims.approve(49), finance.payments.approve(70), finance.cashier_shifts.exceptional_signoff(71)
+      { role_id: 51, permission_id: 8 }, { role_id: 51, permission_id: 42 }, { role_id: 51, permission_id: 45 }, { role_id: 51, permission_id: 46 }, { role_id: 51, permission_id: 47 }, { role_id: 51, permission_id: 49 }, { role_id: 51, permission_id: 70 }, { role_id: 51, permission_id: 71 },
       // insurance_officer (71): patients.view(12), finance.invoices.view(42), insurance.view(47), insurance.claims.manage(48), insurance.claims.approve(49)
       { role_id: 71, permission_id: 12 }, { role_id: 71, permission_id: 42 }, { role_id: 71, permission_id: 47 }, { role_id: 71, permission_id: 48 }, { role_id: 71, permission_id: 49 },
-      // auditor (52): audit.view(7), reports.view(8), finance.invoices.view(42), insurance.view(47)
-      { role_id: 52, permission_id: 7 }, { role_id: 52, permission_id: 8 }, { role_id: 52, permission_id: 42 }, { role_id: 52, permission_id: 47 }
+      // auditor (52): audit.view(7), reports.view(8), finance.reports.view(72), finance.invoices.view(42), insurance.view(47)
+      { role_id: 52, permission_id: 7 }, { role_id: 52, permission_id: 8 }, { role_id: 52, permission_id: 72 }, { role_id: 52, permission_id: 42 }, { role_id: 52, permission_id: 47 }
     );
+    if (!state.permissions.some((p) => p.permission_code === 'finance.reports.view')) {
+      state.permissions.push({ id: 72, permission_code: 'finance.reports.view', permission_name: 'finance.reports.view', module_code: 'finance' });
+    }
 
     adminToken = (await loginAs(ctx.baseUrl, 'admin@stmichel.rw', 'AdminTest123')).token;
     recepToken = (await loginAs(ctx.baseUrl, 'hr@stmichel.rw', 'StaffTest123')).token;
@@ -270,12 +273,19 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
     assert.equal(adjRes.json.data.invoice.total_amount, 5000);
     assert.equal(adjRes.json.data.adjustments.length, 1);
 
-    // Doctor sees read-only billing_summary inside Clinical Workspace!
+    // Doctor Clinical Workspace redacts billing_summary (exposes only clinical status); Cashier retains full invoice total
     const wsDoc = await request(ctx.baseUrl, 'GET', `/api/clinical/visits/${visitId}/workspace`, {
       token: doctorToken,
     });
     assert.equal(wsDoc.status, 200);
-    assert.equal(wsDoc.json.data.billing_summary.total_invoiced, 5000);
+    assert.equal(wsDoc.json.data.billing_summary, null);
+    assert.ok(wsDoc.json.data.consultation_clinical_status);
+
+    const invCashierCheck = await request(ctx.baseUrl, 'GET', `/api/billing/invoices/${inv.id}`, {
+      token: cashierToken,
+    });
+    assert.equal(invCashierCheck.status, 200);
+    assert.equal(invCashierCheck.json.data.invoice.total_amount, 5000);
 
     // Cross-patient isolation (?patient_id=999) rejected -> 403
     const crossInv = await request(ctx.baseUrl, 'GET', `/api/billing/invoices/${inv.id}?patient_id=999`, {
@@ -319,14 +329,34 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
     });
     assert.equal(issRes.status, 200);
 
-    // Partial payment 1 (1200 cash) with idempotency key
+    // Request & approve hospital payment arrangement so two-step partial payments (1200 + 1800) are authorized
+    const arrReq = await request(ctx.baseUrl, 'POST', '/api/finance/payment-arrangements', {
+      token: accountantToken,
+      body: {
+        patient_id: issRes.json.data.invoice.patient_id,
+        visit_id: issRes.json.data.invoice.visit_id,
+        invoice_id: invId,
+        arrangement_type: 'approved_installment',
+        max_arrangement_amount: 2000,
+        minimum_upfront_percent: 20,
+        minimum_upfront_amount: 500,
+        reason: 'Test approved installment plan',
+      },
+    });
+    if (arrReq.status === 201) {
+      await request(ctx.baseUrl, 'POST', `/api/finance/payment-arrangements/${arrReq.json.data.arrangement.id}/approve`, {
+        token: financeDirToken,
+        body: {},
+      });
+    }
+
+    // Partial payment 1 (1200 cash) with idempotency key -> pending_approval -> finance approval
     const p1 = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/payments`, {
       token: cashierToken,
       body: { amount: 1200, method: 'cash', client_request_id: 'pay-6h-idem-1', notes: 'Deposit' },
     });
     assert.equal(p1.status, 201);
-    assert.equal(p1.json.data.invoice.status, 'partial');
-    assert.equal(p1.json.data.invoice.outstanding_balance, 1800);
+    assert.equal(p1.json.data.payment.approval_status, 'pending_approval');
     const receipt1 = p1.json.data.payment.receipt_no;
     assert.ok(receipt1.startsWith('RCP-'));
 
@@ -337,7 +367,14 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
     });
     assert.equal(p1Dup.status, 201);
     assert.equal(p1Dup.json.data.payment.receipt_no, receipt1);
-    assert.equal(p1Dup.json.data.invoice.outstanding_balance, 1800);
+
+    const p1App = await request(ctx.baseUrl, 'POST', `/api/finance/payments/${p1.json.data.payment.id}/approve`, {
+      token: financeDirToken,
+      body: {},
+    });
+    assert.equal(p1App.status, 200);
+    assert.equal(p1App.json.data.invoice.status, 'partial');
+    assert.equal(p1App.json.data.invoice.outstanding_balance, 1800);
 
     // Excess payment (> 1800) rejected cleanly (409 EXCESS_PAYMENT)
     const overPay = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/payments`, {
@@ -347,14 +384,19 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
     assert.equal(overPay.status, 409);
     assert.equal(overPay.json.error.code, 'EXCESS_PAYMENT');
 
-    // Second partial settles balance (1800 momo) -> status paid
+    // Second partial settles balance (1800 momo) -> finance approval -> status paid
     const p2 = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/payments`, {
       token: cashierToken,
       body: { amount: 1800, method: 'momo', payment_reference: 'MM-OK-1' },
     });
     assert.equal(p2.status, 201);
-    assert.equal(p2.json.data.invoice.status, 'paid');
-    assert.equal(p2.json.data.invoice.outstanding_balance, 0);
+    const p2App = await request(ctx.baseUrl, 'POST', `/api/finance/payments/${p2.json.data.payment.id}/approve`, {
+      token: financeDirToken,
+      body: {},
+    });
+    assert.equal(p2App.status, 200);
+    assert.equal(p2App.json.data.invoice.status, 'paid');
+    assert.equal(p2App.json.data.invoice.outstanding_balance, 0);
 
     // Cannot cancel invoice with recorded payments -> 409; Cashier CANNOT reverse own payment -> 403!
     const cancelPaid = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${invId}/cancel`, {
@@ -438,9 +480,14 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
 
     // Patient pays patient copay share (1500); excess patient payment > 1500 blocked (409)
     assert.equal((await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv.id}/payments`, { token: cashierToken, body: { amount: 2000, method: 'cash' } })).status, 409);
-    await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv.id}/payments`, {
+    const patPay = await request(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv.id}/payments`, {
       token: cashierToken,
       body: { amount: 1500, method: 'cash' },
+    });
+    assert.equal(patPay.status, 201);
+    await request(ctx.baseUrl, 'POST', `/api/finance/payments/${patPay.json.data.payment.id}/approve`, {
+      token: financeDirToken,
+      body: {},
     });
 
     // Submit claim (8500); duplicate claim blocked (409 DUPLICATE_CLAIM)
@@ -478,6 +525,11 @@ describe('MEDLINK Milestone 6H — Billing, Payments, Insurance & Financial Reco
       body: { payment_type: 'insurance', claim_id: claimId, amount: 7000, method: 'insurance', payment_reference: 'BNK-INS-7000' },
     });
     assert.equal(insPay.status, 201);
+    const insApp = await request(ctx.baseUrl, 'POST', `/api/finance/payments/${insPay.json.data.payment.id}/approve`, {
+      token: financeDirToken,
+      body: {},
+    });
+    assert.equal(insApp.status, 200);
 
     // Reconciliation check distinguishes approved vs received & patient vs insurance
     const recAfter = await request(ctx.baseUrl, 'GET', '/api/billing/reconciliation', { token: auditorToken });

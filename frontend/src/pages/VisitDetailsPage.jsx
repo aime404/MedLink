@@ -30,6 +30,7 @@ import { authorizeEmergencyException, getVisitPaymentGates } from '../services/f
 import { completeServiceOrderProcedure } from '../services/consultationsService';
 import { listVisitNursingAssessments, recordNursingAssessment } from '../services/operationsService';
 import PaymentGateBadge from '../components/common/PaymentGateBadge';
+import ClinicalClearanceBadge, { deriveClinicalClearance } from '../components/common/ClinicalClearanceBadge';
 import { formatRwf } from '../utils/formatters';
 import { COVERAGE_STATE_META } from '../utils/billingHelpers';
 import StatusBadge from '../components/common/StatusBadge';
@@ -57,7 +58,7 @@ export default function VisitDetailsPage() {
   const canRecordTriage = hasPermission(user, 'triage.record');
   const canOpenDoctorConsult = hasAnyPermission(user, ['consultations.create', 'consultations.update']);
   const canConfirmInsurance = hasAnyPermission(user, ['visits.create', 'patients.update', 'insurance.claims.manage', 'billing.manage']);
-  const canViewCoverage = hasAnyPermission(user, ['finance.invoices.view', 'insurance.view', 'visits.view', 'consultations.view', 'billing.manage']);
+  const canViewCoverage = hasAnyPermission(user, ['finance.invoices.view', 'insurance.view', 'billing.manage']);
   const canRecordNursingProc = hasPermission(user, 'nursing.procedures.record');
   const canViewNursingAssess = hasAnyPermission(user, ['triage.view', 'triage.record', 'consultations.view', 'admissions.view']);
   const canRecordNursingAssess = hasAnyPermission(user, ['triage.record', 'nursing.procedures.record', 'admissions.update']);
@@ -1015,16 +1016,30 @@ export default function VisitDetailsPage() {
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-center justify-between gap-2">
               <div className="space-y-0.5">
                 <div className="font-semibold text-slate-900">
-                  Configured Consultation: {gateSummary.consultation_gate.label}
+                  {canOpenBilling
+                    ? `Configured Consultation: ${gateSummary.consultation_gate.label}`
+                    : 'Consultation Clinical Clearance'}
                 </div>
-                <div className="text-[11px] text-slate-600">
-                  Patient Share: <strong>{formatRwf(gateSummary.consultation_gate.patient_responsibility)}</strong> · Insurer Share: <strong>{formatRwf(gateSummary.consultation_gate.insurer_responsibility)}</strong> · Paid: <strong>{formatRwf(gateSummary.consultation_gate.patient_paid)}</strong>
-                </div>
-                {!gateSummary.consultation_gate.cleared && gateSummary.consultation_gate.block_reason && (
-                  <div className="text-[11px] text-amber-800">{gateSummary.consultation_gate.block_reason}</div>
+                {canOpenBilling ? (
+                  <>
+                    <div className="text-[11px] text-slate-600">
+                      Patient Share: <strong>{formatRwf(gateSummary.consultation_gate.patient_responsibility)}</strong> · Insurer Share: <strong>{formatRwf(gateSummary.consultation_gate.insurer_responsibility)}</strong> · Paid: <strong>{formatRwf(gateSummary.consultation_gate.patient_paid)}</strong>
+                    </div>
+                    {!gateSummary.consultation_gate.cleared && gateSummary.consultation_gate.block_reason && (
+                      <div className="text-[11px] text-amber-800">{gateSummary.consultation_gate.block_reason}</div>
+                    )}
+                  </>
+                ) : (
+                  <div className="text-[11px] text-slate-700">
+                    {deriveClinicalClearance(gateSummary.consultation_gate).message}
+                  </div>
                 )}
               </div>
-              <PaymentGateBadge status={gateSummary.consultation_gate.status} />
+              {canOpenBilling ? (
+                <PaymentGateBadge status={gateSummary.consultation_gate.status} />
+              ) : (
+                <ClinicalClearanceBadge gate={gateSummary.consultation_gate} />
+              )}
             </div>
           )}
 

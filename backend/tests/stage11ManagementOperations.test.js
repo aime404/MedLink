@@ -17,6 +17,7 @@ describe('Stage 11 — Management Operations Service & RBAC Unit Tests', () => {
       to: '2026-12-21',
       granularity: 'weekly',
       facilityId: 2,
+      facilityIds: [2],
       departmentId: 5,
       departmentIds: [5],
     });

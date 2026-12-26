@@ -2,6 +2,7 @@ import React from 'react';
 
 export const PAYMENT_GATE_LABELS = {
   awaiting_payment: 'Awaiting payment',
+  pending_authorization: 'Pending authorization',
   partially_paid: 'Partially paid',
   payment_confirmed: 'Payment confirmed',
   insurance_authorization_pending: 'Insurance authorization pending',
@@ -13,6 +14,7 @@ export const PAYMENT_GATE_LABELS = {
 
 const PAYMENT_GATE_STYLES = {
   awaiting_payment: 'bg-amber-100 text-amber-800 border-amber-200',
+  pending_authorization: 'bg-orange-100 text-orange-900 border-orange-300',
   partially_paid: 'bg-orange-100 text-orange-800 border-orange-200',
   payment_confirmed: 'bg-emerald-100 text-emerald-800 border-emerald-200',
   insurance_authorization_pending: 'bg-sky-100 text-sky-800 border-sky-200',

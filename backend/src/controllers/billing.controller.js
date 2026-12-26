@@ -8,7 +8,8 @@ const {
   validateDateRange,
   validateEmail,
 } = require('../utils/validation');
-const { extractRequestMeta } = require('../services/audit.service');
+const { logSensitiveReportEvent, extractRequestMeta } = require('../services/audit.service');
+const { resolveReportFacilityScope, getUserRoleNames } = require('../services/reportScope.service');
 const billingService = require('../services/billing.service');
 const billingEngineService = require('../services/billingEngine.service');
 const insuranceEngineService = require('../services/insuranceEngine.service');
@@ -1236,6 +1237,11 @@ async function getClaimDetail(req, res, next) {
 
 async function getReconciliationReport(req, res, next) {
   try {
+    const scope = resolveReportFacilityScope(
+      req.user,
+      ['finance.reports.view', 'finance.approve', 'billing.manage'],
+      req.query.facility_id
+    );
     const range = validateDateRange(req.query.from, req.query.to);
     if (!range.valid) throw new AppError(400, range.message, 'VALIDATION_ERROR');
     let method = null;
@@ -1243,10 +1249,21 @@ async function getReconciliationReport(req, res, next) {
       method = validateEnum(req.query.method, billingService.PAYMENT_METHODS);
       if (!method) throw new AppError(400, 'Invalid method filter.', 'VALIDATION_ERROR');
     }
+    await logSensitiveReportEvent({
+      userId: req.user.id,
+      roles: getUserRoleNames(req.user),
+      action: 'view',
+      reportType: 'billing_reconciliation_report',
+      facilityScope: scope.effectiveFacilityIds || 'org_wide',
+      filters: { from: range.from, to: range.to, method, facility_id: req.query.facility_id || null },
+      requestMeta: extractRequestMeta(req),
+    });
     const data = await financeOpsService.getExtendedReconciliationReport({
       from: range.from,
       to: range.to,
       method,
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
     });
     return res.status(200).json({ success: true, data });
   } catch (err) {
@@ -1628,7 +1645,19 @@ async function reviewCashierShift(req, res, next) {
     const shift = await financeOpsService.reviewCashierShift({
       shiftId,
       reviewNotes: req.body?.review_notes ? sanitizeString(req.body.review_notes, { maxLength: 255 }) : null,
+      allowPendingDocumentation: Boolean(req.body?.allow_pending_documentation),
+      pendingAcknowledgementNotes: req.body?.pending_acknowledgement_notes
+        ? sanitizeString(req.body.pending_acknowledgement_notes, { maxLength: 500 })
+        : null,
+      investigationAcknowledgementNotes: req.body?.investigation_acknowledgement_notes
+        ? sanitizeString(req.body.investigation_acknowledgement_notes, { maxLength: 500 })
+        : null,
+      exceptionalSignoff: Boolean(req.body?.exceptional_signoff),
+      exceptionalSignoffReason: req.body?.exceptional_signoff_reason
+        ? sanitizeString(req.body.exceptional_signoff_reason, { maxLength: 500 })
+        : null,
       actorId: req.user.id,
+      actorPermissions: req.user.permissions || [],
       requestMeta: extractRequestMeta(req),
     });
     return res.status(200).json({ success: true, data: { shift } });
@@ -1639,7 +1668,11 @@ async function reviewCashierShift(req, res, next) {
 
 async function listWardsAndBeds(req, res, next) {
   try {
-    const data = await financeOpsService.listWardsAndBeds();
+    const scope = resolveReportFacilityScope(req.user, ['visits.view', 'consultations.view', 'finance.invoices.view', 'billing.manage'], req.query?.facility_id);
+    const data = await financeOpsService.listWardsAndBeds({
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
+    });
     return res.status(200).json({ success: true, data });
   } catch (err) {
     return next(err);
@@ -1656,10 +1689,13 @@ async function createWard(req, res, next) {
       departmentId = parsePositiveInt(body.department_id);
       if (!departmentId) throw new AppError(400, 'Invalid department_id.', 'VALIDATION_ERROR');
     }
+    const scope = resolveReportFacilityScope(req.user, ['billing.tariffs.manage', 'billing.manage'], body.facility_id);
     const ward = await financeOpsService.createWard({
       wardName,
       wardType: body.ward_type ? sanitizeString(body.ward_type, { maxLength: 50 }) : null,
       departmentId,
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -1675,9 +1711,11 @@ async function createBed(req, res, next) {
     const wardId = parsePositiveInt(body.ward_id);
     const bedNumber = sanitizeString(body.bed_number, { maxLength: 50 });
     if (!wardId || !bedNumber) throw new AppError(400, 'ward_id and bed_number are required.', 'VALIDATION_ERROR');
+    const scope = resolveReportFacilityScope(req.user, ['billing.tariffs.manage', 'billing.manage']);
     const bed = await financeOpsService.createBed({
       wardId,
       bedNumber,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -1697,7 +1735,14 @@ async function listAdmissions(req, res, next) {
     }
     const status = req.query.status ? validateEnum(req.query.status, ['admitted', 'discharged', 'transferred']) : null;
     if (req.query.status && !status) throw new AppError(400, 'Invalid admission status filter.', 'VALIDATION_ERROR');
-    const data = await financeOpsService.listAdmissions({ visitId, patientId, status });
+    const scope = resolveReportFacilityScope(req.user, ['visits.view', 'consultations.view', 'finance.invoices.view', 'billing.manage'], req.query?.facility_id);
+    const data = await financeOpsService.listAdmissions({
+      visitId,
+      patientId,
+      status,
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
+    });
     return res.status(200).json({ success: true, data });
   } catch (err) {
     return next(err);
@@ -1711,10 +1756,12 @@ async function admitVisitPatient(req, res, next) {
     if (!visitId || !bedId) throw new AppError(400, 'visitId and bed_id are required.', 'VALIDATION_ERROR');
     const rateCheck = parseOptionalMoney(req.body?.daily_bed_rate, { allowZero: true, allowNull: false });
     if (!rateCheck.valid) throw new AppError(400, 'Invalid daily_bed_rate.', 'VALIDATION_ERROR');
+    const scope = resolveReportFacilityScope(req.user, ['visits.update', 'consultations.create', 'billing.manage']);
     const admission = await financeOpsService.admitVisitPatient({
       visitId,
       bedId,
       dailyBedRate: rateCheck.value,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -1741,11 +1788,13 @@ async function postDailyBedCharge(req, res, next) {
       serviceId = parsePositiveInt(body.service_id);
       if (!serviceId) throw new AppError(400, 'Invalid service_id.', 'VALIDATION_ERROR');
     }
+    const scope = resolveReportFacilityScope(req.user, ['finance.invoices.create', 'billing.manage', 'visits.update', 'nursing.procedures.record']);
     const data = await financeOpsService.postDailyBedCharge({
       admissionId,
       chargeDate,
       dailyRate: rateCheck.value,
       serviceId,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -1759,13 +1808,15 @@ async function dischargeAdmission(req, res, next) {
   try {
     const admissionId = parsePositiveInt(req.params.id);
     if (!admissionId) throw new AppError(400, 'Invalid admission ID.', 'VALIDATION_ERROR');
+    const scope = resolveReportFacilityScope(req.user, ['consultations.create', 'visits.update', 'billing.manage', 'billing.clearance.approve', 'finance.payments.approve']);
     const perms = req.user.permissions || [];
     const canApproveException =
-      perms.includes('billing.clearance.approve') || perms.includes('finance.approve') || perms.includes('billing.manage');
+      perms.includes('billing.clearance.approve') || perms.includes('finance.payments.approve');
     const admission = await financeOpsService.dischargeAdmission({
       admissionId,
       exceptionReason: req.body?.exception_reason ? sanitizeString(req.body.exception_reason, { maxLength: 255 }) : null,
       canApproveException,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -1783,13 +1834,34 @@ async function approveDischargeBillingException(req, res, next) {
     if (!reason || reason.length < 5) {
       throw new AppError(400, 'An exception reason (5–255 characters) is required.', 'VALIDATION_ERROR');
     }
+    const scope = resolveReportFacilityScope(req.user, ['billing.clearance.approve', 'finance.payments.approve']);
     const admission = await financeOpsService.approveDischargeBillingException({
       admissionId,
       reason,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
     return res.status(200).json({ success: true, data: { admission } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function attachArrangementToInvoice(req, res, next) {
+  try {
+    const invoiceId = parsePositiveInt(req.params.id);
+    const arrangementId = parsePositiveInt(req.body?.arrangement_id);
+    if (!invoiceId || !arrangementId) {
+      throw new AppError(400, 'Valid invoice ID and arrangement_id are required.', 'VALIDATION_ERROR');
+    }
+    const data = await billingService.attachArrangementToInvoice({
+      invoiceId,
+      arrangementId,
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, message: 'Payment arrangement attached to invoice.', data });
   } catch (err) {
     return next(err);
   }
@@ -1851,6 +1923,7 @@ module.exports = {
   openCashierShift,
   closeCashierShift,
   reviewCashierShift,
+  attachArrangementToInvoice,
   listWardsAndBeds,
   createWard,
   createBed,

@@ -341,3 +341,10 @@ export async function approveDischargeBillingException(admissionId, payload) {
   const res = await apiClient.post(`/billing/admissions/${admissionId}/clearance-exception`, payload);
   return res.data?.data;
 }
+
+export async function attachArrangementToInvoice(invoiceId, arrangementId) {
+  const res = await apiClient.post(`/billing/invoices/${invoiceId}/payment-arrangement`, {
+    arrangement_id: arrangementId,
+  });
+  return res.data?.data;
+}

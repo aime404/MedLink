@@ -565,7 +565,10 @@ async function getPatientHistory(req, res, next) {
     }
 
     const userPerms = new Set(req.user.permissions || []);
-    const includeBilling = userPerms.has('billing.manage') || userPerms.has('reports.view');
+    const includeBilling =
+      userPerms.has('billing.manage') ||
+      userPerms.has('finance.invoices.view') ||
+      userPerms.has('finance.patient_ar.view');
     const includeInsuranceDetails =
       userPerms.has('insurance.view') ||
       userPerms.has('patients.insurance.manage') ||

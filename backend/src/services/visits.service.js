@@ -3,6 +3,7 @@ const { pool, withTransaction } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
+const { assertConsultationClearedForServiceTx, mapGateToClinicalStatus } = require('./paymentGate.service');
 const { emitBillingEventTx } = require('./billingEngine.service');
 const { captureVisitInsuranceSnapshotTx } = require('./insuranceEngine.service');
 
@@ -609,6 +610,7 @@ async function getVisitById(visitId, { includeTriage = false } = {}) {
 
 async function openVisit({
   patientId,
+  facilityId = null,
   departmentId = null,
   visitType = 'OPD',
   visitSource = 'walk_in',
@@ -618,7 +620,7 @@ async function openVisit({
   payerType = 'self_pay',
   patientInsuranceId = null,
   tariffLevel = 1,
-  paymentGateEnforced = false,
+  paymentGateEnforced = true,
   isNewCase = true,
   initialQueueStatus = null,
   handoffNotes = null,
@@ -812,8 +814,8 @@ async function openVisit({
       try {
         const [insVisit] = await conn.execute(
           `INSERT INTO visits
-             (visit_no, patient_id, patient_insurance_id, service_id, payer_type, tariff_level, payment_gate_enforced, visit_type, is_new_case, status, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (visit_no, patient_id, patient_insurance_id, service_id, payer_type, tariff_level, payment_gate_enforced, visit_type, is_new_case, status, created_by, facility_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             visitNo,
             patientId,
@@ -821,11 +823,12 @@ async function openVisit({
             effectiveServiceId,
             payerType || 'self_pay',
             [1, 2, 3].includes(Number(tariffLevel)) ? Number(tariffLevel) : 1,
-            paymentGateEnforced ? 1 : 0,
+            1,
             visitType || 'OPD',
             isNewCase ? 1 : 0,
             effectiveVisitStatus,
             actorId,
+            facilityId ? Number(facilityId) : null,
           ]
         );
         visitId = insVisit.insertId;
@@ -1009,6 +1012,30 @@ async function updateVisitQueueStatus({
     }
 
     const nextVisitStatus = QUEUE_TO_VISIT_STATUS[nextQueueStatus] || visit.status;
+
+    if (nextQueueStatus === 'in_consultation' && queue.queue_status !== 'in_consultation') {
+      try {
+        await assertConsultationClearedForServiceTx(conn, {
+          visitId,
+          actorId,
+          actionLabel: 'enter_in_consultation',
+          requestMeta,
+        });
+      } catch (gateErr) {
+        if (gateErr?.statusCode === 402) {
+          const isPending = String(gateErr.message || '').toLowerCase().includes('awaiting finance authorization');
+          const clinicalStatus = mapGateToClinicalStatus({
+            cleared: false,
+            status: isPending ? 'pending_authorization' : 'awaiting_payment',
+            pending_authorization: isPending,
+          });
+          throw new AppError(402, clinicalStatus.message, gateErr.code || 'PAYMENT_CLEARANCE_REQUIRED', {
+            clinical_status: clinicalStatus,
+          });
+        }
+        throw gateErr;
+      }
+    }
     const nextHandoffNotes =
       handoffNotes !== undefined ? handoffNotes : queue.handoff_notes ?? null;
     const assignmentChanged =

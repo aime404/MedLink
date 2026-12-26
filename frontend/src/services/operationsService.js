@@ -55,6 +55,36 @@ export async function requestAdmissionDischarge(admissionId, payload = {}) {
   return res.data?.data;
 }
 
+export async function listConsumables(params = {}) {
+  const res = await apiClient.get('/operations/consumables', { params });
+  return res.data?.data || [];
+}
+
+export async function listAdmissionConsumables(admissionId) {
+  const res = await apiClient.get(`/operations/admissions/${admissionId}/consumables`);
+  return res.data?.data || [];
+}
+
+export async function requestAdmissionConsumable(admissionId, payload) {
+  const res = await apiClient.post(`/operations/admissions/${admissionId}/consumables/request`, payload);
+  return res.data?.data;
+}
+
+export async function issueConsumableOrder(orderId, payload = {}) {
+  const res = await apiClient.post(`/operations/consumables/orders/${orderId}/issue`, payload);
+  return res.data?.data;
+}
+
+export async function cancelConsumableOrder(orderId, payload = {}) {
+  const res = await apiClient.post(`/operations/consumables/orders/${orderId}/cancel`, payload);
+  return res.data?.data;
+}
+
+export async function getAdmissionFinancialSummary(admissionId) {
+  const res = await apiClient.get(`/operations/admissions/${admissionId}/financial-summary`);
+  return res.data?.data;
+}
+
 export async function listVisitMar(visitId) {
   const res = await apiClient.get(`/operations/visits/${visitId}/mar`);
   return res.data?.data || [];

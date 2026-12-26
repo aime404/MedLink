@@ -9676,6 +9676,7 @@ describe('Stage 9B — Inpatient Financial Remediation, Line Allocations & Direc
       const lab = await makeRoleUser('lab', 'lab');
       const phr = await makeRoleUser('phr', 'pharmacist');
       const csh = await makeRoleUser('csh', 'cashier');
+      const fdir = await makeRoleUser('fdir', 'director_of_finance');
       const wrd = await makeRoleUser('wrd', 'ward_staff');
 
       // Ensure Cashier open shift
@@ -9803,9 +9804,24 @@ describe('Stage 9B — Inpatient Financial Remediation, Line Allocations & Direc
         },
       });
       assert.equal(opdInv.status, 201);
-      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/billing/invoices/${opdInv.json.data.invoice.id}/payments`, {
+      const opdPay = await apiRequest(ctx.baseUrl, 'POST', `/api/billing/invoices/${opdInv.json.data.invoice.id}/payments`, {
         token: csh.token, body: { amount: 5000, method: 'cash', payment_type: 'patient' },
-      })).status, 201);
+      });
+      assert.equal(opdPay.status, 201);
+      assert.equal(opdPay.json.data.payment.approval_status, 'pending_approval');
+
+      // Pending payment must NOT unlock consultation; cashier self-approval blocked (403); DOF approves (200) -> 1x GL & unlocked
+      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/clinical/visits/${vis1Id}/consultations`, {
+        token: doc.token, body: { chief_complaint: 'Chest pain', assessment: 'Should stay blocked while pending' },
+      })).status, 402);
+      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/finance/payments/${opdPay.json.data.payment.id}/approve`, {
+        token: csh.token, body: {},
+      })).status, 403);
+      const opdApp = await apiRequest(ctx.baseUrl, 'POST', `/api/finance/payments/${opdPay.json.data.payment.id}/approve`, {
+        token: fdir.token, body: {},
+      });
+      assert.equal(opdApp.status, 200);
+      assert.ok(opdApp.json.data.payment.gl_journal_entry_id > 0);
 
       // Save initial OPD consultation -> succeeds (201)
       const conSave = await apiRequest(ctx.baseUrl, 'POST', `/api/clinical/visits/${vis1Id}/consultations`, {
@@ -9868,20 +9884,14 @@ describe('Stage 9B — Inpatient Financial Remediation, Line Allocations & Direc
         body: { amount: 2000, method: 'cash', item_allocations: [{ invoice_item_id: labItem.id, amount: 4000 }] },
       })).status, 400);
 
-      // Partial payment WITHOUT item_allocations (2000) -> BOTH Lab & Imaging stay blocked (402)!
+      // Partial cash payment WITHOUT approved arrangement (2000) is blocked (409 CASH_PARTIAL_PAYMENT_FORBIDDEN)!
       const unallocPay = await apiRequest(ctx.baseUrl, 'POST', `/api/billing/invoices/${grpInvId}/payments`, {
         token: csh.token, body: { amount: 2000, method: 'cash' },
       });
-      assert.equal(unallocPay.status, 201);
-      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/diagnostics/lab/orders/${labOrdId}/specimens`, {
-        token: lab.token, body: { specimen_type: 'Serum' },
-      })).status, 402);
+      assert.equal(unallocPay.status, 409);
+      assert.equal(unallocPay.json.error.code, 'CASH_PARTIAL_PAYMENT_FORBIDDEN');
 
-      // Reverse unallocated payment, then pay 4000 EXPLICITLY allocated to Lab item ONLY!
-      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/billing/payments/${unallocPay.json.data.payment.id}/reverse`, {
-        token: adm.token, body: { reason: 'Re-record with explicit line allocation' },
-      })).status, 200);
-
+      // Collect 4000 EXPLICITLY allocated to Lab item ONLY -> pending_approval keeps Lab locked (402) -> DOF approves -> Lab unlocks!
       const allocPay = await apiRequest(ctx.baseUrl, 'POST', `/api/billing/invoices/${grpInvId}/payments`, {
         token: csh.token,
         body: {
@@ -9892,6 +9902,12 @@ describe('Stage 9B — Inpatient Financial Remediation, Line Allocations & Direc
       });
       assert.equal(allocPay.status, 201);
       const allocPayId = allocPay.json.data.payment.id;
+      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/diagnostics/lab/orders/${labOrdId}/specimens`, {
+        token: lab.token, body: { specimen_type: 'Serum' },
+      })).status, 402);
+      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/finance/payments/${allocPayId}/approve`, {
+        token: fdir.token, body: {},
+      })).status, 200);
 
       // Lab succeeds (201), while sibling Imaging on SAME grouped invoice remains blocked (402)!
       assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/diagnostics/lab/orders/${labOrdId}/specimens`, {
@@ -10064,6 +10080,8 @@ describe('Stage 9B — Inpatient Financial Remediation, Line Allocations & Direc
           await conn.execute(`DELETE FROM patient_deposits WHERE visit_id IN (${vPh})`, createdVisitIds);
           await conn.execute(`DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE visit_id IN (${vPh}))`, createdVisitIds);
           await conn.execute(`DELETE FROM billing_events WHERE visit_id IN (${vPh})`, createdVisitIds);
+          await conn.execute(`UPDATE invoices SET payment_arrangement_id = NULL WHERE visit_id IN (${vPh})`, createdVisitIds);
+          await conn.execute(`DELETE FROM hospital_payment_arrangements WHERE visit_id IN (${vPh})`, createdVisitIds);
           await conn.execute(`DELETE FROM invoices WHERE visit_id IN (${vPh})`, createdVisitIds);
           await conn.execute(`DELETE FROM medication_administrations WHERE visit_id IN (${vPh})`, createdVisitIds);
           await conn.execute(`DELETE FROM bed_transfers WHERE visit_id IN (${vPh})`, createdVisitIds);
@@ -10257,18 +10275,42 @@ describe('Stage 10A — Management Finance Dashboards, AR Aging, Insurance Recei
       const imgItem1 = inv1Res.json.data.items.find((x) => x.item_type === 'imaging');
       assert.ok(labItem1 && imgItem1, 'Expected lab and imaging items on grouped invoice');
 
-      // Explicit allocation payment of 4000 to Lab item ONLY, plus a reversed payment of 1000 on Imaging
+      // Explicit allocation payment of 4000 to Lab item ONLY, plus an arranged partial payment of 1000 on Imaging then reversed
       const pLab = await apiRequest(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv1Id}/payments`, {
         token: csh.token,
         body: { amount: 4000, method: 'cash', item_allocations: [{ invoice_item_id: labItem1.id, amount: 4000 }] },
       });
       assert.equal(pLab.status, 201);
+      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/finance/payments/${pLab.json.data.payment.id}/approve`, {
+        token: fdir.token, body: {},
+      })).status, 200);
+
+      const s10Arr = await apiRequest(ctx.baseUrl, 'POST', '/api/finance/payment-arrangements', {
+        token: adm.token,
+        body: {
+          patient_id: patId,
+          visit_id: v1Id,
+          invoice_id: inv1Id,
+          arrangement_type: 'approved_installment',
+          max_arrangement_amount: 8000,
+          minimum_upfront_percent: 10,
+          minimum_upfront_amount: 500,
+          reason: 'Stage 10 partial payment arrangement',
+        },
+      });
+      assert.equal(s10Arr.status, 201);
+      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/finance/payment-arrangements/${s10Arr.json.data.arrangement.id}/approve`, {
+        token: fdir.token, body: {},
+      })).status, 200);
 
       const pRev = await apiRequest(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv1Id}/payments`, {
         token: csh.token,
         body: { amount: 1000, method: 'momo', item_allocations: [{ invoice_item_id: imgItem1.id, amount: 1000 }] },
       });
       assert.equal(pRev.status, 201);
+      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/finance/payments/${pRev.json.data.payment.id}/approve`, {
+        token: fdir.token, body: {},
+      })).status, 200);
       assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/billing/payments/${pRev.json.data.payment.id}/reverse`, {
         token: adm.token, body: { reason: 'Duplicate MoMo entry reversed' },
       })).status, 200);
@@ -10286,9 +10328,13 @@ describe('Stage 10A — Management Finance Dashboards, AR Aging, Insurance Recei
       });
       assert.equal(inv2Res.status, 201);
       const inv2Id = inv2Res.json.data.invoice.id;
-      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv2Id}/payments`, {
+      const inv2Pay = await apiRequest(ctx.baseUrl, 'POST', `/api/billing/invoices/${inv2Id}/payments`, {
         token: csh.token, body: { amount: 2000, method: 'cash', payment_type: 'patient' },
-      })).status, 201);
+      });
+      assert.equal(inv2Pay.status, 201);
+      assert.equal((await apiRequest(ctx.baseUrl, 'POST', `/api/finance/payments/${inv2Pay.json.data.payment.id}/approve`, {
+        token: fdir.token, body: {},
+      })).status, 200);
 
       const clmRes = await apiRequest(ctx.baseUrl, 'POST', '/api/billing/claims', {
         token: adm.token, body: { invoice_id: inv2Id },
@@ -10369,6 +10415,8 @@ describe('Stage 10A — Management Finance Dashboards, AR Aging, Insurance Recei
           await conn.execute(`DELETE FROM payments WHERE invoice_id IN (SELECT id FROM invoices WHERE visit_id IN (${vPh}))`, createdVisitIds);
           await conn.execute(`DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE visit_id IN (${vPh}))`, createdVisitIds);
           await conn.execute(`DELETE FROM billing_events WHERE visit_id IN (${vPh})`, createdVisitIds);
+          await conn.execute(`UPDATE invoices SET payment_arrangement_id = NULL WHERE visit_id IN (${vPh})`, createdVisitIds);
+          await conn.execute(`DELETE FROM hospital_payment_arrangements WHERE visit_id IN (${vPh})`, createdVisitIds);
           await conn.execute(`DELETE FROM invoices WHERE visit_id IN (${vPh})`, createdVisitIds);
           await conn.execute(`DELETE FROM visit_insurance_snapshots WHERE visit_id IN (${vPh})`, createdVisitIds);
           await conn.execute(`DELETE FROM visit_queues WHERE visit_id IN (${vPh})`, createdVisitIds);

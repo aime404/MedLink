@@ -4,11 +4,30 @@ const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const visitsService = require('./visits.service');
 const { emitBillingEventTx, voidOrReverseBillingEventTx } = require('./billingEngine.service');
-const { assertConsultationClearedForServiceTx } = require('./paymentGate.service');
+const {
+  assertConsultationClearedForServiceTx,
+  evaluateItemPaymentGateTx,
+  mapGateToClinicalStatus,
+  releaseArrangementReservationTx,
+} = require('./paymentGate.service');
+const { expireIfOverdueBeforeMutation } = require('./consultationExpiration.service');
+const { evaluateRepeatedDiagnosisAlertTx } = require('./repeatedDiagnosisAlerts.service');
+const notifSvc = require('./stage5fNotifications.service');
 
 const DISCHARGE_STATUSES = ['recovered', 'transferred', 'died', 'absconded'];
-const CONSULTATION_STATUSES = ['draft', 'finalized', 'amended'];
+const CONSULTATION_STATUSES = ['draft', 'finalized', 'amended', 'expired'];
 const DIAGNOSIS_TYPES = ['provisional', 'differential', 'final'];
+
+async function assertConsultationNotExpiredBeforeMutation(consultationId, { actorId = null, requestMeta = {} } = {}) {
+  const isExpired = await expireIfOverdueBeforeMutation(consultationId, { actorId, requestMeta });
+  if (isExpired) {
+    throw new AppError(
+      409,
+      'This draft consultation has expired after 24 hours and is now read-only. Reopen it with a mandatory clinical reason to continue.',
+      'CONSULTATION_EXPIRED'
+    );
+  }
+}
 
 const CONSULTATION_TEXT_FIELDS = [
   'complaints',
@@ -211,6 +230,9 @@ async function listDoctorQueue({
        p.chronic_diseases AS patient_chronic_diseases,
        vq.queue_number,
        vq.queue_status,
+       vq.requires_clinical_followup,
+       vq.clinical_followup_flagged_at,
+       vq.clinical_followup_reason,
        vq.visit_source,
        vq.department_id,
        d.name AS department_name,
@@ -263,8 +285,23 @@ async function listDoctorQueue({
     }
   }
 
+  const clinicalStatuses = await Promise.all(
+    rows.map(async (r) => {
+      try {
+        const gate = await evaluateItemPaymentGateTx(pool, {
+          orderType: 'visit_consultation',
+          visitId: Number(r.id),
+          reserve: false,
+        });
+        return mapGateToClinicalStatus(gate);
+      } catch (_) {
+        return mapGateToClinicalStatus(null);
+      }
+    })
+  );
+
   return {
-    visits: rows.map((r) => ({
+    visits: rows.map((r, idx) => ({
       id: Number(r.id),
       visit_no: r.visit_no,
       patient_id: Number(r.patient_id),
@@ -281,6 +318,9 @@ async function listDoctorQueue({
       created_at: r.created_at,
       queue_number: r.queue_number,
       queue_status: r.queue_status,
+      requires_clinical_followup: Boolean(Number(r.requires_clinical_followup || 0) === 1),
+      clinical_followup_flagged_at: r.clinical_followup_flagged_at || null,
+      clinical_followup_reason: r.clinical_followup_reason || null,
       visit_source: r.visit_source,
       department_id: r.department_id ?? null,
       department_name: r.department_name || null,
@@ -292,6 +332,7 @@ async function listDoctorQueue({
       consultation_count: Number(r.consultation_count || 0),
       prescription_count: Number(r.prescription_count || 0),
       order_count: Number(r.order_count || 0),
+      consultation_clinical_status: clinicalStatuses[idx],
     })),
     summary,
     pagination: {
@@ -323,6 +364,14 @@ async function listConsultationsForVisit(visitId, executor = pool) {
        c.treatment_plan,
        c.followup_instructions,
        c.status,
+       c.expires_at,
+       c.expired_at,
+       c.expiration_reason,
+       c.reopened_by,
+       u_reo.full_name AS reopened_by_name,
+       c.reopened_at,
+       c.reopen_reason,
+       c.reopen_count,
        c.finalized_by,
        u_fin.full_name AS finalized_by_name,
        c.finalized_at,
@@ -338,6 +387,7 @@ async function listConsultationsForVisit(visitId, executor = pool) {
      LEFT JOIN users u_doc ON u_doc.id = c.doctor_id
      LEFT JOIN users u_fin ON u_fin.id = c.finalized_by
      LEFT JOIN users u_amd ON u_amd.id = c.last_amended_by
+     LEFT JOIN users u_reo ON u_reo.id = c.reopened_by
      WHERE c.visit_id = ?
      ORDER BY c.created_at DESC, c.id DESC`,
     [visitId]
@@ -439,6 +489,14 @@ async function listConsultationsForVisit(visitId, executor = pool) {
     treatment_plan: r.treatment_plan || null,
     followup_instructions: r.followup_instructions || null,
     status: r.status || 'draft',
+    expires_at: r.expires_at || null,
+    expired_at: r.expired_at || null,
+    expiration_reason: r.expiration_reason || null,
+    reopened_by: r.reopened_by ? Number(r.reopened_by) : null,
+    reopened_by_name: r.reopened_by_name || null,
+    reopened_at: r.reopened_at || null,
+    reopen_reason: r.reopen_reason || null,
+    reopen_count: Number(r.reopen_count || 0),
     finalized_by: r.finalized_by ? Number(r.finalized_by) : null,
     finalized_by_name: r.finalized_by_name || null,
     finalized_at: r.finalized_at || null,
@@ -820,7 +878,10 @@ async function getReleasedOrderReportForVisit({ visitId, orderId, expectedPatien
   };
 }
 
-async function getVisitClinicalWorkspace(visitId, { includeTriage = true, expectedPatientId = null } = {}) {
+async function getVisitClinicalWorkspace(
+  visitId,
+  { includeTriage = true, includeBillingSummary = false, expectedPatientId = null } = {}
+) {
   const visit = await visitsService.getVisitById(visitId, { includeTriage });
   if (expectedPatientId !== null && expectedPatientId !== undefined && Number(visit.patient_id) !== Number(expectedPatientId)) {
     throw new AppError(
@@ -830,7 +891,7 @@ async function getVisitClinicalWorkspace(visitId, { includeTriage = true, expect
     );
   }
 
-  const [consultations, prescriptions, serviceOrders, prevVisitsRows, prevConsRows, visitInvoicesRows] = await Promise.all([
+  const [consultations, prescriptions, serviceOrders, prevVisitsRows, prevConsRows, visitInvoicesRows, conGate] = await Promise.all([
     listConsultationsForVisit(visitId),
     listPrescriptionsForVisit(visitId),
     listServiceOrdersForVisit(visitId),
@@ -871,21 +932,28 @@ async function getVisitClinicalWorkspace(visitId, { includeTriage = true, expect
        LIMIT 10`,
       [visit.patient_id, visitId]
     ),
-    pool.execute(
-      `SELECT
-         i.id,
-         i.invoice_no,
-         i.payer_type,
-         i.status,
-         i.total_amount,
-         i.insurance_amount,
-         i.patient_amount,
-         COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'recorded'), 0) AS paid_total
-       FROM invoices i
-       WHERE i.visit_id = ? AND i.status <> 'cancelled'
-       ORDER BY i.id DESC`,
-      [visitId]
-    ),
+    includeBillingSummary
+      ? pool.execute(
+          `SELECT
+             i.id,
+             i.invoice_no,
+             i.payer_type,
+             i.status,
+             i.total_amount,
+             i.insurance_amount,
+             i.patient_amount,
+             COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'recorded' AND COALESCE(p.approval_status, 'approved') = 'approved'), 0) AS paid_total
+           FROM invoices i
+           WHERE i.visit_id = ? AND i.status <> 'cancelled'
+           ORDER BY i.id DESC`,
+          [visitId]
+        )
+      : Promise.resolve([[]]),
+    evaluateItemPaymentGateTx(pool, {
+      orderType: 'visit_consultation',
+      visitId,
+      reserve: false,
+    }).catch(() => null),
   ]);
 
   const previousVisits = (prevVisitsRows[0] || []).map((pv) => ({
@@ -961,13 +1029,16 @@ async function getVisitClinicalWorkspace(visitId, { includeTriage = true, expect
     service_orders: serviceOrders,
     previous_visits: previousVisits,
     previous_consultations: previousConsultations,
-    billing_summary: {
-      invoice_count: visitInvoices.length,
-      total_invoiced: Math.round(visitInvoices.reduce((s, i) => s + i.total_amount, 0) * 100) / 100,
-      total_paid: Math.round(visitInvoices.reduce((s, i) => s + i.paid_total, 0) * 100) / 100,
-      outstanding_balance: Math.round(visitInvoices.reduce((s, i) => s + i.outstanding_balance, 0) * 100) / 100,
-      invoices: visitInvoices,
-    },
+    consultation_clinical_status: mapGateToClinicalStatus(conGate),
+    billing_summary: includeBillingSummary
+      ? {
+          invoice_count: visitInvoices.length,
+          total_invoiced: Math.round(visitInvoices.reduce((s, i) => s + i.total_amount, 0) * 100) / 100,
+          total_paid: Math.round(visitInvoices.reduce((s, i) => s + i.paid_total, 0) * 100) / 100,
+          outstanding_balance: Math.round(visitInvoices.reduce((s, i) => s + i.outstanding_balance, 0) * 100) / 100,
+          invoices: visitInvoices,
+        }
+      : null,
   };
 }
 
@@ -1111,8 +1182,8 @@ async function createConsultation({
       `INSERT INTO consultations
          (visit_id, doctor_id, complaints, history_of_present_illness, medical_history, surgical_history,
           family_history, current_medications, physical_exam, clinical_findings, clinical_notes, assessment,
-          treatment_plan, followup_instructions, status, finalized_by, finalized_at, updated_by, received_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${initialStatus === 'finalized' ? 'NOW()' : 'NULL'}, ?, NOW())`,
+          treatment_plan, followup_instructions, status, expires_at, finalized_by, finalized_at, updated_by, received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${initialStatus === 'draft' ? 'DATE_ADD(NOW(), INTERVAL 24 HOUR)' : 'NULL'}, ?, ${initialStatus === 'finalized' ? 'NOW()' : 'NULL'}, ?, NOW())`,
       [
         visitId,
         actorId,
@@ -1156,6 +1227,16 @@ async function createConsultation({
            VALUES (?, ?, ?, ?, ?, ?)`,
           [consultationId, diagId, isPrimary, diagType, diagNotes, actorId]
         );
+
+        await evaluateRepeatedDiagnosisAlertTx({
+          conn,
+          patientId: visit.patient_id,
+          facilityId: visit.facility_id || 1,
+          consultationId,
+          visitId,
+          diagnosisId: diagId,
+          actorId,
+        });
       }
     }
 
@@ -1230,6 +1311,7 @@ async function updateConsultation({
   actorRoles = [],
   requestMeta = {},
 }) {
+  await assertConsultationNotExpiredBeforeMutation(consultationId, { actorId, requestMeta });
   const updatedVisitId = await withTransaction(async (conn) => {
     const [rows] = await conn.execute(
       `SELECT * FROM consultations WHERE id = ? FOR UPDATE`,
@@ -1270,6 +1352,13 @@ async function updateConsultation({
       );
     }
 
+    if (current.status === 'expired') {
+      throw new AppError(
+        409,
+        'This draft consultation has expired after 24 hours and is now read-only. Reopen it with a mandatory clinical reason to continue.',
+        'CONSULTATION_EXPIRED'
+      );
+    }
     if (current.status && current.status !== 'draft') {
       throw new AppError(
         409,
@@ -1358,6 +1447,7 @@ async function finalizeConsultation({
   actorRoles = [],
   requestMeta = {},
 }) {
+  await assertConsultationNotExpiredBeforeMutation(consultationId, { actorId, requestMeta });
   const visitId = await withTransaction(async (conn) => {
     const [rows] = await conn.execute(
       `SELECT * FROM consultations WHERE id = ? FOR UPDATE`,
@@ -1393,6 +1483,13 @@ async function finalizeConsultation({
       );
     }
 
+    if (current.status === 'expired') {
+      throw new AppError(
+        409,
+        'This draft consultation has expired after 24 hours and is now read-only. Reopen it with a mandatory clinical reason to continue.',
+        'CONSULTATION_EXPIRED'
+      );
+    }
     if (current.status && current.status !== 'draft') {
       throw new AppError(
         409,
@@ -1627,7 +1724,8 @@ async function addDiagnosisToConsultation({
   requestMeta = {},
 }) {
   const normalizedType = DIAGNOSIS_TYPES.includes(diagnosisType) ? diagnosisType : 'provisional';
-  const visitId = await withTransaction(async (conn) => {
+  await assertConsultationNotExpiredBeforeMutation(consultationId, { actorId, requestMeta });
+  const result = await withTransaction(async (conn) => {
     const [cRows] = await conn.execute(
       `SELECT id, visit_id, doctor_id, status FROM consultations WHERE id = ? FOR UPDATE`,
       [consultationId]
@@ -1641,7 +1739,7 @@ async function addDiagnosisToConsultation({
     }
 
     const [vRows] = await conn.execute(
-      `SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`,
+      `SELECT id, patient_id, facility_id, status FROM visits WHERE id = ? FOR UPDATE`,
       [consultation.visit_id]
     );
     if (vRows.length === 0) {
@@ -1697,6 +1795,16 @@ async function addDiagnosisToConsultation({
       [consultationId, diagnosisId, isPrimary ? 1 : 0, normalizedType, notes, actorId]
     );
 
+    const alertResult = await evaluateRepeatedDiagnosisAlertTx({
+      conn,
+      patientId: vRows[0].patient_id,
+      facilityId: vRows[0].facility_id || 1,
+      consultationId,
+      visitId: Number(consultation.visit_id),
+      diagnosisId,
+      actorId,
+    });
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -1717,10 +1825,31 @@ async function addDiagnosisToConsultation({
       conn
     );
 
-    return Number(consultation.visit_id);
+    return { visitId: Number(consultation.visit_id), alertResult };
   });
 
-  const list = await listConsultationsForVisit(visitId);
+  if (result.alertResult?.newly_created) {
+    try {
+      await notifSvc.createNotification({
+        recipientUserId: actorId,
+        facilityId: result.alertResult.facility_id,
+        category: 'clinical',
+        severity: 'high',
+        title: `Repeated Diagnosis Alert: ${result.alertResult.diagnosis_name}`,
+        message: `Patient has reached ${result.alertResult.occurrence_count} qualifying occurrences of ${result.alertResult.diagnosis_name}.`,
+        sourceModule: 'clinical_alerts',
+        sourceTable: 'clinical_repeated_diagnosis_alerts',
+        sourceId: result.alertResult.id,
+        actionUrl: `/doctor/consultations?consultationId=${consultationId}`,
+        eventKey: `rda-${result.alertResult.id}`,
+        isMandatory: true,
+      });
+    } catch {
+      // Non-blocking notification failure must not interrupt clinical care
+    }
+  }
+
+  const list = await listConsultationsForVisit(result.visitId);
   return list.find((c) => c.id === consultationId);
 }
 
@@ -1734,6 +1863,7 @@ async function updateConsultationDiagnosis({
   actorRoles = [],
   requestMeta = {},
 }) {
+  await assertConsultationNotExpiredBeforeMutation(consultationId, { actorId, requestMeta });
   const visitId = await withTransaction(async (conn) => {
     const [cRows] = await conn.execute(
       `SELECT id, visit_id, doctor_id, status FROM consultations WHERE id = ? FOR UPDATE`,
@@ -1833,6 +1963,7 @@ async function removeDiagnosisFromConsultation({
   actorRoles = [],
   requestMeta = {},
 }) {
+  await assertConsultationNotExpiredBeforeMutation(consultationId, { actorId, requestMeta });
   const visitId = await withTransaction(async (conn) => {
     const [cRows] = await conn.execute(
       `SELECT id, visit_id, doctor_id, status FROM consultations WHERE id = ? FOR UPDATE`,
@@ -1917,6 +2048,13 @@ async function createPrescription({
     if (['completed', 'cancelled'].includes(vRows[0].status)) {
       throw new AppError(409, `Cannot prescribe on a "${vRows[0].status}" visit.`, 'VISIT_NOT_ACTIVE');
     }
+
+    await assertConsultationClearedForServiceTx(conn, {
+      visitId,
+      actorId,
+      actionLabel: 'create_prescription',
+      requestMeta,
+    });
 
     if (consultationId !== null && consultationId !== undefined) {
       const [cRows] = await conn.execute(
@@ -2027,6 +2165,14 @@ async function cancelPrescription({ prescriptionId, actorId, requestMeta = {} })
       [actorId, prescriptionId]
     );
 
+    await releaseArrangementReservationTx(conn, {
+      sourceType: 'prescription',
+      sourceId: prescriptionId,
+      reason: 'Prescription cancelled prior to dispensing',
+      actorId,
+      targetStatus: 'released',
+    });
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -2117,6 +2263,14 @@ async function createServiceOrder({
       throw new AppError(404, 'Service not found in clinical catalog.', 'SERVICE_NOT_FOUND');
     }
     const srv = srvRows[0];
+    if (srv.service_type !== 'consultation') {
+      await assertConsultationClearedForServiceTx(conn, {
+        visitId,
+        actorId,
+        actionLabel: 'create_service_order',
+        requestMeta,
+      });
+    }
     let isEmergencyVisit = Number(vRows[0].is_emergency_exception || 0) === 1;
     try {
       const [emRows] = await conn.execute(
@@ -2316,6 +2470,14 @@ async function cancelServiceOrder({ orderId, reason = null, actorId, requestMeta
       requestMeta,
     });
 
+    await releaseArrangementReservationTx(conn, {
+      sourceType: 'service_order',
+      sourceId: orderId,
+      reason: reason || 'Clinical service order cancelled',
+      actorId,
+      targetStatus: 'released',
+    });
+
     await logAuditEvent(
       {
         userId: actorId,
@@ -2434,6 +2596,157 @@ async function completeConsultationVisit({
   return getVisitClinicalWorkspace(visitId, { includeTriage: true });
 }
 
+async function reopenExpiredConsultation({
+  consultationId,
+  expectedVisitId = null,
+  expectedPatientId = null,
+  reason,
+  actorId,
+  actorRoles = [],
+  requestMeta = {},
+}) {
+  const cleanReason = String(reason || '').trim();
+  if (cleanReason.length < 5 || cleanReason.length > 500) {
+    throw new AppError(400, 'Reopen reason is required (5–500 characters).', 'VALIDATION_ERROR');
+  }
+
+  const visitId = await withTransaction(async (conn) => {
+    const [rows] = await conn.execute(`SELECT * FROM consultations WHERE id = ? FOR UPDATE`, [consultationId]);
+    if (rows.length === 0) {
+      throw new AppError(404, 'Consultation not found.', 'CONSULTATION_NOT_FOUND');
+    }
+    const current = rows[0];
+
+    if (expectedVisitId !== null && expectedVisitId !== undefined && Number(current.visit_id) !== Number(expectedVisitId)) {
+      throw new AppError(403, 'Consultation does not belong to the specified visit.', 'VISIT_CONSULTATION_MISMATCH');
+    }
+
+    const [visitRows] = await conn.execute(
+      `SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`,
+      [current.visit_id]
+    );
+    if (visitRows.length === 0) {
+      throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    }
+    const visit = visitRows[0];
+    if (expectedPatientId !== null && expectedPatientId !== undefined && Number(visit.patient_id) !== Number(expectedPatientId)) {
+      throw new AppError(403, 'Consultation does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
+    }
+    if (['completed', 'cancelled'].includes(visit.status)) {
+      throw new AppError(409, `Cannot reopen consultation on a "${visit.status}" visit.`, 'VISIT_NOT_ACTIVE');
+    }
+
+    const normalizedRoles = new Set((actorRoles || []).map((r) => String(r).toLowerCase()));
+    const isAuthor = Number(current.doctor_id) === Number(actorId);
+    const isClinicalDirector = normalizedRoles.has('clinical_director');
+    if (!isAuthor && !isClinicalDirector) {
+      throw new AppError(
+        403,
+        'Only the authoring doctor or Clinical Director may reopen an expired consultation.',
+        'FORBIDDEN'
+      );
+    }
+
+    if (current.status !== 'expired') {
+      throw new AppError(
+        409,
+        `Only expired consultations can be reopened (current status: "${current.status}").`,
+        'INVALID_STATUS_TRANSITION'
+      );
+    }
+
+    await conn.execute(
+      `UPDATE consultations
+       SET status = 'draft',
+           expires_at = DATE_ADD(NOW(), INTERVAL 24 HOUR),
+           reopened_by = ?,
+           reopened_at = NOW(),
+           reopen_reason = ?,
+           reopen_count = COALESCE(reopen_count, 0) + 1,
+           updated_by = ?
+       WHERE id = ? AND status = 'expired'`,
+      [actorId, cleanReason, actorId, consultationId]
+    );
+
+    const [[otherExpired]] = await conn.execute(
+      `SELECT COUNT(*) AS cnt
+       FROM consultations
+       WHERE visit_id = ? AND status = 'expired' AND id <> ?`,
+      [current.visit_id, consultationId]
+    );
+    if (Number(otherExpired?.cnt || 0) === 0) {
+      await conn.execute(
+        `UPDATE visit_queues
+         SET requires_clinical_followup = 0
+         WHERE visit_id = ?`,
+        [current.visit_id]
+      );
+    }
+
+    await conn.execute(
+      `INSERT INTO consultation_lifecycle_events
+         (consultation_id, visit_id, event_type, previous_status, new_status, actor_id, reason, deadline_at)
+       VALUES (?, ?, 'reopened', 'expired', 'draft', ?, ?, DATE_ADD(NOW(), INTERVAL 24 HOUR))`,
+      [consultationId, current.visit_id, actorId, cleanReason]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'reopen',
+        tableName: 'consultations',
+        recordId: Number(consultationId),
+        oldValue: { status: 'expired', expired_at: current.expired_at || null },
+        newValue: {
+          status: 'draft',
+          reopened_by: actorId,
+          reopen_reason: cleanReason,
+          reopen_count: Number(current.reopen_count || 0) + 1,
+          ...requestMeta,
+        },
+        reason: `Consultation reopened: ${cleanReason}`,
+      },
+      conn
+    );
+
+    return Number(current.visit_id);
+  });
+
+  const list = await listConsultationsForVisit(visitId);
+  return list.find((c) => c.id === Number(consultationId)) || null;
+}
+
+async function getConsultationLifecycle({
+  consultationId,
+  expectedVisitId = null,
+  expectedPatientId = null,
+}) {
+  await getConsultationById(consultationId, { expectedVisitId, expectedPatientId });
+
+  const [rows] = await pool.execute(
+    `SELECT cle.*, u.full_name AS actor_name
+     FROM consultation_lifecycle_events cle
+     LEFT JOIN users u ON u.id = cle.actor_id
+     WHERE cle.consultation_id = ?
+     ORDER BY cle.created_at ASC, cle.id ASC`,
+    [consultationId]
+  );
+
+  return rows.map((r) => ({
+    id: Number(r.id),
+    consultation_id: Number(r.consultation_id),
+    visit_id: Number(r.visit_id),
+    event_type: r.event_type,
+    previous_status: r.previous_status,
+    new_status: r.new_status,
+    actor_id: r.actor_id ? Number(r.actor_id) : null,
+    actor_name: r.actor_name || 'System Scheduler',
+    reason: r.reason,
+    deadline_at: r.deadline_at || null,
+    created_at: r.created_at,
+  }));
+}
+
 module.exports = {
   DISCHARGE_STATUSES,
   CONSULTATION_STATUSES,
@@ -2450,6 +2763,8 @@ module.exports = {
   updateConsultation,
   finalizeConsultation,
   amendConsultation,
+  reopenExpiredConsultation,
+  getConsultationLifecycle,
   addDiagnosisToConsultation,
   updateConsultationDiagnosis,
   removeDiagnosisFromConsultation,

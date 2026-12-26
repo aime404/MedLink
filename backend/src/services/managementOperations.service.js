@@ -18,6 +18,7 @@ function validateAndNormalizeFilters({
   to = null,
   granularity = 'daily',
   facilityId = null,
+  facilityIds = null,
   departmentId = null,
   allowedDepartmentIds = null,
 } = {}) {
@@ -37,6 +38,7 @@ function validateAndNormalizeFilters({
     throw new AppError(400, 'granularity must be one of daily, weekly, monthly.', 'VALIDATION_ERROR');
   }
   const cleanFacilityId = parsePositiveIntFilter(facilityId, 'facility_id');
+  const cleanFacilityIds = Array.isArray(facilityIds) ? facilityIds.map(Number) : (cleanFacilityId ? [cleanFacilityId] : null);
   const cleanDepartmentId = parsePositiveIntFilter(departmentId, 'department_id');
 
   let effectiveDepartmentIds = null;
@@ -58,12 +60,13 @@ function validateAndNormalizeFilters({
     to: cleanTo,
     granularity: cleanGranularity,
     facilityId: cleanFacilityId,
+    facilityIds: cleanFacilityIds,
     departmentId: cleanDepartmentId,
     departmentIds: effectiveDepartmentIds,
   };
 }
 
-function buildWhere({ from, to, facilityId, departmentIds }, { dateCol, facilityCol = null, deptCol = null } = {}) {
+function buildWhere({ from, to, facilityId, facilityIds = null, departmentIds }, { dateCol, facilityCol = null, deptCol = null } = {}) {
   const clauses = ['1=1'];
   const params = [];
   if (from && dateCol) {
@@ -74,7 +77,14 @@ function buildWhere({ from, to, facilityId, departmentIds }, { dateCol, facility
     clauses.push(`DATE(${dateCol}) <= ?`);
     params.push(to);
   }
-  if (facilityId && facilityCol) {
+  if (Array.isArray(facilityIds) && facilityCol) {
+    if (facilityIds.length === 0) {
+      clauses.push('1=0');
+    } else {
+      clauses.push(`${facilityCol} IN (${facilityIds.map(() => '?').join(', ')})`);
+      params.push(...facilityIds);
+    }
+  } else if (facilityId && facilityCol) {
     clauses.push(`${facilityCol} = ?`);
     params.push(facilityId);
   }
@@ -108,13 +118,21 @@ function durationMetric(row, avgKey, countKey) {
 }
 
 async function getUserAssignedDepartments(userId) {
-  const [rows] = await pool.execute(
+  const [saRows] = await pool.execute(
     `SELECT DISTINCT department_id
      FROM staff_assignments
      WHERE user_id = ? AND is_active = 1 AND department_id IS NOT NULL`,
     [userId]
   );
-  return rows.map((r) => Number(r.department_id));
+  const [urRows] = await pool.execute(
+    `SELECT DISTINCT department_id
+     FROM user_roles
+     WHERE user_id = ? AND is_active = 1 AND department_id IS NOT NULL
+       AND (starts_at IS NULL OR starts_at <= NOW())
+       AND (expires_at IS NULL OR expires_at > NOW())`,
+    [userId]
+  );
+  return Array.from(new Set([...saRows, ...urRows].map((r) => Number(r.department_id)).filter((id) => id > 0)));
 }
 
 async function getManagementOverview(rawFilters = {}) {

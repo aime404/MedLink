@@ -1,5 +1,7 @@
 const { AppError } = require('../middleware/error.middleware');
 const managementOpsService = require('../services/managementOperations.service');
+const { resolveReportFacilityScope, getUserRoleNames } = require('../services/reportScope.service');
+const { logSensitiveReportEvent, extractRequestMeta } = require('../services/audit.service');
 
 const HOSPITAL_WIDE_ROLES = new Set([
   'admin',
@@ -54,6 +56,8 @@ async function resolveScopeAndAuthorize(req, endpointKind) {
     }
   }
 
+  const scope = resolveReportFacilityScope(req.user, ['reports.view', 'hmis.view', 'hmis.export'], req.query.facility_id);
+
   let allowedDepartmentIds = null;
   if (!isHospitalWide && isDeptHead) {
     allowedDepartmentIds = await managementOpsService.getUserAssignedDepartments(req.user.id);
@@ -63,7 +67,8 @@ async function resolveScopeAndAuthorize(req, endpointKind) {
     from: req.query.from || null,
     to: req.query.to || null,
     granularity: req.query.granularity || 'daily',
-    facilityId: req.query.facility_id || null,
+    facilityId: scope.effectiveFacilityId,
+    facilityIds: scope.effectiveFacilityIds,
     departmentId: req.query.department_id || null,
     allowedDepartmentIds,
   };
@@ -117,6 +122,18 @@ async function exportReport(req, res, next) {
       throw new AppError(400, 'format must be csv or json.', 'VALIDATION_ERROR');
     }
     const result = await managementOpsService.exportOperationalSummary(filters);
+    await logSensitiveReportEvent({
+      userId: req.user.id,
+      roles: getUserRoleNames(req.user),
+      action: 'export',
+      reportType: 'management_operations_export',
+      tableName: 'operational_reports',
+      facilityScope: filters.facilityIds || 'org_wide',
+      departmentScope: filters.allowedDepartmentIds || filters.departmentId || 'all',
+      filters: { from: filters.from, to: filters.to, facility_id: req.query.facility_id || null, department_id: filters.departmentId },
+      format,
+      requestMeta: extractRequestMeta(req),
+    });
     if (format === 'json') {
       return res.json({ success: true, data: result });
     }

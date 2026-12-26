@@ -44,6 +44,8 @@ const CANONICAL_PERMISSIONS = [
   { id: 43, permission_code: 'finance.invoices.create', permission_name: 'Create Invoices', module_name: 'Finance' },
   { id: 44, permission_code: 'finance.payments.collect', permission_name: 'Collect Payments', module_name: 'Finance' },
   { id: 45, permission_code: 'finance.approve', permission_name: 'Approve Financial Adjustments & Reversals', module_name: 'Finance' },
+  { id: 70, permission_code: 'finance.payments.approve', permission_name: 'Verify & Approve Payments', module_name: 'Finance' },
+  { id: 71, permission_code: 'finance.cashier_shifts.exceptional_signoff', permission_name: 'Exceptional Cashier Shift Sign-Off', module_name: 'Finance' },
   { id: 46, permission_code: 'finance.export', permission_name: 'Export Financial Data', module_name: 'Finance' },
   { id: 47, permission_code: 'insurance.view', permission_name: 'View Insurance & Claims', module_name: 'Insurance' },
   { id: 48, permission_code: 'insurance.claims.manage', permission_name: 'Manage Insurance Claims & Policies', module_name: 'Insurance' },
@@ -5042,7 +5044,7 @@ function createMockDatabase() {
     }
     if (sql.startsWith('INSERT INTO invoices (')) {
       const id = targetState.nextIds.invoices++;
-      const issued = sql.includes('NOW(), ?, ?, NULL)');
+      const issued = sql.includes('NOW(), ?, ?,');
       targetState.invoices.push({
         id,
         invoice_no: params[0],
@@ -5220,8 +5222,20 @@ function createMockDatabase() {
         paid_insurance: rec.filter((p) => p.method === 'insurance' || p.payment_type === 'insurance').reduce((s, p) => s + signed(p), 0),
       }]];
     }
+    if (sql.includes('AS pending_patient') && sql.includes('FROM payments')) {
+      const pend = targetState.payments.filter(
+        (p) => p.invoice_id === Number(params[0]) && p.status === 'recorded' && p.approval_status === 'pending_approval'
+      );
+      return [[{
+        pending_patient: pend.filter((p) => p.method !== 'insurance' && p.payment_type !== 'insurance').reduce((s, p) => s + Number(p.amount || 0), 0),
+        pending_insurance: pend.filter((p) => p.method === 'insurance' || p.payment_type === 'insurance').reduce((s, p) => s + Number(p.amount || 0), 0),
+        pending_total: pend.reduce((s, p) => s + Number(p.amount || 0), 0),
+      }]];
+    }
     if (sql.includes('AS paid_net') && sql.includes('FROM payments WHERE invoice_id = ?')) {
-      const rec = targetState.payments.filter((p) => p.invoice_id === Number(params[0]) && p.status !== 'reversed');
+      const rec = targetState.payments.filter(
+        (p) => p.invoice_id === Number(params[0]) && p.status !== 'reversed' && (p.approval_status || 'approved') === 'approved'
+      );
       return [[{ paid_net: rec.reduce((s, p) => s + (p.payment_direction === 'outflow' ? -Number(p.amount || 0) : Number(p.amount || 0)), 0) }]];
     }
     if (sql.includes('AS net_paid FROM payments WHERE invoice_id = ?')) {
@@ -5229,7 +5243,9 @@ function createMockDatabase() {
       return [[{ net_paid: rec.reduce((s, p) => s + (p.payment_direction === 'outflow' ? -Number(p.amount || 0) : Number(p.amount || 0)), 0) }]];
     }
     if (sql.includes('AS paid_total FROM payments WHERE invoice_id = ?')) {
-      const rec = targetState.payments.filter((p) => p.invoice_id === Number(params[0]) && p.status !== 'reversed');
+      const rec = targetState.payments.filter(
+        (p) => p.invoice_id === Number(params[0]) && p.status !== 'reversed' && (p.approval_status || 'approved') === 'approved'
+      );
       return [[{ paid_total: rec.reduce((s, p) => s + (p.payment_direction === 'outflow' ? -Number(p.amount || 0) : Number(p.amount || 0)), 0) }]];
     }
     if (sql.includes('AS already_refunded') && sql.includes('FROM payments WHERE refunded_payment_id = ?')) {
@@ -5323,6 +5339,14 @@ function createMockDatabase() {
         received_by: Number(params[10]),
         receipt_no: params[11],
         status: 'recorded',
+        approval_status: 'pending_approval',
+        approved_by: null,
+        approved_at: null,
+        rejected_by: null,
+        rejected_at: null,
+        rejection_reason: null,
+        gl_journal_entry_id: null,
+        cash_resolution_status: 'not_applicable',
         paid_at: new Date().toISOString(),
         reversed_by: null,
         reversed_at: null,
@@ -5332,6 +5356,123 @@ function createMockDatabase() {
     }
     if (sql.includes('SELECT * FROM payments WHERE id = ? FOR UPDATE')) {
       return [targetState.payments.filter((p) => p.id === Number(params[0]))];
+    }
+    if (sql.startsWith("UPDATE payments SET approval_status = 'approved'")) {
+      const p = targetState.payments.find((x) => x.id === Number(params[2]));
+      if (p) {
+        p.approval_status = 'approved';
+        p.approved_by = Number(params[0]);
+        p.approved_at = new Date().toISOString();
+        if (params[1]) p.notes = params[1];
+      }
+      return [{ affectedRows: p ? 1 : 0 }];
+    }
+    if (sql.startsWith("UPDATE payments SET approval_status = 'rejected'")) {
+      const p = targetState.payments.find((x) => x.id === Number(params[3]));
+      if (p) {
+        p.approval_status = 'rejected';
+        p.rejected_by = Number(params[0]);
+        p.rejected_at = new Date().toISOString();
+        p.rejection_reason = params[1];
+        p.cash_resolution_status = params[2];
+      }
+      return [{ affectedRows: p ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE payments SET gl_journal_entry_id = ? WHERE id = ?')) {
+      const p = targetState.payments.find((x) => x.id === Number(params[1]));
+      if (p) p.gl_journal_entry_id = Number(params[0]);
+      return [{ affectedRows: p ? 1 : 0 }];
+    }
+    if (sql.includes('SELECT id FROM patients WHERE id = ? LIMIT 1')) {
+      return [targetState.patients.filter((p) => p.id === Number(params[0])).map((p) => ({ id: p.id }))];
+    }
+    if (sql.includes('SELECT id, patient_id FROM invoices WHERE id = ? LIMIT 1')) {
+      return [targetState.invoices.filter((i) => i.id === Number(params[0])).map((i) => ({ id: i.id, patient_id: i.patient_id }))];
+    }
+    if (sql.startsWith("UPDATE patient_deposits SET approval_status = 'approved'")) {
+      const dep = targetState.patient_deposits.find((d) => d.id === Number(params[2]));
+      if (dep) {
+        dep.approval_status = 'approved';
+        dep.approved_by = Number(params[0]);
+        dep.approved_at = new Date().toISOString();
+      }
+      return [{ affectedRows: dep ? 1 : 0 }];
+    }
+    if (sql.includes('FROM invoice_item_payment_allocations')) {
+      return [[]];
+    }
+    if (sql.startsWith('INSERT INTO invoice_item_payment_allocations') || sql.startsWith('UPDATE invoice_item_payment_allocations')) {
+      return [{ affectedRows: 1, insertId: 1 }];
+    }
+    if (sql.includes('FROM user_roles ur') && sql.includes('payment_approval_limits')) {
+      const uid = Number(params[0]);
+      const uRoles = targetState.user_roles
+        .filter((ur) => Number(ur.user_id) === uid)
+        .map((ur) => targetState.roles.find((r) => r.id === ur.role_id))
+        .filter(Boolean);
+      return [uRoles.map((r) => ({ id: r.id, name: r.name, max_approval_amount: null, is_unlimited: r.name === 'director_of_finance' ? 1 : 0 }))];
+    }
+    if (sql.includes('FROM payment_approval_limits')) {
+      return [[]];
+    }
+    if (sql.startsWith('SELECT id, patient_id FROM visits WHERE id = ?')) {
+      const v = (targetState.visits || []).find((x) => Number(x.id) === Number(params[0]));
+      return [v ? [{ id: v.id, patient_id: v.patient_id }] : []];
+    }
+    if (sql.startsWith('INSERT INTO hospital_payment_arrangements')) {
+      targetState.paymentArrangements = targetState.paymentArrangements || [];
+      const id = targetState.paymentArrangements.length + 1;
+      targetState.paymentArrangements.push({
+        id,
+        arrangement_no: params[0],
+        patient_id: Number(params[1]),
+        visit_id: params[2] ? Number(params[2]) : null,
+        admission_id: params[3] ? Number(params[3]) : null,
+        invoice_id: params[4] ? Number(params[4]) : null,
+        arrangement_type: params[5],
+        scope_type: params[6],
+        max_arrangement_amount: Number(params[7]),
+        utilized_amount: 0,
+        minimum_upfront_percent: Number(params[8]),
+        minimum_upfront_amount: Number(params[9]),
+        reason: params[10],
+        conditions_notes: params[11],
+        allow_all_services: Number(params[12] || 0),
+        allowed_service_categories: params[13] || null,
+        is_discharge_scope: Number(params[14] || 0),
+        status: 'pending',
+        requested_by: Number(params[15]),
+        valid_from: new Date().toISOString(),
+        valid_until: params[16] || null,
+      });
+      return [{ insertId: id }];
+    }
+    if (sql.includes('UPDATE hospital_payment_arrangements') && sql.includes("status = 'approved'")) {
+      const arr = (targetState.paymentArrangements || []).find((a) => a.id === Number(params[2]));
+      if (arr) {
+        arr.status = 'approved';
+        arr.approved_by = Number(params[0]);
+        arr.approved_at = new Date().toISOString();
+      }
+      return [{ affectedRows: arr ? 1 : 0 }];
+    }
+    if (sql.startsWith('UPDATE invoices SET payment_arrangement_id = ?')) {
+      const inv = targetState.invoices.find((i) => i.id === Number(params[1]));
+      if (inv) inv.payment_arrangement_id = Number(params[0]);
+      return [{ affectedRows: inv ? 1 : 0 }];
+    }
+    if (sql.includes('FROM payment_arrangement_usages')) {
+      return [[]];
+    }
+    if (sql.includes('FROM hospital_payment_arrangements')) {
+      const list = targetState.paymentArrangements || [];
+      if (sql.includes('WHERE id = ?')) {
+        return [list.filter((a) => a.id === Number(params[0]))];
+      }
+      if (sql.includes('WHERE hpa.patient_id = ?')) {
+        return [list.filter((a) => a.patient_id === Number(params[0]))];
+      }
+      return [list];
     }
     if (sql.startsWith('UPDATE payments SET shift_id = ? WHERE id = ?')) {
       const p = targetState.payments.find((x) => x.id === Number(params[1]));
@@ -6028,14 +6169,27 @@ function createMockDatabase() {
     if (sql.includes('SELECT * FROM cashier_shifts WHERE id = ? FOR UPDATE')) {
       return [targetState.cashier_shifts.filter((s) => s.id === Number(params[0]))];
     }
+    if (sql.includes("cash_resolution_status = 'under_investigation'")) {
+      const cnt = targetState.payments.filter(
+        (p) => Number(p.shift_id) === Number(params[0]) && p.cash_resolution_status === 'under_investigation'
+      ).length;
+      return [[{ cnt }]];
+    }
     if (sql.startsWith('UPDATE cashier_shifts SET total_cash_in = ?, total_other_in = ?')) {
-      const s = targetState.cashier_shifts.find((x) => x.id === Number(params[5]));
+      const s = targetState.cashier_shifts.find((x) => x.id === Number(params[params.length - 1]));
       if (s) {
         s.total_cash_in = Number(params[0]);
         s.total_other_in = Number(params[1]);
         s.total_refunds = Number(params[2]);
         s.total_reversals = Number(params[3]);
         s.expected_cash_closing = Number(params[4]);
+        if (params.length > 6) {
+          s.total_pending_approval = Number(params[5]);
+          s.total_approved = Number(params[6]);
+          s.total_rejected = Number(params[7]);
+          s.total_rejected_held = Number(params[8]);
+          s.total_rejected_returned = Number(params[9]);
+        }
       }
       return [{ affectedRows: s ? 1 : 0 }];
     }
@@ -6436,7 +6590,7 @@ function createMockDatabase() {
       return [{ affectedRows: s ? 1 : 0 }];
     }
     if (sql.startsWith("UPDATE cashier_shifts SET status = 'reviewed'")) {
-      const s = targetState.cashier_shifts.find((x) => x.id === Number(params[2]));
+      const s = targetState.cashier_shifts.find((x) => x.id === Number(params[params.length - 1]));
       if (s) {
         s.status = 'reviewed';
         s.reviewed_by = Number(params[0]);
@@ -6702,11 +6856,24 @@ function createMockDatabase() {
       for (const p of targetState.payments) {
         if (!ids.includes(Number(p.invoice_id))) continue;
         if ((p.status || 'recorded') !== 'recorded') continue;
+        if ((p.approval_status || 'approved') !== 'approved') continue;
         if (p.method === 'insurance' || p.payment_type === 'insurance') continue;
         const dir = p.payment_direction === 'outflow' ? -1 : 1;
         map.set(Number(p.invoice_id), (map.get(Number(p.invoice_id)) || 0) + dir * Number(p.amount || 0));
       }
       return [[...map.entries()].map(([invoice_id, pat_paid]) => ({ invoice_id, pat_paid }))];
+    }
+    if (sql.includes('AS pend_cnt FROM payments p LEFT JOIN invoice_item_payment_allocations')) {
+      const invIds = params.slice(0, params.length / 2).map(Number);
+      const pendCnt = targetState.payments.filter(
+        (p) =>
+          invIds.includes(Number(p.invoice_id)) &&
+          (p.status || 'recorded') === 'recorded' &&
+          p.approval_status === 'pending_approval' &&
+          p.method !== 'insurance' &&
+          p.payment_type !== 'insurance'
+      ).length;
+      return [[{ pend_cnt: pendCnt }]];
     }
     if (sql.includes('dr.unit_price AS catalog_unit_price FROM prescriptions pr INNER JOIN drugs dr')) {
       const rx = targetState.prescriptions.find((x) => x.id === Number(params[0]));
@@ -7413,7 +7580,7 @@ function createMockDatabase() {
         .reduce((s, i) => s + Number(i.patient_amount || 0), 0);
       return [[{ pat_resp: patResp }]];
     }
-    if (sql.includes('AS paid_pat FROM payments p JOIN invoices i')) {
+    if (sql.includes('AS paid_pat FROM payments p JOIN invoices i') || sql.includes('AS paid_amt FROM payments p JOIN invoices i')) {
       const vid = Number(params[0]);
       const paidPat = targetState.payments
         .filter((p) => {
@@ -7421,7 +7588,7 @@ function createMockDatabase() {
           return inv && inv.visit_id === vid && (p.status || 'recorded') === 'recorded' && ['patient', 'sponsor'].includes(p.payment_type || 'patient') && p.method !== 'insurance';
         })
         .reduce((s, p) => s + (p.payment_direction === 'outflow' ? -Number(p.amount || 0) : Number(p.amount || 0)), 0);
-      return [[{ paid_pat: paidPat }]];
+      return [[{ paid_pat: paidPat, paid_amt: paidPat }]];
     }
     if (sql.includes('SELECT COALESCE(SUM(gross_amount), 0) AS unbilled FROM billing_events')) {
       const vid = Number(params[0]);

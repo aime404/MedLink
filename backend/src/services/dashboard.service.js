@@ -52,8 +52,18 @@ function getTodayIsoDate() {
  *  3. Outstanding balances on period invoices as of as_of_date (per-invoice pre-aggregated payments)
  *  4. Total outstanding receivables across all invoices as of as_of_date (per-invoice pre-aggregated payments)
  */
-async function getRevenueAnalytics({ from = null, to = null, method = null } = {}) {
+async function getRevenueAnalytics({ from = null, to = null, method = null, facilityIds = null } = {}) {
   const asOfDate = to || getTodayIsoDate();
+  const hasFacFilter = Array.isArray(facilityIds);
+  const facIds = hasFacFilter ? facilityIds.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
+  const invFacClause = hasFacFilter
+    ? (facIds.length ? `i.facility_id IN (${facIds.map(() => '?').join(',')})` : '1=0')
+    : null;
+  const payFacClause = hasFacFilter
+    ? (facIds.length
+      ? `COALESCE(p.facility_id, (SELECT i2.facility_id FROM invoices i2 WHERE i2.id = p.invoice_id LIMIT 1)) IN (${facIds.map(() => '?').join(',')})`
+      : '1=0')
+    : null;
 
   // 1. Period Invoicing (invoices.created_at — NEVER joined to payments)
   const invConditions = ["i.status NOT IN ('draft', 'cancelled')"];
@@ -65,6 +75,10 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
   if (to) {
     invConditions.push('DATE(i.created_at) <= ?');
     invParams.push(to);
+  }
+  if (invFacClause) {
+    invConditions.push(invFacClause);
+    invParams.push(...facIds);
   }
   const invWhere = invConditions.length > 0 ? `WHERE ${invConditions.join(' AND ')}` : '';
 
@@ -106,7 +120,7 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
   }
 
   // 2. Period Collections (payments.paid_at — separate query)
-  const payConditions = ["p.status = 'recorded'"];
+  const payConditions = ["p.status = 'recorded'", "COALESCE(p.approval_status, 'approved') = 'approved'"];
   const payParams = [];
   if (from) {
     payConditions.push('DATE(p.paid_at) >= ?');
@@ -119,6 +133,10 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
   if (method) {
     payConditions.push('p.method = ?');
     payParams.push(method);
+  }
+  if (payFacClause) {
+    payConditions.push(payFacClause);
+    payParams.push(...facIds);
   }
   const payWhere = payConditions.length > 0 ? `WHERE ${payConditions.join(' AND ')}` : '';
 
@@ -162,6 +180,10 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
     periodOutConditions.push('DATE(i.created_at) >= ?');
     periodOutParams.push(from);
   }
+  if (invFacClause) {
+    periodOutConditions.push(invFacClause);
+    periodOutParams.push(...facIds);
+  }
 
   const [[periodOutRow]] = await pool.execute(
     `SELECT
@@ -183,7 +205,7 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
          SUM(CASE WHEN method <> 'insurance' THEN amount ELSE 0 END) AS paid_patient,
          SUM(CASE WHEN method = 'insurance' THEN amount ELSE 0 END) AS paid_insurance
        FROM payments
-       WHERE DATE(paid_at) <= ? AND status = 'recorded'
+       WHERE DATE(paid_at) <= ? AND status = 'recorded' AND COALESCE(approval_status, 'approved') = 'approved'
        GROUP BY invoice_id
      ) p ON p.invoice_id = i.id
      WHERE ${periodOutConditions.join(' AND ')}`,
@@ -223,11 +245,11 @@ async function getRevenueAnalytics({ from = null, to = null, method = null } = {
          SUM(CASE WHEN method <> 'insurance' THEN amount ELSE 0 END) AS paid_patient,
          SUM(CASE WHEN method = 'insurance' THEN amount ELSE 0 END) AS paid_insurance
        FROM payments
-       WHERE DATE(paid_at) <= ? AND status = 'recorded'
+       WHERE DATE(paid_at) <= ? AND status = 'recorded' AND COALESCE(approval_status, 'approved') = 'approved'
        GROUP BY invoice_id
      ) p ON p.invoice_id = i.id
-     WHERE DATE(i.created_at) <= ? AND i.status NOT IN ('draft', 'cancelled')`,
-    [asOfDate, asOfDate]
+     WHERE DATE(i.created_at) <= ? AND i.status NOT IN ('draft', 'cancelled')${invFacClause ? ` AND ${invFacClause}` : ''}`,
+    invFacClause ? [asOfDate, asOfDate, ...facIds] : [asOfDate, asOfDate]
   );
 
   // 5. Daily trends (invoicing & collections separately — zero join multiplication)

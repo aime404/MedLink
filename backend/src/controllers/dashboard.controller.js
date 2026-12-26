@@ -5,6 +5,8 @@ const {
   validateDateRange,
 } = require('../utils/validation');
 const dashboardService = require('../services/dashboard.service');
+const { resolveReportFacilityScope, getUserRoleNames } = require('../services/reportScope.service');
+const { logSensitiveReportEvent, extractRequestMeta } = require('../services/audit.service');
 
 async function getOverview(req, res, next) {
   try {
@@ -90,6 +92,11 @@ async function getAppointments(req, res, next) {
 
 async function getRevenue(req, res, next) {
   try {
+    const scope = resolveReportFacilityScope(
+      req.user,
+      ['finance.reports.view', 'finance.approve', 'billing.manage'],
+      req.query.facility_id
+    );
     const dateRange = validateDateRange(req.query.from, req.query.to);
     if (!dateRange.valid) {
       throw new AppError(400, dateRange.message, 'VALIDATION_ERROR');
@@ -107,10 +114,26 @@ async function getRevenue(req, res, next) {
       }
     }
 
+    await logSensitiveReportEvent({
+      userId: req.user.id,
+      roles: getUserRoleNames(req.user),
+      action: 'view',
+      reportType: 'dashboard_revenue_analytics',
+      facilityScope: scope.effectiveFacilityIds || 'org_wide',
+      filters: {
+        from: dateRange.from,
+        to: dateRange.to,
+        method,
+        facility_id: req.query.facility_id || null,
+      },
+      requestMeta: extractRequestMeta(req),
+    });
+
     const data = await dashboardService.getRevenueAnalytics({
       from: dateRange.from,
       to: dateRange.to,
       method,
+      facilityIds: scope.effectiveFacilityIds,
     });
 
     return res.status(200).json({

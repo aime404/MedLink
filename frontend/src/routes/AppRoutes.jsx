@@ -40,6 +40,13 @@ const AdmissionsPage = lazy(() => import('../pages/AdmissionsPage'));
 const ClinicalOperationsPage = lazy(() => import('../pages/ClinicalOperationsPage'));
 const OperationsReportsPage = lazy(() => import('../pages/OperationsReportsPage'));
 const FacilityConfigPage = lazy(() => import('../pages/FacilityConfigPage'));
+const HrPayrollPage = lazy(() => import('../pages/HrPayrollPage'));
+const ProcurementPage = lazy(() => import('../pages/ProcurementPage'));
+const Stage5cDashboardsPage = lazy(() => import('../pages/Stage5cDashboardsPage'));
+const Stage5dWorkforcePage = lazy(() => import('../pages/Stage5dWorkforcePage'));
+const Stage5eHospitalOpsPage = lazy(() => import('../pages/Stage5eHospitalOpsPage'));
+const Stage5fNotificationsPage = lazy(() => import('../pages/Stage5fNotificationsPage'));
+const PatientPortalPage = lazy(() => import('../pages/PatientPortalPage'));
 
 function PageFallback({ fullScreen = false }) {
   return (
@@ -300,7 +307,7 @@ export default function AppRoutes() {
         <Route
           path="/reconciliation"
           element={
-            <ProtectedRoute anyPermissions={['reports.view', 'finance.approve', 'billing.manage']}>
+            <ProtectedRoute anyPermissions={['finance.reports.view', 'finance.approve', 'billing.manage']}>
               <Suspense fallback={<PageFallback />}>
                 <FinancialReconciliationPage />
               </Suspense>
@@ -310,7 +317,7 @@ export default function AppRoutes() {
         <Route
           path="/finance-accounting"
           element={
-            <ProtectedRoute anyPermissions={['finance.invoices.view', 'finance.expenses.manage', 'finance.approve', 'reports.view']}>
+            <ProtectedRoute anyPermissions={['finance.invoices.view', 'finance.expenses.manage', 'finance.approve', 'finance.reports.view']}>
               <Suspense fallback={<PageFallback />}>
                 <FinanceAccountingPage />
               </Suspense>
@@ -342,7 +349,7 @@ export default function AppRoutes() {
         <Route
           path="/admin/finance"
           element={
-            <ProtectedRoute anyPermissions={['reports.view', 'finance.approve', 'billing.manage', 'finance.payments.collect']}>
+            <ProtectedRoute anyPermissions={['finance.reports.view', 'finance.approve', 'billing.manage', 'finance.payments.collect']}>
               <Suspense fallback={<PageFallback />}>
                 <FinancialOverviewPage />
               </Suspense>
@@ -465,6 +472,76 @@ export default function AppRoutes() {
             <ProtectedRoute anyPermissions={['facility.manage', 'admissions.manage', 'pharmacy.stock.manage']}>
               <Suspense fallback={<PageFallback />}>
                 <FacilityConfigPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/hr-payroll"
+          element={
+            <ProtectedRoute anyPermissions={['hr.staff.view', 'hr.staff.manage', 'hr.self.view', 'payroll.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <HrPayrollPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/operations-analytics"
+          element={
+            <ProtectedRoute anyPermissions={['hr.staff.view', 'payroll.view', 'procurement.view', 'finance.view', 'inventory.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <Stage5cDashboardsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/workforce"
+          element={
+            <ProtectedRoute anyPermissions={['hr.shifts.view', 'hr.shifts.manage', 'hr.staff.view', 'hr.self.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <Stage5dWorkforcePage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/hospital-control"
+          element={
+            <ProtectedRoute anyPermissions={['ops.overview.view', 'ops.department.manage', 'ops.alerts.manage']}>
+              <Suspense fallback={<PageFallback />}>
+                <Stage5eHospitalOpsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/notifications"
+          element={
+            <ProtectedRoute>
+              <Suspense fallback={<PageFallback />}>
+                <Stage5fNotificationsPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/patient-portal"
+          element={
+            <ProtectedRoute anyPermissions={['portal.self.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <PatientPortalPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/procurement"
+          element={
+            <ProtectedRoute anyPermissions={['procurement.view', 'procurement.create', 'procurement.approve', 'procurement.receive']}>
+              <Suspense fallback={<PageFallback />}>
+                <ProcurementPage />
               </Suspense>
             </ProtectedRoute>
           }

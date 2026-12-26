@@ -20,11 +20,11 @@ router.get(
   dashboardController.getAppointments
 );
 
-// Revenue & financial analytics (BOTH reports.view AND billing.manage required)
+// Revenue & financial analytics (requires finance.reports.view, finance.approve, or billing.manage)
 router.get(
   '/revenue',
   authenticateUser,
-  requirePermission('reports.view', 'billing.manage'),
+  requireAnyPermission('finance.reports.view', 'finance.approve', 'billing.manage'),
   dashboardController.getRevenue
 );
 

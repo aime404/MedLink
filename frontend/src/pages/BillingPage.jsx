@@ -14,6 +14,7 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { hasAnyPermission, hasPermission } from '../utils/permissions';
 import RefundRequestsPanel from '../components/billing/RefundRequestsPanel';
+import PaymentAuthorizationQueuePanel from '../components/billing/PaymentAuthorizationQueuePanel';
 import {
   autoGenerateVisitInvoice,
   createInvoice,
@@ -433,6 +434,15 @@ export default function BillingPage() {
             >
               Refund Requests
             </button>
+            <button
+              type="button"
+              onClick={() => setTab('authorization')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold ${
+                tab === 'authorization' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              Payment Authorization
+            </button>
           </div>
         </div>
 
@@ -524,12 +534,14 @@ export default function BillingPage() {
           canReviewShifts={hasAnyPermission(user, ['finance.approve', 'billing.manage'])}
           onFeedback={setFeedback}
         />
+      ) : tab === 'authorization' ? (
+        <PaymentAuthorizationQueuePanel onChanged={loadData} />
       ) : tab === 'refunds' ? (
         <RefundRequestsPanel />
       ) : tab === 'inpatient' ? (
         <InpatientBedsPanel
           canManageTariffs={canManageTariffs}
-          canApproveClearance={hasAnyPermission(user, ['billing.clearance.approve', 'finance.approve', 'billing.manage'])}
+          canApproveClearance={hasAnyPermission(user, ['billing.clearance.approve', 'finance.payments.approve'])}
           onFeedback={setFeedback}
         />
       ) : loading ? (
