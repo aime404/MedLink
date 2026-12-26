@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import * as portalSvc from '../services/patientPortalService';
+import LiveKitTelehealthRoom from '../components/telehealth/LiveKitTelehealthRoom';
 
 export default function PatientPortalPage() {
   const [data, setData] = useState(null);
@@ -9,6 +10,9 @@ export default function PatientPortalPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
+  const [virtualRooms, setVirtualRooms] = useState([]);
+  const [joinNotice, setJoinNotice] = useState('');
+  const [activeLiveKitRoom, setActiveLiveKitRoom] = useState(null);
   const [options, setOptions] = useState({ facilities: [], departments: [], doctors: [], services: [] });
   const [slotsInfo, setSlotsInfo] = useState({ available: false, reason: null, slots: [] });
   const [slotsLoading, setSlotsLoading] = useState(false);
@@ -17,6 +21,7 @@ export default function PatientPortalPage() {
     department_id: '',
     doctor_id: '',
     service_id: '',
+    consultation_mode: 'in_person',
     appointment_date: '',
     appointment_time: '',
     reason: '',
@@ -29,6 +34,8 @@ export default function PatientPortalPage() {
     try {
       const res = await portalSvc.getPortalDashboard(pid ? { patient_id: pid } : {});
       setData(res);
+      const vRooms = await portalSvc.listPortalVirtualConsultations(pid ? { patient_id: pid } : {}).catch(() => []);
+      setVirtualRooms(vRooms || []);
       try {
         const ipsRes = await portalSvc.getPortalIps(pid ? { patient_id: pid } : {});
         setIpsData(ipsRes);
@@ -95,6 +102,7 @@ export default function PatientPortalPage() {
         department_id: form.department_id ? Number(form.department_id) : undefined,
         doctor_id: form.doctor_id ? Number(form.doctor_id) : undefined,
         service_id: form.service_id ? Number(form.service_id) : undefined,
+        consultation_mode: form.consultation_mode || 'in_person',
         appointment_date: form.appointment_date,
         appointment_time: form.appointment_time,
         reason: form.reason,
@@ -183,6 +191,7 @@ export default function PatientPortalPage() {
           <div className="flex flex-wrap gap-2 border-b pb-2">
             {[
               { id: 'appointments', label: 'Appointments' },
+              { id: 'virtual', label: `Virtual Consultations (${virtualRooms.length})` },
               { id: 'results', label: 'Released Results' },
               { id: 'prescriptions', label: 'Prescriptions' },
               { id: 'invoices', label: 'Invoices' },
@@ -232,6 +241,15 @@ export default function PatientPortalPage() {
                     {(options.doctors || []).map((doc) => (
                       <option key={doc.id} value={doc.id}>{doc.full_name}</option>
                     ))}
+                  </select>
+                  <select
+                    aria-label="Consultation Mode"
+                    value={form.consultation_mode}
+                    onChange={(e) => setForm((f) => ({ ...f, consultation_mode: e.target.value }))}
+                    className="rounded border px-2 py-1.5 text-xs bg-white"
+                  >
+                    <option value="in_person">In-Person Visit</option>
+                    <option value="virtual">Virtual Consultation</option>
                   </select>
                   <select
                     aria-label="Service"
@@ -354,6 +372,121 @@ export default function PatientPortalPage() {
                   </tbody>
                 </table>
               </div>
+            </div>
+          )}
+
+          {tab === 'virtual' && (
+            <div className="space-y-3 rounded-lg border bg-white p-4">
+              <div className="text-xs font-semibold text-slate-700">Upcoming Virtual Consultations</div>
+              {joinNotice && <div className="rounded border border-blue-200 bg-blue-50 p-2 text-xs text-blue-800">{joinNotice}</div>}
+              {activeLiveKitRoom && (
+                <LiveKitTelehealthRoom
+                  room={activeLiveKitRoom}
+                  role="patient"
+                  onRequestToken={portalSvc.requestPortalLiveKitToken}
+                  onListMessages={portalSvc.listPortalRoomMessages}
+                  onSendMessage={portalSvc.sendPortalRoomMessage}
+                  onListDocuments={portalSvc.listPortalRoomDocuments}
+                  onUploadDocument={portalSvc.uploadPortalRoomDocument}
+                  onDownloadDocument={portalSvc.downloadPortalRoomDocument}
+                  onLeave={() => setActiveLiveKitRoom(null)}
+                />
+              )}
+              {virtualRooms.length === 0 ? (
+                <p className="text-xs text-slate-400">No virtual consultations scheduled.</p>
+              ) : (
+                <div className="space-y-2">
+                  {virtualRooms.map((vr) => (
+                    <div key={vr.id} className="rounded border border-slate-200 p-3 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono font-semibold">{vr.appointment_no}</span> · {vr.doctor_name} ({vr.department_name})
+                          <div className="text-slate-500">{vr.appointment_date} {String(vr.appointment_time || '').slice(0, 5)} · {vr.service_name}</div>
+                        </div>
+                        <span className="rounded bg-slate-100 px-2 py-0.5 font-semibold uppercase text-[10px] text-slate-700">
+                          {vr.patient_ui_state}
+                        </span>
+                      </div>
+                      {vr.preparation_instructions && (
+                        <div className="text-slate-600">Preparation: {vr.preparation_instructions}</div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span>Consent: <strong>{vr.consent_status}</strong></span>
+                        <span>Payment: <strong>{vr.payment_cleared ? 'Cleared' : vr.payment_status}</strong></span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {vr.consent_status !== 'consented' && !['completed', 'cancelled', 'expired', 'no_show'].includes(vr.status) && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                setError('');
+                                await portalSvc.recordPortalVirtualConsent(vr.id, { relationship: selectedPatientId ? 'guardian' : 'self' });
+                                setFeedback('Telehealth consent recorded.');
+                                await loadDashboard();
+                              } catch (err) {
+                                setError(err?.response?.data?.error?.message || 'Failed to record consent.');
+                              }
+                            }}
+                            className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white"
+                          >
+                            Give Telehealth Consent
+                          </button>
+                        )}
+                        {vr.consent_status === 'consented' && ['scheduled', 'waiting'].includes(vr.status) && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                setError('');
+                                await portalSvc.withdrawPortalVirtualConsent(vr.id, 'Withdrawn by patient via portal');
+                                setFeedback('Telehealth consent withdrawn.');
+                                await loadDashboard();
+                              } catch (err) {
+                                setError(err?.response?.data?.error?.message || 'Failed to withdraw consent.');
+                              }
+                            }}
+                            className="rounded border border-rose-300 px-2.5 py-1 text-xs text-rose-700"
+                          >
+                            Withdraw Consent
+                          </button>
+                        )}
+                        {vr.patient_ui_state === 'ready_to_wait' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                setError('');
+                                await portalSvc.enterPortalVirtualWaitingRoom(vr.id);
+                                setFeedback('Entered virtual waiting room.');
+                                await loadDashboard();
+                              } catch (err) {
+                                setError(err?.response?.data?.error?.message || 'Cannot enter waiting room.');
+                              }
+                            }}
+                            className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white"
+                          >
+                            Enter Waiting Room
+                          </button>
+                        )}
+                        {['admitted', 'in_progress'].includes(vr.status) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setError('');
+                              setJoinNotice('');
+                              setActiveLiveKitRoom(vr);
+                            }}
+                            className="rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white"
+                          >
+                            Join Consultation
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

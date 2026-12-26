@@ -1,4 +1,5 @@
 const svc = require('../services/patientPortal.service');
+const livekitSvc = require('../services/livekitTelehealth.service');
 const { AppError } = require('../middleware/error.middleware');
 
 function extractRequestMeta(req) {
@@ -83,6 +84,8 @@ async function bookAppointment(req, res, next) {
       departmentId: parsePositiveInt(req.body?.department_id),
       doctorId: parsePositiveInt(req.body?.doctor_id),
       serviceId: parsePositiveInt(req.body?.service_id),
+      consultationMode: req.body?.consultation_mode || 'in_person',
+      preparationInstructions: req.body?.preparation_instructions || null,
       appointmentDate: req.body?.appointment_date,
       appointmentTime: req.body?.appointment_time,
       reason: req.body?.reason,
@@ -160,6 +163,159 @@ async function exportIpsPdf(req, res, next) {
   } catch (err) { return next(err); }
 }
 
+async function listVirtualConsultations(req, res, next) {
+  try {
+    const data = await svc.listPortalVirtualConsultations({
+      userId: req.user.id,
+      requestedPatientId: parsePositiveInt(req.query?.patient_id),
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function recordVirtualConsent(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.recordPortalVirtualConsent({
+      userId: req.user.id,
+      roomId,
+      consentVersion: req.body?.consent_version,
+      consentText: req.body?.consent_text,
+      relationship: req.body?.relationship || 'self',
+      consentedByName: req.body?.consented_by_name || null,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(201).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function withdrawVirtualConsent(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.withdrawPortalVirtualConsent({
+      userId: req.user.id,
+      roomId,
+      reason: req.body?.reason,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function enterVirtualWaitingRoom(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.enterPortalVirtualWaitingRoom({
+      userId: req.user.id,
+      roomId,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function requestVirtualJoinToken(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.requestPortalVirtualJoinToken({
+      userId: req.user.id,
+      roomId,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function getLiveKitStatus(req, res) {
+  return res.status(200).json({ success: true, data: livekitSvc.getLiveKitPublicStatus() });
+}
+
+async function requestLiveKitToken(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.issuePortalLiveKitToken({
+      userId: req.user.id,
+      roomId,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function listRoomMessages(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.listPortalRoomMessages({ userId: req.user.id, roomId });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function sendRoomMessage(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.sendPortalRoomMessage({
+      userId: req.user.id,
+      roomId,
+      messageText: req.body?.message_text,
+      clientMessageId: req.body?.client_message_id || null,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(201).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function listRoomDocuments(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.listPortalRoomDocuments({ userId: req.user.id, roomId });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function uploadRoomDocument(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    if (!roomId) throw new AppError(400, 'Invalid virtual consultation room ID.', 'VALIDATION_ERROR');
+    const data = await svc.uploadPortalRoomDocument({
+      userId: req.user.id,
+      roomId,
+      docType: req.body?.doc_type || 'clinical_attachment',
+      title: req.body?.title,
+      description: req.body?.description || null,
+      originalFilename: req.body?.original_filename,
+      contentBase64: req.body?.content_base64,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(201).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function downloadRoomDocument(req, res, next) {
+  try {
+    const roomId = parsePositiveInt(req.params.roomId);
+    const documentId = parsePositiveInt(req.params.documentId);
+    if (!roomId || !documentId) throw new AppError(400, 'Invalid room or document ID.', 'VALIDATION_ERROR');
+    const { doc, buffer } = await svc.downloadPortalRoomDocument({
+      userId: req.user.id,
+      roomId,
+      documentId,
+      requestMeta: extractRequestMeta(req),
+    });
+    res.setHeader('Content-Type', doc.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${doc.original_filename || `document-${doc.id}`}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(200).send(buffer);
+  } catch (err) { return next(err); }
+}
+
 module.exports = {
   activateAccount,
   setAccountStatus,
@@ -169,6 +325,18 @@ module.exports = {
   bookAppointment,
   rescheduleAppointment,
   cancelAppointment,
+  listVirtualConsultations,
+  recordVirtualConsent,
+  withdrawVirtualConsent,
+  enterVirtualWaitingRoom,
+  requestVirtualJoinToken,
+  getLiveKitStatus,
+  requestLiveKitToken,
+  listRoomMessages,
+  sendRoomMessage,
+  listRoomDocuments,
+  uploadRoomDocument,
+  downloadRoomDocument,
   downloadDocument,
   getIps,
   exportIpsPdf,

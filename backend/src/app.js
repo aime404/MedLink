@@ -28,6 +28,7 @@ const ipsRoutes = require('./routes/ips.routes');
 const clinicalAlertsRoutes = require('./routes/clinicalAlerts.routes');
 const recordCorrectionsRoutes = require('./routes/recordCorrections.routes');
 const googleCalendarRoutes = require('./routes/googleCalendar.routes');
+const virtualConsultationsRoutes = require('./routes/virtualConsultations.routes');
 const patientDocumentsRoutes = require('./routes/patientDocuments.routes');
 
 const app = express();
@@ -84,6 +85,7 @@ app.use('/api/ips', ipsRoutes);
 app.use('/api/clinical-alerts', clinicalAlertsRoutes);
 app.use('/api/record-corrections', recordCorrectionsRoutes);
 app.use('/api/calendar/google', googleCalendarRoutes);
+app.use('/api/virtual-consultations', virtualConsultationsRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

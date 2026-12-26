@@ -191,6 +191,14 @@ async function createAppointment(req, res, next) {
       }
     }
 
+    let consultationMode = 'in_person';
+    if (body.consultation_mode !== undefined && body.consultation_mode !== null && body.consultation_mode !== '') {
+      consultationMode = validateEnum(body.consultation_mode, ['in_person', 'virtual']);
+      if (!consultationMode) {
+        throw new AppError(400, 'consultation_mode must be in_person or virtual.', 'VALIDATION_ERROR');
+      }
+    }
+
     const reason =
       body.reason !== undefined && body.reason !== null && String(body.reason).trim() !== ''
         ? sanitizeString(body.reason, { maxLength: 255 })
@@ -212,6 +220,8 @@ async function createAppointment(req, res, next) {
       departmentId,
       doctorId,
       serviceId,
+      consultationMode,
+      preparationInstructions: body.preparation_instructions || null,
       appointmentDate,
       appointmentTime,
       status,

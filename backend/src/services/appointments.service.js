@@ -5,6 +5,7 @@ const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const visitsService = require('./visits.service');
 const { assertDoctorScheduleAndLeaveTx } = require('./appointmentAvailability.service');
+const virtualConsultSvc = require('./virtualConsultation.service');
 
 const APPOINTMENT_STATUSES = [
   'requested',
@@ -574,6 +575,8 @@ async function createAppointment({
   departmentId,
   doctorId = null,
   serviceId = null,
+  consultationMode = 'in_person',
+  preparationInstructions = null,
   appointmentDate,
   appointmentTime = null,
   status = 'scheduled',
@@ -587,6 +590,9 @@ async function createAppointment({
 }) {
   if (Array.isArray(allowedDepartmentIds) && allowedDepartmentIds.length > 0 && !allowedDepartmentIds.includes(Number(departmentId))) {
     throw new AppError(403, 'Cannot create appointment in a department outside your authorized scope.', 'FORBIDDEN');
+  }
+  if (consultationMode === 'virtual' && (!doctorId || !serviceId)) {
+    throw new AppError(400, 'doctor_id and service_id are required for virtual consultations.', 'VALIDATION_ERROR');
   }
   const createdId = await withTransaction(async (conn) => {
     const { patientFacilityId } = await validateAppointmentRefs(conn, {
@@ -667,6 +673,7 @@ async function createAppointment({
           department_id: departmentId,
           doctor_id: doctorId || null,
           service_id: serviceId || null,
+          consultation_mode: consultationMode,
           appointment_date: appointmentDate,
           appointment_time: formatTimeOnly(timeNormalized),
           status,
@@ -677,6 +684,21 @@ async function createAppointment({
       },
       conn
     );
+
+    if (consultationMode === 'virtual') {
+      await conn.execute(`UPDATE appointments SET consultation_mode = 'virtual' WHERE id = ?`, [insertedId]);
+      await virtualConsultSvc.createVirtualRoomForAppointmentTx(conn, {
+        appointmentId: insertedId,
+        patientId,
+        doctorId,
+        departmentId,
+        facilityId: patientFacilityId,
+        serviceId,
+        preparationInstructions,
+        actorId,
+        ipAddress: requestMeta?.ipAddress || null,
+      });
+    }
 
     return insertedId;
   });

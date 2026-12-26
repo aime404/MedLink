@@ -5,6 +5,8 @@ const { generateCode } = require('../utils/money');
 const docSvc = require('./patientDocuments.service');
 const notifSvc = require('./stage5fNotifications.service');
 const availSvc = require('./appointmentAvailability.service');
+const virtualConsultSvc = require('./virtualConsultation.service');
+const livekitSvc = require('./livekitTelehealth.service');
 
 async function resolveAuthorizedPatientScope(userId, requestedPatientId = null) {
   const [ownRows] = await pool.execute(
@@ -346,11 +348,15 @@ async function validatePortalBookingRefsTx(conn, { facilityId, departmentId = nu
   }
 }
 
-async function bookPortalAppointment({ userId, patientId = null, facilityId, departmentId = null, doctorId = null, serviceId = null, appointmentDate, appointmentTime, reason = null, requestMeta = {} }) {
+async function bookPortalAppointment({ userId, patientId = null, facilityId, departmentId = null, doctorId = null, serviceId = null, consultationMode = 'in_person', preparationInstructions = null, appointmentDate, appointmentTime, reason = null, requestMeta = {} }) {
   const scope = await resolveAuthorizedPatientScope(userId, patientId);
   const pid = scope.targetPatientId;
+  const effMode = consultationMode === 'virtual' ? 'virtual' : 'in_person';
   if (!facilityId || !appointmentDate || !appointmentTime) {
     throw new AppError(400, 'facility_id, appointment_date, and appointment_time are required.', 'VALIDATION_ERROR');
+  }
+  if (effMode === 'virtual' && (!departmentId || !doctorId || !serviceId)) {
+    throw new AppError(400, 'Virtual consultation booking requires department_id, doctor_id, and service_id.', 'VALIDATION_ERROR');
   }
   const timeNorm = String(appointmentTime).trim().length === 5 ? `${String(appointmentTime).trim()}:00` : String(appointmentTime).trim();
 
@@ -395,9 +401,9 @@ async function bookPortalAppointment({ userId, patientId = null, facilityId, dep
     try {
       [ins] = await conn.execute(
         `INSERT INTO appointments
-           (appointment_no, patient_id, facility_id, department_id, doctor_id, service_id,
+           (appointment_no, patient_id, facility_id, department_id, doctor_id, service_id, consultation_mode,
             appointment_date, appointment_time, status, reason, booking_source, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, 'patient_portal', ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, 'patient_portal', ?)`,
         [
           apptNo,
           pid,
@@ -405,9 +411,10 @@ async function bookPortalAppointment({ userId, patientId = null, facilityId, dep
           departmentId ? Number(departmentId) : null,
           doctorId ? Number(doctorId) : null,
           serviceId ? Number(serviceId) : null,
+          effMode,
           appointmentDate,
           timeNorm,
-          reason || 'Portal booking',
+          reason || (effMode === 'virtual' ? 'Virtual consultation booking' : 'Portal booking'),
           userId,
         ]
       );
@@ -416,6 +423,20 @@ async function bookPortalAppointment({ userId, patientId = null, facilityId, dep
         throw new AppError(409, 'Selected doctor slot is already booked.', 'SLOT_CONFLICT');
       }
       throw err;
+    }
+
+    if (effMode === 'virtual') {
+      await virtualConsultSvc.createVirtualRoomForAppointmentTx(conn, {
+        appointmentId: ins.insertId,
+        patientId: pid,
+        doctorId: Number(doctorId),
+        departmentId: Number(departmentId),
+        facilityId: Number(facilityId),
+        serviceId: Number(serviceId),
+        preparationInstructions,
+        actorId: userId,
+        ipAddress: requestMeta?.ipAddress || null,
+      });
     }
 
     await logAuditEvent(
@@ -731,6 +752,138 @@ async function exportPortalIpsPdf({ userId, requestedPatientId = null } = {}) {
   });
 }
 
+async function listPortalVirtualConsultations({ userId, requestedPatientId = null }) {
+  const scope = await resolveAuthorizedPatientScope(userId, requestedPatientId);
+  return virtualConsultSvc.listPortalVirtualRooms({ authorizedPatientIds: [scope.targetPatientId] });
+}
+
+async function recordPortalVirtualConsent({ userId, roomId, consentVersion, consentText, relationship = 'self', consentedByName = null, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  const [[usr]] = await pool.execute(`SELECT full_name FROM users WHERE id = ? LIMIT 1`, [Number(userId)]);
+  return virtualConsultSvc.recordPortalVirtualConsent({
+    roomId,
+    authorizedPatientIds: scope.authorizedIds,
+    actorUserId: userId,
+    consentedByName: consentedByName || usr?.full_name || 'Patient',
+    relationship,
+    consentVersion: consentVersion || virtualConsultSvc.DEFAULT_TELEHEALTH_CONSENT_VERSION,
+    consentText: consentText || virtualConsultSvc.DEFAULT_TELEHEALTH_CONSENT_TEXT,
+    ipAddress: requestMeta?.ipAddress || null,
+  });
+}
+
+async function withdrawPortalVirtualConsent({ userId, roomId, reason, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  return virtualConsultSvc.withdrawPortalVirtualConsent({
+    roomId,
+    authorizedPatientIds: scope.authorizedIds,
+    actorUserId: userId,
+    reason,
+    ipAddress: requestMeta?.ipAddress || null,
+  });
+}
+
+async function enterPortalVirtualWaitingRoom({ userId, roomId, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  return virtualConsultSvc.enterPortalWaitingRoom({
+    roomId,
+    authorizedPatientIds: scope.authorizedIds,
+    actorUserId: userId,
+    ipAddress: requestMeta?.ipAddress || null,
+  });
+}
+
+async function requestPortalVirtualJoinToken({ userId, roomId, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  const [[room]] = await pool.execute(`SELECT patient_id FROM virtual_consultation_rooms WHERE id = ? LIMIT 1`, [Number(roomId)]);
+  const roleType = room && scope.ownPatientId && Number(room.patient_id) === Number(scope.ownPatientId) ? 'patient' : 'guardian';
+  return virtualConsultSvc.issuePortalJoinToken({
+    roomId,
+    authorizedPatientIds: scope.authorizedIds,
+    actorUserId: userId,
+    roleType,
+    ipAddress: requestMeta?.ipAddress || null,
+  });
+}
+
+async function issuePortalLiveKitToken({ userId, roomId, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  const [[room]] = await pool.execute(`SELECT patient_id FROM virtual_consultation_rooms WHERE id = ? LIMIT 1`, [Number(roomId)]);
+  const roleType = room && scope.ownPatientId && Number(room.patient_id) === Number(scope.ownPatientId) ? 'patient' : 'guardian';
+  return livekitSvc.issueLiveKitParticipantToken({
+    roomId,
+    actorId: userId,
+    participantRole: roleType,
+    authorizedPatientIds: scope.authorizedIds,
+    ipAddress: requestMeta?.ipAddress || null,
+  });
+}
+
+async function listPortalRoomMessages({ userId, roomId }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  return livekitSvc.listRoomMessages({
+    roomId,
+    actorId: userId,
+    participantRole: 'patient',
+    authorizedPatientIds: scope.authorizedIds,
+  });
+}
+
+async function sendPortalRoomMessage({ userId, roomId, messageText, clientMessageId = null, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  const [[room]] = await pool.execute(`SELECT patient_id FROM virtual_consultation_rooms WHERE id = ? LIMIT 1`, [Number(roomId)]);
+  const roleType = room && scope.ownPatientId && Number(room.patient_id) === Number(scope.ownPatientId) ? 'patient' : 'guardian';
+  return livekitSvc.sendRoomMessage({
+    roomId,
+    actorId: userId,
+    participantRole: roleType,
+    authorizedPatientIds: scope.authorizedIds,
+    messageText,
+    clientMessageId,
+    ipAddress: requestMeta?.ipAddress || null,
+  });
+}
+
+async function listPortalRoomDocuments({ userId, roomId }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  return livekitSvc.listRoomDocuments({
+    roomId,
+    actorId: userId,
+    participantRole: 'patient',
+    authorizedPatientIds: scope.authorizedIds,
+  });
+}
+
+async function uploadPortalRoomDocument({ userId, roomId, docType, title, description, originalFilename, contentBase64, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  const [[room]] = await pool.execute(`SELECT patient_id FROM virtual_consultation_rooms WHERE id = ? LIMIT 1`, [Number(roomId)]);
+  const roleType = room && scope.ownPatientId && Number(room.patient_id) === Number(scope.ownPatientId) ? 'patient' : 'guardian';
+  return livekitSvc.uploadAndShareRoomDocument({
+    roomId,
+    actorId: userId,
+    participantRole: roleType,
+    authorizedPatientIds: scope.authorizedIds,
+    docType: docType || 'clinical_attachment',
+    title,
+    description,
+    originalFilename,
+    contentBase64,
+    ipAddress: requestMeta?.ipAddress || null,
+  });
+}
+
+async function downloadPortalRoomDocument({ userId, roomId, documentId, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  return livekitSvc.downloadRoomDocument({
+    roomId,
+    documentId,
+    actorId: userId,
+    participantRole: 'patient',
+    authorizedPatientIds: scope.authorizedIds,
+    ipAddress: requestMeta?.ipAddress || null,
+  });
+}
+
 module.exports = {
   activatePortalAccount,
   setPortalAccountStatus,
@@ -740,6 +893,17 @@ module.exports = {
   bookPortalAppointment,
   requestPortalReschedule,
   cancelPortalAppointment,
+  listPortalVirtualConsultations,
+  recordPortalVirtualConsent,
+  withdrawPortalVirtualConsent,
+  enterPortalVirtualWaitingRoom,
+  requestPortalVirtualJoinToken,
+  issuePortalLiveKitToken,
+  listPortalRoomMessages,
+  sendPortalRoomMessage,
+  listPortalRoomDocuments,
+  uploadPortalRoomDocument,
+  downloadPortalRoomDocument,
   downloadPortalDocument,
   getPortalIps,
   exportPortalIpsPdf,

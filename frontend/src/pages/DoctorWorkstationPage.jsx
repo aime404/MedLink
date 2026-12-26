@@ -12,6 +12,17 @@ import {
 } from 'lucide-react';
 import { getVisitOptions } from '../services/visitsService';
 import { listDoctorQueue } from '../services/consultationsService';
+import {
+  listDoctorVirtualRooms,
+  transitionDoctorVirtualRoom,
+  requestDoctorLiveKitToken,
+  listDoctorRoomMessages,
+  sendDoctorRoomMessage,
+  listDoctorRoomDocuments,
+  uploadDoctorRoomDocument,
+  downloadDoctorRoomDocument,
+} from '../services/virtualConsultationsService';
+import LiveKitTelehealthRoom from '../components/telehealth/LiveKitTelehealthRoom';
 import StatCard from '../components/common/StatCard';
 import StatusBadge from '../components/common/StatusBadge';
 import ClinicalClearanceBadge from '../components/common/ClinicalClearanceBadge';
@@ -31,6 +42,9 @@ export default function DoctorWorkstationPage() {
   });
   const [pagination, setPagination] = useState({ page: 1, limit: 20, total: 0, total_pages: 1 });
   const [departments, setDepartments] = useState([]);
+  const [virtualRooms, setVirtualRooms] = useState([]);
+  const [vcError, setVcError] = useState('');
+  const [activeTelehealthRoom, setActiveTelehealthRoom] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -59,6 +73,8 @@ export default function DoctorWorkstationPage() {
       setSummary(queueData?.summary || { awaiting_doctor: 0, in_consultation: 0, pending_triage: 0 });
       setPagination(queueData?.pagination || { page: 1, limit: 20, total: 0, total_pages: 1 });
       setDepartments(opts?.departments || []);
+      const vRooms = await listDoctorVirtualRooms().catch(() => []);
+      setVirtualRooms(vRooms || []);
     } catch (err) {
       setError(err?.response?.data?.error?.message || err?.message || 'Could not load doctor queue.');
     } finally {
@@ -306,6 +322,148 @@ export default function DoctorWorkstationPage() {
               onPageChange={setPage}
             />
           </>
+        )}
+      </div>
+
+      {/* Module 6B & 6C: Virtual Consultation Queue */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">Virtual Consultation Queue</h3>
+            <p className="text-xs text-slate-500">Admit consented &amp; cleared virtual patients, start/end sessions, open telehealth room, and open clinical EMR.</p>
+          </div>
+          <span className="text-xs font-medium text-slate-500">{virtualRooms.length} room(s)</span>
+        </div>
+        {vcError && <div className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{vcError}</div>}
+        {activeTelehealthRoom && (
+          <LiveKitTelehealthRoom
+            room={activeTelehealthRoom}
+            role="doctor"
+            onRequestToken={requestDoctorLiveKitToken}
+            onListMessages={listDoctorRoomMessages}
+            onSendMessage={sendDoctorRoomMessage}
+            onListDocuments={listDoctorRoomDocuments}
+            onUploadDocument={uploadDoctorRoomDocument}
+            onDownloadDocument={downloadDoctorRoomDocument}
+            onEndConsultation={async (roomId) => {
+              try {
+                setVcError('');
+                await transitionDoctorVirtualRoom(roomId, 'end');
+                setActiveTelehealthRoom(null);
+                await loadQueue();
+              } catch (err) {
+                setVcError(err?.response?.data?.error?.message || 'Cannot end consultation.');
+              }
+            }}
+            onLeave={() => setActiveTelehealthRoom(null)}
+          />
+        )}
+        {virtualRooms.length === 0 ? (
+          <p className="text-xs text-slate-400">No virtual consultation rooms assigned.</p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {virtualRooms.map((vr) => (
+              <div key={vr.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div>
+                  <span className="font-semibold text-slate-900">{vr.patient_name}</span>{' '}
+                  <span className="font-mono text-slate-500">({vr.appointment_no})</span>
+                  <div className="text-slate-500">
+                    {vr.appointment_date} {String(vr.appointment_time || '').slice(0, 5)} · {vr.service_name} · Status: <strong>{vr.status}</strong> · Consent: <strong>{vr.consent_status}</strong> · Payment: <strong>{vr.payment_cleared ? 'Cleared' : vr.payment_status}</strong>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {vr.status === 'waiting' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            setVcError('');
+                            await transitionDoctorVirtualRoom(vr.id, 'admit');
+                            await loadQueue();
+                          } catch (err) {
+                            setVcError(err?.response?.data?.error?.message || 'Cannot admit patient.');
+                          }
+                        }}
+                        className="rounded bg-emerald-600 px-2.5 py-1 font-medium text-white"
+                      >
+                        Admit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            setVcError('');
+                            await transitionDoctorVirtualRoom(vr.id, 'reject', 'Rejected by clinician');
+                            await loadQueue();
+                          } catch (err) {
+                            setVcError(err?.response?.data?.error?.message || 'Cannot reject patient.');
+                          }
+                        }}
+                        className="rounded border border-rose-300 px-2.5 py-1 text-rose-700"
+                      >
+                        Reject
+                      </button>
+                    </>
+                  )}
+                  {vr.status === 'admitted' && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          setVcError('');
+                          await transitionDoctorVirtualRoom(vr.id, 'start');
+                          await loadQueue();
+                        } catch (err) {
+                          setVcError(err?.response?.data?.error?.message || 'Cannot start consultation.');
+                        }
+                      }}
+                      className="rounded bg-blue-600 px-2.5 py-1 font-medium text-white"
+                    >
+                      Start Consultation
+                    </button>
+                  )}
+                  {vr.status === 'in_progress' && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          setVcError('');
+                          await transitionDoctorVirtualRoom(vr.id, 'end');
+                          await loadQueue();
+                        } catch (err) {
+                          setVcError(err?.response?.data?.error?.message || 'Cannot end consultation.');
+                        }
+                      }}
+                      className="rounded bg-slate-800 px-2.5 py-1 font-medium text-white"
+                    >
+                      End Consultation
+                    </button>
+                  )}
+                  {['waiting', 'admitted', 'in_progress'].includes(vr.status) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVcError('');
+                        setActiveTelehealthRoom(vr);
+                      }}
+                      className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white"
+                    >
+                      Open Telehealth Room
+                    </button>
+                  )}
+                  {vr.visit_id && (
+                    <Link
+                      to={`/doctor/visits/${vr.visit_id}`}
+                      className="rounded border border-slate-300 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Open EMR
+                    </Link>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
         )}
       </div>
     </div>
