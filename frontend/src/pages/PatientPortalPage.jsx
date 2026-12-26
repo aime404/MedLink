@@ -8,7 +8,20 @@ export default function PatientPortalPage() {
   const [tab, setTab] = useState('appointments');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [form, setForm] = useState({ facility_id: '1', appointment_date: '', appointment_time: '09:00:00', reason: '' });
+  const [feedback, setFeedback] = useState('');
+  const [options, setOptions] = useState({ facilities: [], departments: [], doctors: [], services: [] });
+  const [slotsInfo, setSlotsInfo] = useState({ available: false, reason: null, slots: [] });
+  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [form, setForm] = useState({
+    facility_id: '',
+    department_id: '',
+    doctor_id: '',
+    service_id: '',
+    appointment_date: '',
+    appointment_time: '',
+    reason: '',
+  });
+  const [reschedDraft, setReschedDraft] = useState({ id: null, appointment_date: '', appointment_time: '', reason: '' });
 
   async function loadDashboard(pid = selectedPatientId) {
     setLoading(true);
@@ -35,21 +48,81 @@ export default function PatientPortalPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPatientId]);
 
+  useEffect(() => {
+    if (!data) return;
+    portalSvc
+      .getBookingOptions({
+        patient_id: selectedPatientId || data?.profile?.id,
+        facility_id: form.facility_id || undefined,
+        department_id: form.department_id || undefined,
+      })
+      .then((opts) => {
+        setOptions(opts || { facilities: [], departments: [], doctors: [], services: [] });
+        if (!form.facility_id && opts?.facilities?.length > 0) {
+          setForm((f) => ({ ...f, facility_id: String(opts.facilities[0].id) }));
+        }
+      })
+      .catch(() => {});
+  }, [data, selectedPatientId, form.facility_id, form.department_id]);
+
+  useEffect(() => {
+    if (!form.facility_id || !form.doctor_id || !form.appointment_date) {
+      setSlotsInfo({ available: false, reason: null, slots: [] });
+      return;
+    }
+    setSlotsLoading(true);
+    portalSvc
+      .getAvailableSlots({
+        patient_id: selectedPatientId || data?.profile?.id,
+        facility_id: form.facility_id,
+        department_id: form.department_id || undefined,
+        doctor_id: form.doctor_id,
+        appointment_date: form.appointment_date,
+      })
+      .then((res) => setSlotsInfo(res || { available: false, reason: null, slots: [] }))
+      .catch(() => setSlotsInfo({ available: false, reason: 'LOAD_ERROR', slots: [] }))
+      .finally(() => setSlotsLoading(false));
+  }, [data, selectedPatientId, form.facility_id, form.department_id, form.doctor_id, form.appointment_date]);
+
   async function handleBook(e) {
     e.preventDefault();
     setError('');
+    setFeedback('');
     try {
-      await portalSvc.bookPortalAppointment({
+      const created = await portalSvc.bookPortalAppointment({
         patient_id: selectedPatientId || data?.profile?.id,
-        facility_id: Number(form.facility_id || 1),
+        facility_id: Number(form.facility_id),
+        department_id: form.department_id ? Number(form.department_id) : undefined,
+        doctor_id: form.doctor_id ? Number(form.doctor_id) : undefined,
+        service_id: form.service_id ? Number(form.service_id) : undefined,
         appointment_date: form.appointment_date,
         appointment_time: form.appointment_time,
         reason: form.reason,
       });
-      setForm((f) => ({ ...f, appointment_date: '', reason: '' }));
+      setFeedback(`Appointment requested (${created?.appointment_no || 'confirmed'}).`);
+      setForm((f) => ({ ...f, appointment_date: '', appointment_time: '', reason: '' }));
       await loadDashboard();
     } catch (err) {
       setError(err?.response?.data?.error?.message || 'Booking failed.');
+    }
+  }
+
+  async function handleReschedule(e) {
+    e.preventDefault();
+    if (!reschedDraft.id) return;
+    setError('');
+    setFeedback('');
+    try {
+      await portalSvc.reschedulePortalAppointment(reschedDraft.id, {
+        appointment_date: reschedDraft.appointment_date,
+        appointment_time: reschedDraft.appointment_time,
+        reason: reschedDraft.reason,
+      });
+      setFeedback('Appointment reschedule requested.');
+      setReschedDraft({ id: null, appointment_date: '', appointment_time: '', reason: '' });
+      await loadDashboard();
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Reschedule failed.');
     }
   }
 
@@ -95,6 +168,7 @@ export default function PatientPortalPage() {
       </div>
 
       {error && <div className="rounded border border-red-200 bg-red-50 p-3 text-xs text-red-700">{error}</div>}
+      {feedback && <div className="rounded border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">{feedback}</div>}
       {loading && <div className="p-6 text-center text-sm text-slate-500">Loading patient portal...</div>}
 
       {!loading && data && (
@@ -121,23 +195,160 @@ export default function PatientPortalPage() {
 
           {tab === 'appointments' && (
             <div className="space-y-4">
-              <form onSubmit={handleBook} className="grid grid-cols-1 gap-2 rounded-lg border bg-white p-3 sm:grid-cols-4">
-                <input type="date" value={form.appointment_date} onChange={(e) => setForm((f) => ({ ...f, appointment_date: e.target.value }))} className="rounded border px-2 py-1.5 text-xs" required />
-                <input type="time" value={form.appointment_time.slice(0, 5)} onChange={(e) => setForm((f) => ({ ...f, appointment_time: `${e.target.value}:00` }))} className="rounded border px-2 py-1.5 text-xs" required />
-                <input type="text" value={form.reason} onChange={(e) => setForm((f) => ({ ...f, reason: e.target.value }))} placeholder="Reason for visit" className="rounded border px-2 py-1.5 text-xs" />
-                <button type="submit" className="rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white">Request Appointment</button>
+              <form onSubmit={handleBook} className="space-y-3 rounded-lg border bg-white p-4">
+                <div className="text-xs font-semibold text-slate-700">Book Online Appointment</div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <select
+                    required
+                    aria-label="Facility"
+                    value={form.facility_id}
+                    onChange={(e) => setForm((f) => ({ ...f, facility_id: e.target.value, department_id: '', doctor_id: '', service_id: '', appointment_time: '' }))}
+                    className="rounded border px-2 py-1.5 text-xs bg-white"
+                  >
+                    <option value="">Select Facility...</option>
+                    {(options.facilities || []).map((fac) => (
+                      <option key={fac.id} value={fac.id}>{fac.name}</option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Department"
+                    value={form.department_id}
+                    onChange={(e) => setForm((f) => ({ ...f, department_id: e.target.value, doctor_id: '', appointment_time: '' }))}
+                    className="rounded border px-2 py-1.5 text-xs bg-white"
+                  >
+                    <option value="">Select Department / Specialty...</option>
+                    {(options.departments || []).map((d) => (
+                      <option key={d.id} value={d.id}>{d.name}</option>
+                    ))}
+                  </select>
+                  <select
+                    required
+                    aria-label="Doctor"
+                    value={form.doctor_id}
+                    onChange={(e) => setForm((f) => ({ ...f, doctor_id: e.target.value, appointment_time: '' }))}
+                    className="rounded border px-2 py-1.5 text-xs bg-white"
+                  >
+                    <option value="">Select Doctor...</option>
+                    {(options.doctors || []).map((doc) => (
+                      <option key={doc.id} value={doc.id}>{doc.full_name}</option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Service"
+                    value={form.service_id}
+                    onChange={(e) => setForm((f) => ({ ...f, service_id: e.target.value }))}
+                    className="rounded border px-2 py-1.5 text-xs bg-white"
+                  >
+                    <option value="">Select Consultation Service (optional)...</option>
+                    {(options.services || []).map((srv) => (
+                      <option key={srv.id} value={srv.id}>{srv.name}</option>
+                    ))}
+                  </select>
+                  <input
+                    type="date"
+                    aria-label="Appointment Date"
+                    value={form.appointment_date}
+                    onChange={(e) => setForm((f) => ({ ...f, appointment_date: e.target.value, appointment_time: '' }))}
+                    className="rounded border px-2 py-1.5 text-xs"
+                    required
+                  />
+                  <input
+                    type="text"
+                    value={form.reason}
+                    onChange={(e) => setForm((f) => ({ ...f, reason: e.target.value }))}
+                    placeholder="Reason for visit"
+                    className="rounded border px-2 py-1.5 text-xs"
+                  />
+                </div>
+                {form.doctor_id && form.appointment_date && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-slate-600">Available Time Slots</div>
+                    {slotsLoading ? (
+                      <div className="text-xs text-slate-500">Checking doctor availability...</div>
+                    ) : (slotsInfo.slots || []).length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {slotsInfo.slots.map((s) => (
+                          <button
+                            key={s.time}
+                            type="button"
+                            onClick={() => setForm((f) => ({ ...f, appointment_time: s.time }))}
+                            className={`rounded border px-2.5 py-1 text-xs ${form.appointment_time === s.time ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 text-slate-700 hover:bg-slate-100'}`}
+                          >
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-amber-700">
+                        No available slots ({slotsInfo.reason || 'Unavailable'}).
+                      </div>
+                    )}
+                  </div>
+                )}
+                <button
+                  type="submit"
+                  disabled={!form.appointment_time}
+                  className="rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                >
+                  Request Appointment
+                </button>
               </form>
-              <div className="rounded-lg border bg-white p-4">
+
+              {reschedDraft.id && (
+                <form onSubmit={handleReschedule} className="grid grid-cols-1 gap-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3 sm:grid-cols-4">
+                  <input type="date" required value={reschedDraft.appointment_date} onChange={(e) => setReschedDraft((d) => ({ ...d, appointment_date: e.target.value }))} className="rounded border px-2 py-1 text-xs bg-white" />
+                  <input type="time" required value={reschedDraft.appointment_time.slice(0, 5)} onChange={(e) => setReschedDraft((d) => ({ ...d, appointment_time: `${e.target.value}:00` }))} className="rounded border px-2 py-1 text-xs bg-white" />
+                  <input type="text" required placeholder="Reason for postponement..." value={reschedDraft.reason} onChange={(e) => setReschedDraft((d) => ({ ...d, reason: e.target.value }))} className="rounded border px-2 py-1 text-xs bg-white" />
+                  <div className="flex gap-1">
+                    <button type="submit" className="rounded bg-amber-600 px-3 py-1 text-xs font-medium text-white">Submit Reschedule</button>
+                    <button type="button" onClick={() => setReschedDraft({ id: null, appointment_date: '', appointment_time: '', reason: '' })} className="rounded border px-2 py-1 text-xs bg-white">Close</button>
+                  </div>
+                </form>
+              )}
+
+              <div className="rounded-lg border bg-white p-4 overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead><tr className="border-b text-slate-500"><th className="py-1.5">Ref</th><th className="py-1.5">Date</th><th className="py-1.5">Time</th><th className="py-1.5">Status</th><th className="py-1.5">Actions</th></tr></thead>
+                  <thead>
+                    <tr className="border-b text-slate-500">
+                      <th className="py-1.5">Ref</th>
+                      <th className="py-1.5">Facility / Dept</th>
+                      <th className="py-1.5">Doctor</th>
+                      <th className="py-1.5">Date &amp; Time</th>
+                      <th className="py-1.5">Status</th>
+                      <th className="py-1.5">Actions</th>
+                    </tr>
+                  </thead>
                   <tbody>
                     {(data.appointments || []).map((a) => (
                       <tr key={a.id} className="border-b last:border-0">
                         <td className="py-1.5 font-mono">{a.appointment_no}</td>
-                        <td className="py-1.5">{String(a.appointment_date).slice(0, 10)}</td>
-                        <td className="py-1.5">{a.appointment_time}</td>
-                        <td className="py-1.5">{a.status}</td>
-                        <td className="py-1.5">{a.status === 'scheduled' && <button type="button" onClick={() => handleCancel(a.id)} className="text-rose-600 hover:underline">Cancel</button>}</td>
+                        <td className="py-1.5">{a.facility_name || '-'} {a.department_name ? `/ ${a.department_name}` : ''}</td>
+                        <td className="py-1.5">{a.doctor_name || '-'}</td>
+                        <td className="py-1.5">
+                          {String(a.appointment_date).slice(0, 10)} {String(a.appointment_time || '').slice(0, 5)}
+                          {a.previous_appointment_date && (
+                            <div className="text-[10px] text-slate-400">
+                              Prev: {String(a.previous_appointment_date).slice(0, 10)} {String(a.previous_appointment_time || '').slice(0, 5)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-1.5 font-medium">{a.status}</td>
+                        <td className="py-1.5 space-x-2">
+                          {['requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled'].includes(a.status) && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setReschedDraft({ id: a.id, appointment_date: String(a.appointment_date).slice(0, 10), appointment_time: String(a.appointment_time || '09:00:00'), reason: '' })}
+                                className="text-amber-700 hover:underline"
+                              >
+                                Postpone
+                              </button>
+                              <button type="button" onClick={() => handleCancel(a.id)} className="text-rose-600 hover:underline">
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

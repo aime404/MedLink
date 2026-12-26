@@ -9,6 +9,7 @@ const {
 const { extractRequestMeta } = require('../services/audit.service');
 const appointmentsService = require('../services/appointments.service');
 const visitsService = require('../services/visits.service');
+const { resolveAppointmentScope } = require('../services/reportScope.service');
 
 function getTodayDateString() {
   return new Date().toISOString().slice(0, 10);
@@ -102,6 +103,13 @@ async function listAppointments(req, res, next) {
       throw new AppError(400, range.error, 'VALIDATION_ERROR');
     }
 
+    const scope = resolveAppointmentScope(
+      req.user,
+      ['appointments.view', 'appointments.manage', 'appointments.create'],
+      req.query.facility_id,
+      departmentId
+    );
+
     const result = await appointmentsService.listAppointments({
       search,
       status,
@@ -110,6 +118,8 @@ async function listAppointments(req, res, next) {
       patientId,
       dateFrom: range.from || null,
       dateTo: range.to || null,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
       page,
       limit,
     });
@@ -126,7 +136,11 @@ async function getAppointmentById(req, res, next) {
     if (!id) {
       throw new AppError(400, 'Invalid appointment ID.', 'VALIDATION_ERROR');
     }
-    const appointment = await appointmentsService.getAppointmentById(id);
+    const scope = resolveAppointmentScope(req.user, ['appointments.view', 'appointments.manage']);
+    const appointment = await appointmentsService.getAppointmentById(id, {
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
+    });
     return res.status(200).json({ success: true, data: { appointment } });
   } catch (err) {
     return next(err);
@@ -167,11 +181,11 @@ async function createAppointment(req, res, next) {
 
     let status = 'scheduled';
     if (body.status !== undefined && body.status !== null && body.status !== '') {
-      status = validateEnum(body.status, ['scheduled', 'confirmed']);
+      status = validateEnum(body.status, ['requested', 'pending_confirmation', 'scheduled', 'confirmed']);
       if (!status) {
         throw new AppError(
           400,
-          'Initial appointment status must be scheduled or confirmed.',
+          'Initial appointment status must be requested, pending_confirmation, scheduled, or confirmed.',
           'VALIDATION_ERROR'
         );
       }
@@ -186,6 +200,13 @@ async function createAppointment(req, res, next) {
         ? sanitizeString(body.notes, { maxLength: 2000 })
         : null;
 
+    const scope = resolveAppointmentScope(
+      req.user,
+      ['appointments.create', 'appointments.manage'],
+      body.facility_id,
+      departmentId
+    );
+
     const appointment = await appointmentsService.createAppointment({
       patientId,
       departmentId,
@@ -196,6 +217,9 @@ async function createAppointment(req, res, next) {
       status,
       reason,
       notes,
+      targetFacilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -248,11 +272,11 @@ async function updateAppointment(req, res, next) {
       updates.appointmentTime = validateOptionalAppointmentTime(body.appointment_time);
     }
     if (body.status !== undefined && body.status !== null && body.status !== '') {
-      const nextStatus = validateEnum(body.status, ['scheduled', 'confirmed', 'completed', 'no_show']);
+      const nextStatus = validateEnum(body.status, ['requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled', 'completed', 'no_show']);
       if (!nextStatus) {
         throw new AppError(
           400,
-          'Status must be scheduled, confirmed, completed, or no_show (use /cancel or /check-in for cancellation or arrival).',
+          'Status must be requested, pending_confirmation, scheduled, confirmed, rescheduled, completed, or no_show (use /cancel or /check-in for cancellation or arrival).',
           'VALIDATION_ERROR'
         );
       }
@@ -278,9 +302,23 @@ async function updateAppointment(req, res, next) {
       throw new AppError(400, 'Specify at least one appointment field to update.', 'VALIDATION_ERROR');
     }
 
+    const scope = resolveAppointmentScope(
+      req.user,
+      ['appointments.update', 'appointments.manage'],
+      body.facility_id,
+      updates.departmentId || null
+    );
+    const requestedFacilityId =
+      body.facility_id !== undefined && body.facility_id !== null && body.facility_id !== ''
+        ? parsePositiveInt(body.facility_id)
+        : null;
+
     const appointment = await appointmentsService.updateAppointment({
       appointmentId: id,
       updates,
+      requestedFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -308,9 +346,12 @@ async function cancelAppointment(req, res, next) {
       );
     }
 
+    const scope = resolveAppointmentScope(req.user, ['appointments.cancel', 'appointments.manage']);
     const appointment = await appointmentsService.cancelAppointment({
       appointmentId: id,
       cancellationReason: reasonRaw,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -380,6 +421,7 @@ async function checkInAppointment(req, res, next) {
         ? sanitizeString(body.handoff_notes, { maxLength: 255 })
         : null;
 
+    const scope = resolveAppointmentScope(req.user, ['visits.create'], body.facility_id, departmentId);
     const result = await appointmentsService.checkInAppointment({
       appointmentId: id,
       visitType,
@@ -391,6 +433,8 @@ async function checkInAppointment(req, res, next) {
       initialQueueStatus,
       isNewCase: body.is_new_case === undefined ? true : Boolean(body.is_new_case),
       handoffNotes,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });

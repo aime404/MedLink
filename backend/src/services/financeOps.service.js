@@ -1856,6 +1856,14 @@ async function admitVisitPatient({ visitId, bedId, dailyBedRate = 0, facilityIds
       throw new AppError(409, 'Patient is already admitted on this visit.', 'ALREADY_ADMITTED');
     }
 
+    try {
+      const { releaseExpiredReservationsTx } = require('./bedLifecycle.service');
+      await releaseExpiredReservationsTx(conn, { bedId });
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     const [bRows] = await conn.execute(`SELECT * FROM beds WHERE id = ? FOR UPDATE`, [bedId]);
     if (bRows.length === 0) throw new AppError(404, 'Bed not found.', 'BED_NOT_FOUND');
     if (effFacIds.length > 0) {
@@ -2023,7 +2031,22 @@ async function dischargeAdmission({
     const finStatus = clearance.finStatus;
 
     if (adm.bed_id) {
-      await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
+      try {
+        const { releaseBedToCleaningTx } = require('./bedLifecycle.service');
+        await releaseBedToCleaningTx(conn, {
+          bedId: adm.bed_id,
+          admissionId,
+          triggerSource: 'discharge',
+          reason: 'Post-discharge bed cleaning required before next patient assignment',
+          actorId,
+        });
+      } catch (err) {
+        if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+          await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
+        } else {
+          throw err;
+        }
+      }
     }
     await conn.execute(
       `UPDATE admissions

@@ -4,6 +4,7 @@ const { logAuditEvent } = require('./audit.service');
 const { generateCode } = require('../utils/money');
 const docSvc = require('./patientDocuments.service');
 const notifSvc = require('./stage5fNotifications.service');
+const availSvc = require('./appointmentAvailability.service');
 
 async function resolveAuthorizedPatientScope(userId, requestedPatientId = null) {
   const [ownRows] = await pool.execute(
@@ -136,11 +137,22 @@ async function getPortalDashboard({ userId, requestedPatientId = null }) {
   );
 
   const [appointments] = await pool.execute(
-    `SELECT a.id, a.appointment_no, a.facility_id, f.name AS facility_name, a.department_id, d.name AS department_name,
-            a.appointment_date, a.appointment_time, a.status, a.reason, a.cancellation_reason
+    `SELECT a.id, a.appointment_no, a.facility_id, f.name AS facility_name,
+            a.department_id, d.name AS department_name,
+            a.doctor_id, u_doc.full_name AS doctor_name,
+            a.service_id, s.name AS service_name,
+            DATE_FORMAT(a.appointment_date, '%Y-%m-%d') AS appointment_date,
+            TIME_FORMAT(a.appointment_time, '%H:%i:%s') AS appointment_time,
+            a.status, a.reason, a.cancellation_reason,
+            a.booking_source,
+            DATE_FORMAT(a.previous_appointment_date, '%Y-%m-%d') AS previous_appointment_date,
+            TIME_FORMAT(a.previous_appointment_time, '%H:%i:%s') AS previous_appointment_time,
+            a.reschedule_reason
      FROM appointments a
      LEFT JOIN facilities f ON f.id = a.facility_id
      LEFT JOIN departments d ON d.id = a.department_id
+     LEFT JOIN users u_doc ON u_doc.id = a.doctor_id
+     LEFT JOIN services s ON s.id = a.service_id
      WHERE a.patient_id = ?
      ORDER BY a.appointment_date DESC, a.appointment_time DESC
      LIMIT 30`,
@@ -226,30 +238,152 @@ async function getPortalDashboard({ userId, requestedPatientId = null }) {
 // PATIENT PORTAL APPOINTMENTS
 // ============================================================================
 
-async function bookPortalAppointment({ userId, patientId = null, facilityId, departmentId = null, doctorId = null, appointmentDate, appointmentTime, reason = null, requestMeta = {} }) {
+async function notifyFacilityReceptionAndDoctor({ facilityId, doctorId = null, appointmentId, eventKeyPrefix, title, message }) {
+  if (doctorId) {
+    await notifSvc.createNotification({
+      recipientUserId: Number(doctorId),
+      facilityId: facilityId ? Number(facilityId) : null,
+      category: 'appointments',
+      severity: 'low',
+      title,
+      message,
+      sourceModule: 'appointments',
+      sourceTable: 'appointments',
+      sourceId: appointmentId,
+      actionUrl: '/appointments',
+      eventKey: `${eventKeyPrefix}_doc_${doctorId}_${appointmentId}`,
+      isMandatory: true,
+    }).catch(() => {});
+  }
+  if (facilityId) {
+    try {
+      const [recRows] = await pool.execute(
+        `SELECT DISTINCT u.id
+         FROM users u
+         JOIN user_roles ur ON ur.user_id = u.id AND ur.is_active = 1
+         JOIN roles r ON r.id = ur.role_id
+         WHERE u.is_active = 1
+           AND LOWER(r.name) = 'receptionist'
+           AND (ur.scope_type = 'org_wide' OR ur.facility_id = ? OR u.primary_facility_id = ?)
+         LIMIT 10`,
+        [Number(facilityId), Number(facilityId)]
+      );
+      for (const rec of recRows) {
+        await notifSvc.createNotification({
+          recipientUserId: Number(rec.id),
+          facilityId: Number(facilityId),
+          category: 'appointments',
+          severity: 'low',
+          title,
+          message,
+          sourceModule: 'appointments',
+          sourceTable: 'appointments',
+          sourceId: appointmentId,
+          actionUrl: '/appointments',
+          eventKey: `${eventKeyPrefix}_rec_${rec.id}_${appointmentId}`,
+          isMandatory: true,
+        }).catch(() => {});
+      }
+    } catch {
+      // Non-blocking staff notification
+    }
+  }
+}
+
+async function getPortalBookingOptions({ userId, patientId = null, facilityId = null, departmentId = null }) {
+  await resolveAuthorizedPatientScope(userId, patientId);
+  return availSvc.getBookingDiscoveryOptions({ facilityId, departmentId });
+}
+
+async function getPortalAvailableSlots({ userId, patientId = null, facilityId, departmentId = null, doctorId, appointmentDate }) {
+  await resolveAuthorizedPatientScope(userId, patientId);
+  return availSvc.getAvailableSlots({ facilityId, departmentId, doctorId, appointmentDate });
+}
+
+async function validatePortalBookingRefsTx(conn, { facilityId, departmentId = null, doctorId = null, serviceId = null }) {
+  const [[fac]] = await conn.execute(`SELECT id, is_active FROM facilities WHERE id = ? LIMIT 1`, [Number(facilityId)]);
+  if (!fac || Number(fac.is_active) !== 1) {
+    throw new AppError(404, 'Selected facility not found or inactive.', 'FACILITY_NOT_FOUND');
+  }
+  if (departmentId) {
+    const [[dept]] = await conn.execute(`SELECT id, facility_id, is_active FROM departments WHERE id = ? LIMIT 1`, [Number(departmentId)]);
+    if (!dept || Number(dept.is_active) !== 1) {
+      throw new AppError(404, 'Selected department not found or inactive.', 'DEPARTMENT_NOT_FOUND');
+    }
+    if (dept.facility_id && Number(dept.facility_id) !== Number(facilityId)) {
+      throw new AppError(403, 'Selected department does not belong to the chosen facility.', 'FORBIDDEN');
+    }
+  }
+  if (doctorId) {
+    const [docRows] = await conn.execute(
+      `SELECT u.id, u.is_active, u.primary_facility_id, ur.facility_id, ur.scope_type
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id AND ur.is_active = 1
+       JOIN roles r ON r.id = ur.role_id
+       WHERE u.id = ? AND LOWER(r.name) IN ('doctor', 'clinical_director')`,
+      [Number(doctorId)]
+    );
+    if (docRows.length === 0 || Number(docRows[0].is_active) !== 1) {
+      throw new AppError(404, 'Selected doctor not found or inactive.', 'DOCTOR_NOT_FOUND');
+    }
+    const hasOrgWide = docRows.some((r) => r.scope_type === 'org_wide');
+    const docFacs = new Set([
+      ...docRows.filter((r) => r.primary_facility_id).map((r) => Number(r.primary_facility_id)),
+      ...docRows.filter((r) => r.facility_id).map((r) => Number(r.facility_id)),
+    ]);
+    if (!hasOrgWide && docFacs.size > 0 && !docFacs.has(Number(facilityId))) {
+      throw new AppError(403, 'Selected doctor is not authorized for the chosen facility.', 'FORBIDDEN');
+    }
+  }
+  if (serviceId) {
+    const [[svc]] = await conn.execute(`SELECT id, facility_id, is_active FROM services WHERE id = ? LIMIT 1`, [Number(serviceId)]);
+    if (!svc || Number(svc.is_active) !== 1) {
+      throw new AppError(404, 'Selected service not found or inactive.', 'SERVICE_NOT_FOUND');
+    }
+    if (svc.facility_id && Number(svc.facility_id) !== Number(facilityId)) {
+      throw new AppError(403, 'Selected service does not belong to the chosen facility.', 'FORBIDDEN');
+    }
+  }
+}
+
+async function bookPortalAppointment({ userId, patientId = null, facilityId, departmentId = null, doctorId = null, serviceId = null, appointmentDate, appointmentTime, reason = null, requestMeta = {} }) {
   const scope = await resolveAuthorizedPatientScope(userId, patientId);
   const pid = scope.targetPatientId;
   if (!facilityId || !appointmentDate || !appointmentTime) {
     throw new AppError(400, 'facility_id, appointment_date, and appointment_time are required.', 'VALIDATION_ERROR');
   }
+  const timeNorm = String(appointmentTime).trim().length === 5 ? `${String(appointmentTime).trim()}:00` : String(appointmentTime).trim();
 
-  return withTransaction(async (conn) => {
+  const created = await withTransaction(async (conn) => {
+    await validatePortalBookingRefsTx(conn, { facilityId, departmentId, doctorId, serviceId });
+
     const [patOverlap] = await conn.execute(
       `SELECT id FROM appointments
-       WHERE patient_id = ? AND appointment_date = ? AND appointment_time = ? AND status NOT IN ('cancelled', 'no_show')
+       WHERE patient_id = ? AND appointment_date = ? AND appointment_time = ?
+         AND status IN ('requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled', 'checked_in')
        LIMIT 1 FOR UPDATE`,
-      [pid, appointmentDate, appointmentTime]
+      [pid, appointmentDate, timeNorm]
     );
     if (patOverlap.length > 0) {
       throw new AppError(409, 'Patient already has an appointment at this date and time.', 'PATIENT_APPOINTMENT_CONFLICT');
     }
 
     if (doctorId) {
+      await availSvc.assertDoctorScheduleAndLeaveTx(conn, {
+        facilityId,
+        departmentId,
+        doctorId,
+        appointmentDate,
+        appointmentTime: timeNorm,
+        enforceSchedule: true,
+      });
+
       const [docOverlap] = await conn.execute(
         `SELECT id FROM appointments
-         WHERE doctor_id = ? AND appointment_date = ? AND appointment_time = ? AND status NOT IN ('cancelled', 'no_show')
+         WHERE doctor_id = ? AND appointment_date = ? AND appointment_time = ?
+           AND status IN ('requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled', 'checked_in')
          LIMIT 1 FOR UPDATE`,
-        [Number(doctorId), appointmentDate, appointmentTime]
+        [Number(doctorId), appointmentDate, timeNorm]
       );
       if (docOverlap.length > 0) {
         throw new AppError(409, 'Selected doctor slot is already booked.', 'SLOT_CONFLICT');
@@ -257,34 +391,238 @@ async function bookPortalAppointment({ userId, patientId = null, facilityId, dep
     }
 
     const apptNo = generateCode('APT');
-    const [ins] = await conn.execute(
-      `INSERT INTO appointments (appointment_no, patient_id, facility_id, department_id, doctor_id, appointment_date, appointment_time, status, reason, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)`,
-      [apptNo, pid, Number(facilityId), departmentId ? Number(departmentId) : null, doctorId ? Number(doctorId) : null, appointmentDate, appointmentTime, reason || 'Portal booking', userId]
-    );
+    let ins;
+    try {
+      [ins] = await conn.execute(
+        `INSERT INTO appointments
+           (appointment_no, patient_id, facility_id, department_id, doctor_id, service_id,
+            appointment_date, appointment_time, status, reason, booking_source, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, 'patient_portal', ?)`,
+        [
+          apptNo,
+          pid,
+          Number(facilityId),
+          departmentId ? Number(departmentId) : null,
+          doctorId ? Number(doctorId) : null,
+          serviceId ? Number(serviceId) : null,
+          appointmentDate,
+          timeNorm,
+          reason || 'Portal booking',
+          userId,
+        ]
+      );
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY' && String(err.message || '').includes('uq_appt_active_doctor_slot')) {
+        throw new AppError(409, 'Selected doctor slot is already booked.', 'SLOT_CONFLICT');
+      }
+      throw err;
+    }
 
     await logAuditEvent(
-      { userId, action: 'create', tableName: 'appointments', recordId: ins.insertId, newValue: { patient_id: pid, appointment_date: appointmentDate, appointment_time: appointmentTime }, ...requestMeta },
+      {
+        userId,
+        action: 'create',
+        tableName: 'appointments',
+        recordId: ins.insertId,
+        newValue: {
+          patient_id: pid,
+          facility_id: Number(facilityId),
+          department_id: departmentId ? Number(departmentId) : null,
+          doctor_id: doctorId ? Number(doctorId) : null,
+          service_id: serviceId ? Number(serviceId) : null,
+          appointment_date: appointmentDate,
+          appointment_time: timeNorm,
+          status: 'requested',
+          booking_source: 'patient_portal',
+        },
+        ...requestMeta,
+      },
       conn
     );
 
-    await notifSvc.createNotification({
-      recipientUserId: userId,
-      facilityId: Number(facilityId),
-      category: 'appointments',
-      severity: 'low',
-      title: 'Appointment Booked',
-      message: `Appointment ${apptNo} scheduled for ${appointmentDate} at ${appointmentTime}.`,
-      sourceModule: 'portal',
-      sourceTable: 'appointments',
-      sourceId: ins.insertId,
-      actionUrl: '/patient-portal',
-      eventKey: `portal_appt_${ins.insertId}`,
-    }).catch(() => {});
-
-    const [[created]] = await conn.execute(`SELECT * FROM appointments WHERE id = ?`, [ins.insertId]);
-    return created;
+    const [[row]] = await conn.execute(
+      `SELECT *,
+              DATE_FORMAT(appointment_date, '%Y-%m-%d') AS appointment_date,
+              DATE_FORMAT(previous_appointment_date, '%Y-%m-%d') AS previous_appointment_date
+       FROM appointments WHERE id = ?`,
+      [ins.insertId]
+    );
+    return row;
   });
+
+  await notifSvc.createNotification({
+    recipientUserId: userId,
+    facilityId: Number(facilityId),
+    category: 'appointments',
+    severity: 'low',
+    title: 'Appointment Request Received',
+    message: `Appointment ${created.appointment_no} requested for ${appointmentDate} at ${timeNorm.slice(0, 5)}.`,
+    sourceModule: 'portal',
+    sourceTable: 'appointments',
+    sourceId: created.id,
+    actionUrl: '/patient-portal',
+    eventKey: `portal_appt_${created.id}`,
+    isMandatory: true,
+  }).catch(() => {});
+
+  await notifyFacilityReceptionAndDoctor({
+    facilityId,
+    doctorId,
+    appointmentId: created.id,
+    eventKeyPrefix: 'portal_new_booking',
+    title: 'New Patient Portal Appointment Request',
+    message: `Appointment ${created.appointment_no} requested for ${appointmentDate} at ${timeNorm.slice(0, 5)}.`,
+  });
+
+  try {
+    const gcal = require('./googleCalendar.service');
+    await gcal.syncAppointmentToGoogle({ appointmentId: created.id, actorId: userId });
+  } catch {
+    // Non-blocking external calendar sync
+  }
+
+  return created;
+}
+
+async function requestPortalReschedule({ userId, appointmentId, appointmentDate, appointmentTime, reason, requestMeta = {} }) {
+  const scope = await resolveAuthorizedPatientScope(userId, null);
+  if (!appointmentDate || !appointmentTime) {
+    throw new AppError(400, 'appointment_date and appointment_time are required.', 'VALIDATION_ERROR');
+  }
+  if (!reason || String(reason).trim().length < 3) {
+    throw new AppError(400, 'Rescheduling reason is required (min 3 characters).', 'REASON_REQUIRED');
+  }
+  const timeNorm = String(appointmentTime).trim().length === 5 ? `${String(appointmentTime).trim()}:00` : String(appointmentTime).trim();
+
+  const updated = await withTransaction(async (conn) => {
+    const [[appt]] = await conn.execute(`SELECT * FROM appointments WHERE id = ? FOR UPDATE`, [Number(appointmentId)]);
+    if (!appt) throw new AppError(404, 'Appointment not found.', 'APPOINTMENT_NOT_FOUND');
+    if (!scope.authorizedIds.includes(Number(appt.patient_id))) {
+      throw new AppError(403, 'Cannot reschedule another patient appointment.', 'CROSS_PATIENT_FORBIDDEN');
+    }
+    if (!['requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled'].includes(appt.status)) {
+      throw new AppError(409, `Appointment in status '${appt.status}' cannot be rescheduled via portal.`, 'INVALID_STATUS');
+    }
+
+    const [patOverlap] = await conn.execute(
+      `SELECT id FROM appointments
+       WHERE patient_id = ? AND appointment_date = ? AND appointment_time = ? AND id <> ?
+         AND status IN ('requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled', 'checked_in')
+       LIMIT 1 FOR UPDATE`,
+      [appt.patient_id, appointmentDate, timeNorm, appt.id]
+    );
+    if (patOverlap.length > 0) {
+      throw new AppError(409, 'Patient already has an appointment at the requested date and time.', 'PATIENT_APPOINTMENT_CONFLICT');
+    }
+
+    if (appt.doctor_id) {
+      await availSvc.assertDoctorScheduleAndLeaveTx(conn, {
+        facilityId: appt.facility_id,
+        departmentId: appt.department_id,
+        doctorId: appt.doctor_id,
+        appointmentDate,
+        appointmentTime: timeNorm,
+        enforceSchedule: true,
+      });
+
+      const [docOverlap] = await conn.execute(
+        `SELECT id FROM appointments
+         WHERE doctor_id = ? AND appointment_date = ? AND appointment_time = ? AND id <> ?
+           AND status IN ('requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled', 'checked_in')
+         LIMIT 1 FOR UPDATE`,
+        [Number(appt.doctor_id), appointmentDate, timeNorm, appt.id]
+      );
+      if (docOverlap.length > 0) {
+        throw new AppError(409, 'Selected doctor slot is already booked.', 'SLOT_CONFLICT');
+      }
+    }
+
+    try {
+      await conn.execute(
+        `UPDATE appointments
+         SET previous_appointment_date = COALESCE(previous_appointment_date, appointment_date),
+             previous_appointment_time = COALESCE(previous_appointment_time, appointment_time),
+             appointment_date = ?,
+             appointment_time = ?,
+             reschedule_requested_date = ?,
+             reschedule_requested_time = ?,
+             reschedule_reason = ?,
+             status = 'rescheduled',
+             updated_by = ?
+         WHERE id = ?`,
+        [appointmentDate, timeNorm, appointmentDate, timeNorm, String(reason).trim().slice(0, 255), userId, appt.id]
+      );
+    } catch (err) {
+      if (err && err.code === 'ER_DUP_ENTRY' && String(err.message || '').includes('uq_appt_active_doctor_slot')) {
+        throw new AppError(409, 'Selected doctor slot is already booked.', 'SLOT_CONFLICT');
+      }
+      throw err;
+    }
+
+    await logAuditEvent(
+      {
+        userId,
+        action: 'update',
+        tableName: 'appointments',
+        recordId: appt.id,
+        oldValue: {
+          appointment_date: appt.appointment_date,
+          appointment_time: appt.appointment_time,
+          status: appt.status,
+        },
+        newValue: {
+          appointment_date: appointmentDate,
+          appointment_time: timeNorm,
+          status: 'rescheduled',
+          reschedule_reason: String(reason).trim(),
+        },
+        ...requestMeta,
+      },
+      conn
+    );
+
+    const [[row]] = await conn.execute(
+      `SELECT *,
+              DATE_FORMAT(appointment_date, '%Y-%m-%d') AS appointment_date,
+              DATE_FORMAT(previous_appointment_date, '%Y-%m-%d') AS previous_appointment_date
+       FROM appointments WHERE id = ?`,
+      [appt.id]
+    );
+    return row;
+  });
+
+  await notifSvc.createNotification({
+    recipientUserId: userId,
+    facilityId: updated.facility_id ? Number(updated.facility_id) : null,
+    category: 'appointments',
+    severity: 'low',
+    title: 'Appointment Rescheduled',
+    message: `Appointment ${updated.appointment_no} moved to ${appointmentDate} at ${timeNorm.slice(0, 5)} (awaiting confirmation).`,
+    sourceModule: 'portal',
+    sourceTable: 'appointments',
+    sourceId: updated.id,
+    actionUrl: '/patient-portal',
+    eventKey: `portal_resched_${updated.id}_${appointmentDate}_${timeNorm}`,
+    isMandatory: true,
+  }).catch(() => {});
+
+  await notifyFacilityReceptionAndDoctor({
+    facilityId: updated.facility_id,
+    doctorId: updated.doctor_id,
+    appointmentId: updated.id,
+    eventKeyPrefix: `portal_resched_${appointmentDate}`,
+    title: 'Patient Requested Appointment Reschedule',
+    message: `Appointment ${updated.appointment_no} rescheduled to ${appointmentDate} at ${timeNorm.slice(0, 5)}.`,
+  });
+
+  try {
+    const gcal = require('./googleCalendar.service');
+    await gcal.syncAppointmentToGoogle({ appointmentId: updated.id, actorId: userId });
+  } catch {
+    // Non-blocking external calendar sync
+  }
+
+  return updated;
 }
 
 async function cancelPortalAppointment({ userId, appointmentId, reason, requestMeta = {} }) {
@@ -292,13 +630,13 @@ async function cancelPortalAppointment({ userId, appointmentId, reason, requestM
   if (!reason || String(reason).trim().length < 3) {
     throw new AppError(400, 'Cancellation reason is required.', 'REASON_REQUIRED');
   }
-  return withTransaction(async (conn) => {
+  const cancelled = await withTransaction(async (conn) => {
     const [[appt]] = await conn.execute(`SELECT * FROM appointments WHERE id = ? FOR UPDATE`, [Number(appointmentId)]);
     if (!appt) throw new AppError(404, 'Appointment not found.', 'APPOINTMENT_NOT_FOUND');
     if (!scope.authorizedIds.includes(Number(appt.patient_id))) {
       throw new AppError(403, 'Cannot cancel another patient appointment.', 'CROSS_PATIENT_FORBIDDEN');
     }
-    if (['cancelled', 'completed', 'checked_in'].includes(appt.status)) {
+    if (!['requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled'].includes(appt.status)) {
       throw new AppError(409, `Appointment in status '${appt.status}' cannot be cancelled via portal.`, 'INVALID_STATUS');
     }
     await conn.execute(
@@ -312,6 +650,24 @@ async function cancelPortalAppointment({ userId, appointmentId, reason, requestM
     const [[updated]] = await conn.execute(`SELECT * FROM appointments WHERE id = ?`, [appt.id]);
     return updated;
   });
+
+  await notifyFacilityReceptionAndDoctor({
+    facilityId: cancelled.facility_id,
+    doctorId: cancelled.doctor_id,
+    appointmentId: cancelled.id,
+    eventKeyPrefix: 'portal_cancel',
+    title: 'Patient Cancelled Appointment',
+    message: `Appointment ${cancelled.appointment_no} was cancelled by the patient.`,
+  });
+
+  try {
+    const gcal = require('./googleCalendar.service');
+    await gcal.syncAppointmentToGoogle({ appointmentId: cancelled.id, actorId: userId });
+  } catch {
+    // Non-blocking external calendar sync
+  }
+
+  return cancelled;
 }
 
 async function downloadPortalDocument({ userId, documentId, requestMeta = {} }) {
@@ -379,7 +735,10 @@ module.exports = {
   activatePortalAccount,
   setPortalAccountStatus,
   getPortalDashboard,
+  getPortalBookingOptions,
+  getPortalAvailableSlots,
   bookPortalAppointment,
+  requestPortalReschedule,
   cancelPortalAppointment,
   downloadPortalDocument,
   getPortalIps,

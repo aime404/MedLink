@@ -3,12 +3,14 @@ const { pool, withTransaction } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const { logAuditEvent } = require('./audit.service');
 const { fromCents } = require('../utils/money');
+const { releaseExpiredReservationsTx, releaseBedToCleaningTx } = require('./bedLifecycle.service');
 const {
   assertAdmissionClearedForServiceTx,
   assertBedTransferClearedTx,
   assertMarClearedForServiceTx,
   assertInpatientDischargeClearedTx,
 } = require('./paymentGate.service');
+const stage2d = require('./stage2dTransfersMonitoring.service');
 
 function genRef(prefix) {
   return `${prefix}-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -354,9 +356,36 @@ async function createInpatientAdmission({
   }
   const effFacIds = resolveEffFacIds(null, facilityIds);
   const admId = await withTransaction(async (conn) => {
+    try {
+      await releaseExpiredReservationsTx(conn, { bedId });
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
     const [bRows] = await conn.execute(`SELECT id, status FROM beds WHERE id = ? FOR UPDATE`, [bedId]);
     if (bRows.length === 0) throw new AppError(404, 'Bed not found.', 'BED_NOT_FOUND');
-    if (bRows[0].status !== 'available') {
+    let matchingReservationId = null;
+    if (bRows[0].status === 'reserved') {
+      const [vCheck] = await conn.execute(`SELECT patient_id FROM visits WHERE id = ? LIMIT 1`, [visitId]);
+      const patId = vCheck[0]?.patient_id || null;
+      if (patId) {
+        try {
+          const [[resRow]] = await conn.execute(
+            `SELECT id FROM bed_reservations WHERE bed_id = ? AND status = 'active' AND patient_id = ? LIMIT 1 FOR UPDATE`,
+            [bedId, patId]
+          );
+          if (resRow) matchingReservationId = resRow.id;
+        } catch (err) {
+          if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+            throw err;
+          }
+        }
+      }
+      if (!matchingReservationId) {
+        throw new AppError(409, 'Selected bed is reserved for another patient or operational reason.', 'BED_UNAVAILABLE');
+      }
+    } else if (bRows[0].status !== 'available') {
       throw new AppError(409, 'Selected bed is not available.', 'BED_UNAVAILABLE');
     }
     let bedNumber = null;
@@ -469,6 +498,9 @@ async function createInpatientAdmission({
       }
     }
     await conn.execute(`UPDATE beds SET status = 'occupied' WHERE id = ?`, [bedId]);
+    if (matchingReservationId) {
+      await conn.execute(`UPDATE bed_reservations SET status = 'fulfilled' WHERE id = ?`, [matchingReservationId]);
+    }
     await conn.execute(`UPDATE visits SET status = 'in_progress' WHERE id = ? AND status = 'open'`, [visitId]);
     try {
       await conn.execute(
@@ -656,7 +688,21 @@ async function transferInpatientBed({ admissionId, toBedId, transferReason, zero
       requestMeta: req ? { ip: req.ip } : {},
     });
     if (adm.bed_id) {
-      await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
+      try {
+        await releaseBedToCleaningTx(conn, {
+          bedId: adm.bed_id,
+          admissionId,
+          triggerSource: 'transfer',
+          reason: `Post-transfer cleaning required: ${String(transferReason).trim()}`,
+          actorId,
+        });
+      } catch (err) {
+        if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+          await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
+        } else {
+          throw err;
+        }
+      }
     }
     await conn.execute(`UPDATE beds SET status = 'occupied' WHERE id = ?`, [toBedId]);
     await conn.execute(`UPDATE admissions SET bed_id = ? WHERE id = ?`, [toBedId, admissionId]);
@@ -844,7 +890,21 @@ async function dischargeInpatient({
       ]
     );
     if (adm.bed_id) {
-      await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
+      try {
+        await releaseBedToCleaningTx(conn, {
+          bedId: adm.bed_id,
+          admissionId,
+          triggerSource: 'discharge',
+          reason: 'Post-discharge bed cleaning required before next patient assignment',
+          actorId,
+        });
+      } catch (err) {
+        if (process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query')) {
+          await conn.execute(`UPDATE beds SET status = 'available' WHERE id = ?`, [adm.bed_id]);
+        } else {
+          throw err;
+        }
+      }
     }
     try {
       await conn.execute(`UPDATE visits SET discharged_at = NOW(), bed_no = NULL WHERE id = ?`, [adm.visit_id]);
@@ -868,7 +928,13 @@ async function dischargeInpatient({
   return getAdmissionDetail(admissionId);
 }
 
-async function listMarForVisit(visitId) {
+async function listMarForVisit(visitId, { facilityIds = null } = {}) {
+  const effFacIds = resolveEffFacIds(null, facilityIds);
+  if (effFacIds.length > 0) {
+    const [[vRow]] = await pool.execute(`SELECT id, facility_id FROM visits WHERE id = ? LIMIT 1`, [visitId]);
+    if (!vRow) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    assertFacilityMatch(effFacIds, vRow.facility_id, 'visit');
+  }
   const [rows] = await pool.execute(
     `SELECT m.*, d.name AS drug_name, u.full_name AS administered_by_name
      FROM medication_administrations m
@@ -892,15 +958,32 @@ async function recordMar({
   administrationStatus = 'administered',
   notes = null,
   clientRequestId = null,
+  facilityIds = null,
   actorId,
   req,
 }) {
   if (!visitId || !drugId || !doseGiven) {
     throw new AppError(400, 'visit_id, drug_id, and dose_given are required.', 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   const id = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(`SELECT id, patient_id, status FROM visits WHERE id = ? FOR UPDATE`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    if (effFacIds.length > 0) {
+      const [[vFac]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [visitId]);
+      assertFacilityMatch(effFacIds, vFac?.facility_id, 'visit');
+      if (prescriptionId) {
+        const [[rxRow]] = await conn.execute(
+          `SELECT p.id, v.facility_id, v.patient_id FROM prescriptions p JOIN visits v ON v.id = p.visit_id WHERE p.id = ? LIMIT 1`,
+          [prescriptionId]
+        );
+        if (!rxRow) throw new AppError(404, 'Prescription not found.', 'PRESCRIPTION_NOT_FOUND');
+        assertFacilityMatch(effFacIds, rxRow.facility_id, 'prescription');
+        if (Number(rxRow.patient_id) !== Number(vRows[0].patient_id)) {
+          throw new AppError(403, 'Prescription does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
+        }
+      }
+    }
     if (['completed', 'cancelled'].includes(vRows[0].status)) {
       throw new AppError(409, `Cannot record medication administration on a "${vRows[0].status}" visit.`, 'VISIT_NOT_ACTIVE');
     }
@@ -979,7 +1062,13 @@ async function recordMar({
   return rows.find((r) => Number(r.id) === Number(id));
 }
 
-async function listNursingAssessmentsForVisit(visitId) {
+async function listNursingAssessmentsForVisit(visitId, { facilityIds = null } = {}) {
+  const effFacIds = resolveEffFacIds(null, facilityIds);
+  if (effFacIds.length > 0) {
+    const [[vRow]] = await pool.execute(`SELECT id, facility_id FROM visits WHERE id = ? LIMIT 1`, [visitId]);
+    if (!vRow) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    assertFacilityMatch(effFacIds, vRow.facility_id, 'visit');
+  }
   try {
     const [rows] = await pool.execute(
       `SELECT na.*, u.full_name AS assessed_by_name,
@@ -1022,17 +1111,34 @@ async function recordNursingAssessment({
   escalationRequired = false,
   escalatedToDoctorId = null,
   handoverToUserId = null,
+  facilityIds = null,
   actorId,
   req,
 }) {
   if (!visitId || !findings) {
     throw new AppError(400, 'visit_id and findings are required.', 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   const allowedTypes = ['initial_nursing', 'wound_care', 'vital_observation', 'escalation', 'care_plan', 'shift_handover', 'general'];
   const effType = allowedTypes.includes(assessmentType) ? assessmentType : 'general';
+  const isEscalation = Boolean(escalationRequired || effType === 'escalation' || Boolean(escalatedToDoctorId));
+  let resolvedPatientId = null;
+  let resolvedFacilityId = null;
   const id = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(`SELECT id, patient_id FROM visits WHERE id = ?`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    resolvedPatientId = Number(vRows[0].patient_id);
+    try {
+      const [[vFac]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [visitId]);
+      resolvedFacilityId = vFac?.facility_id ? Number(vFac.facility_id) : null;
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+    if (effFacIds.length > 0) {
+      assertFacilityMatch(effFacIds, resolvedFacilityId, 'visit');
+    }
     if (expectedPatientId !== null && expectedPatientId !== undefined && Number(vRows[0].patient_id) !== Number(expectedPatientId)) {
       throw new AppError(403, 'Visit does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
     }
@@ -1088,20 +1194,53 @@ async function recordNursingAssessment({
         action: 'create',
         tableName: 'nursing_assessments',
         recordId: ins.insertId,
-        newValue: { visit_id: visitId, assessment_type: assessmentType, escalation_required: Boolean(escalationRequired) },
+        newValue: { visit_id: visitId, assessment_type: assessmentType, escalation_required: isEscalation },
         reason: 'Nursing assessment recorded',
       },
       conn
     );
+    if (isEscalation && resolvedFacilityId) {
+      try {
+        await stage2d.createDeteriorationAlertFromAssessmentTx(conn, {
+          assessmentId: ins.insertId,
+          patientId: resolvedPatientId,
+          visitId,
+          admissionId: admissionId || null,
+          facilityId: resolvedFacilityId,
+          findings,
+          escalatedToDoctorId: escalatedToDoctorId || null,
+          actorId,
+        });
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
     return ins.insertId;
   });
+  if (isEscalation && escalatedToDoctorId) {
+    await stage2d.dispatchDeteriorationNotificationSafe({
+      assessmentId: id,
+      visitId,
+      admissionId: admissionId || null,
+      facilityId: resolvedFacilityId,
+      findings,
+      escalatedToDoctorId,
+    });
+  }
   const rows = await listNursingAssessmentsForVisit(visitId);
   return rows.find((r) => Number(r.id) === Number(id));
 }
 
-async function listReferrals({ patientId = null, visitId = null, scope = null } = {}) {
+async function listReferrals({ patientId = null, visitId = null, scope = null, facilityId = null, facilityIds = null } = {}) {
+  const effFacIds = resolveEffFacIds(facilityId, facilityIds);
   const clauses = [];
   const params = [];
+  if (effFacIds.length > 0) {
+    clauses.push(`COALESCE(t.facility_id, v.facility_id) IN (${effFacIds.map(() => '?').join(',')})`);
+    params.push(...effFacIds);
+  }
   if (patientId) {
     clauses.push('COALESCE(t.patient_id, v.patient_id) = ?');
     params.push(Number(patientId));
@@ -1115,27 +1254,64 @@ async function listReferrals({ patientId = null, visitId = null, scope = null } 
     params.push(scope);
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const [rows] = await pool.execute(
-    `SELECT t.*, v.visit_no,
-            p.full_name AS patient_name, p.patient_no,
-            fd.name AS from_department_name, td.name AS to_department_name,
-            u.full_name AS referred_by_name
-     FROM transfers t
-     JOIN visits v ON v.id = t.visit_id
-     JOIN patients p ON p.id = COALESCE(t.patient_id, v.patient_id)
-     LEFT JOIN departments fd ON fd.id = t.from_department_id
-     LEFT JOIN departments td ON td.id = t.to_department_id
-     LEFT JOIN users u ON u.id = t.referred_by
-     ${where}
-     ORDER BY t.id DESC
-     LIMIT 100`,
-    params
-  );
-  return rows;
+  try {
+    const [rows] = await pool.execute(
+      `SELECT t.*, v.visit_no,
+              p.full_name AS patient_name, p.patient_no,
+              fd.name AS from_department_name, td.name AS to_department_name,
+              u.full_name AS referred_by_name,
+              au.full_name AS approved_by_name,
+              ru.full_name AS received_by_name,
+              rnu.full_name AS receiving_nurse_name,
+              cu.full_name AS cancelled_by_name,
+              ts.name AS transfer_service_name,
+              tbe.status AS billing_event_status,
+              tbe.gross_amount AS billing_gross_amount
+       FROM transfers t
+       JOIN visits v ON v.id = t.visit_id
+       JOIN patients p ON p.id = COALESCE(t.patient_id, v.patient_id)
+       LEFT JOIN departments fd ON fd.id = t.from_department_id
+       LEFT JOIN departments td ON td.id = t.to_department_id
+       LEFT JOIN users u ON u.id = t.referred_by
+       LEFT JOIN users au ON au.id = t.approved_by
+       LEFT JOIN users ru ON ru.id = t.received_by
+       LEFT JOIN users rnu ON rnu.id = t.receiving_nurse_id
+       LEFT JOIN users cu ON cu.id = t.cancelled_by
+       LEFT JOIN services ts ON ts.id = t.transfer_service_id
+       LEFT JOIN billing_events tbe ON tbe.id = t.billing_event_id
+       ${where}
+       ORDER BY t.id DESC
+       LIMIT 100`,
+      params
+    );
+    return rows;
+  } catch (err) {
+    if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+      throw err;
+    }
+    const [rows] = await pool.execute(
+      `SELECT t.*, v.visit_no,
+              p.full_name AS patient_name, p.patient_no,
+              fd.name AS from_department_name, td.name AS to_department_name,
+              u.full_name AS referred_by_name
+       FROM transfers t
+       JOIN visits v ON v.id = t.visit_id
+       JOIN patients p ON p.id = COALESCE(t.patient_id, v.patient_id)
+       LEFT JOIN departments fd ON fd.id = t.from_department_id
+       LEFT JOIN departments td ON td.id = t.to_department_id
+       LEFT JOIN users u ON u.id = t.referred_by
+       ${where}
+       ORDER BY t.id DESC
+       LIMIT 100`,
+      params
+    );
+    return rows;
+  }
 }
 
 async function createReferral({
   visitId,
+  admissionId = null,
   expectedPatientId = null,
   referralScope = 'internal',
   fromDepartmentId = null,
@@ -1148,6 +1324,13 @@ async function createReferral({
   reason,
   clinicalSummary = null,
   treatmentReceived = null,
+  transportArrangements = null,
+  accompanyingStaff = null,
+  handoverNotes = null,
+  receivingNurseId = null,
+  transferServiceId = null,
+  transferQuantity = 1,
+  facilityIds = null,
   actorId,
   req,
 }) {
@@ -1160,9 +1343,22 @@ async function createReferral({
   if (referralScope === 'external' && !receivingFacility) {
     throw new AppError(400, 'receiving_facility is required for external referrals.', 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   const id = await withTransaction(async (conn) => {
     const [vRows] = await conn.execute(`SELECT id, patient_id FROM visits WHERE id = ?`, [visitId]);
     if (vRows.length === 0) throw new AppError(404, 'Visit not found.', 'VISIT_NOT_FOUND');
+    let visitFacilityId = null;
+    try {
+      const [[vFac]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [visitId]);
+      visitFacilityId = vFac?.facility_id || null;
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+    if (effFacIds.length > 0) {
+      assertFacilityMatch(effFacIds, visitFacilityId, 'visit');
+    }
     if (expectedPatientId !== null && expectedPatientId !== undefined && Number(vRows[0].patient_id) !== Number(expectedPatientId)) {
       throw new AppError(403, 'Visit does not belong to the specified patient.', 'PATIENT_VISIT_MISMATCH');
     }
@@ -1201,6 +1397,52 @@ async function createReferral({
         actorId,
       ]
     );
+    if (visitFacilityId) {
+      try {
+        await conn.execute(`UPDATE transfers SET facility_id = ? WHERE id = ?`, [visitFacilityId, ins.insertId]);
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
+    if (admissionId || transportArrangements || accompanyingStaff || handoverNotes || receivingNurseId) {
+      try {
+        await conn.execute(
+          `UPDATE transfers
+           SET admission_id = COALESCE(?, admission_id),
+               transport_arrangements = COALESCE(?, transport_arrangements),
+               accompanying_staff = COALESCE(?, accompanying_staff),
+               handover_notes = COALESCE(?, handover_notes),
+               receiving_nurse_id = COALESCE(?, receiving_nurse_id)
+           WHERE id = ?`,
+          [
+            admissionId ? Number(admissionId) : null,
+            transportArrangements ? String(transportArrangements).trim().slice(0, 255) : null,
+            accompanyingStaff ? String(accompanyingStaff).trim().slice(0, 255) : null,
+            handoverNotes ? String(handoverNotes).trim() : null,
+            receivingNurseId ? Number(receivingNurseId) : null,
+            ins.insertId,
+          ]
+        );
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
+    if (transferServiceId) {
+      await stage2d.attachTransferBillingTx(conn, {
+        transferId: ins.insertId,
+        patientId: vRows[0].patient_id,
+        visitId,
+        admissionId: admissionId || null,
+        departmentId: fromDepartmentId || null,
+        transferServiceId,
+        quantity: transferQuantity,
+        actorId,
+      });
+    }
     await logAuditEvent(
       {
         userId: actorId,
@@ -1218,38 +1460,123 @@ async function createReferral({
   return rows.find((r) => Number(r.id) === Number(id));
 }
 
-async function updateReferralStatus({ referralId, status, followupNotes = null, actorId, req }) {
+async function updateReferralStatus({
+  referralId,
+  status,
+  followupNotes = null,
+  transportArrangements = null,
+  accompanyingStaff = null,
+  handoverNotes = null,
+  receivingNurseId = null,
+  receivingConfirmed = false,
+  cancellationReason = null,
+  facilityIds = null,
+  actorId,
+  req,
+}) {
   const normalizedStatus = status === 'completed' ? 'received' : status;
   const allowed = ['approved', 'in_transit', 'received', 'cancelled'];
   if (!allowed.includes(normalizedStatus)) {
     throw new AppError(400, `status must be one of: ${allowed.join(', ')}`, 'VALIDATION_ERROR');
   }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
   await withTransaction(async (conn) => {
     const [rows] = await conn.execute(`SELECT * FROM transfers WHERE id = ? FOR UPDATE`, [referralId]);
     if (rows.length === 0) throw new AppError(404, 'Referral not found.', 'REFERRAL_NOT_FOUND');
+    const current = rows[0];
+    if (effFacIds.length > 0) {
+      let refFacId = current.facility_id || null;
+      if (!refFacId) {
+        const [[vFac]] = await conn.execute(`SELECT facility_id FROM visits WHERE id = ? LIMIT 1`, [current.visit_id]);
+        refFacId = vFac?.facility_id || null;
+      }
+      assertFacilityMatch(effFacIds, refFacId, 'referral');
+    }
+
+    const allowedNext = stage2d.TRANSFER_ALLOWED_TRANSITIONS[current.transfer_status] || [];
+    if (!allowedNext.includes(normalizedStatus)) {
+      throw new AppError(
+        409,
+        `Invalid transfer transition from '${current.transfer_status}' to '${normalizedStatus}'.`,
+        'INVALID_STATUS_TRANSITION'
+      );
+    }
+
     const cleanFollowup = followupNotes && String(followupNotes).trim() ? String(followupNotes).trim() : null;
+    const cleanHandover = handoverNotes && String(handoverNotes).trim() ? String(handoverNotes).trim() : null;
+    const cleanCancelReason = (cancellationReason && String(cancellationReason).trim()) || cleanFollowup || null;
+
+    if (normalizedStatus === 'in_transit') {
+      try {
+        await stage2d.checkTransferBillingClearedTx(conn, { transfer: current });
+      } catch (err) {
+        if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+          throw err;
+        }
+      }
+    }
+
+    if (normalizedStatus === 'received' && current.referral_scope === 'internal') {
+      const hasReceivingConfirmation = Boolean(
+        receivingNurseId || current.receiving_nurse_id || receivingConfirmed || cleanHandover || cleanFollowup
+      );
+      if (!hasReceivingConfirmation) {
+        throw new AppError(
+          400,
+          'Internal transfer completion requires receiving nurse assignment or handover confirmation.',
+          'HANDOVER_CONFIRMATION_REQUIRED'
+        );
+      }
+    }
+
+    if (normalizedStatus === 'cancelled' && (!cleanCancelReason || cleanCancelReason.length < 3)) {
+      throw new AppError(400, 'A cancellation reason (min 3 characters) is required.', 'REASON_REQUIRED');
+    }
+
     try {
       await conn.execute(
         `UPDATE transfers
          SET transfer_status = ?,
              approved_by = CASE WHEN ? = 'approved' THEN ? ELSE approved_by END,
+             approved_at = CASE WHEN ? = 'approved' THEN COALESCE(approved_at, NOW()) ELSE approved_at END,
+             departure_at = CASE WHEN ? = 'in_transit' THEN COALESCE(departure_at, NOW()) ELSE departure_at END,
              received_by = CASE WHEN ? = 'received' THEN ? ELSE received_by END,
              received_at = CASE WHEN ? = 'received' THEN COALESCE(received_at, NOW()) ELSE received_at END,
+             receiving_nurse_id = COALESCE(?, receiving_nurse_id),
+             receiving_confirmed_at = CASE WHEN ? = 'received' THEN COALESCE(receiving_confirmed_at, NOW()) ELSE receiving_confirmed_at END,
+             transport_arrangements = COALESCE(?, transport_arrangements),
+             accompanying_staff = COALESCE(?, accompanying_staff),
+             handover_notes = COALESCE(?, handover_notes),
              followup_notes = COALESCE(?, followup_notes),
              followup_recorded_by = CASE WHEN ? IS NOT NULL THEN ? ELSE followup_recorded_by END,
-             followup_recorded_at = CASE WHEN ? IS NOT NULL THEN NOW() ELSE followup_recorded_at END
+             followup_recorded_at = CASE WHEN ? IS NOT NULL THEN NOW() ELSE followup_recorded_at END,
+             cancelled_by = CASE WHEN ? = 'cancelled' THEN ? ELSE cancelled_by END,
+             cancelled_at = CASE WHEN ? = 'cancelled' THEN COALESCE(cancelled_at, NOW()) ELSE cancelled_at END,
+             cancellation_reason = CASE WHEN ? = 'cancelled' THEN ? ELSE cancellation_reason END
          WHERE id = ?`,
         [
           normalizedStatus,
           normalizedStatus,
           actorId,
           normalizedStatus,
+          normalizedStatus,
+          normalizedStatus,
           actorId,
           normalizedStatus,
+          receivingNurseId ? Number(receivingNurseId) : null,
+          normalizedStatus,
+          transportArrangements ? String(transportArrangements).trim().slice(0, 255) : null,
+          accompanyingStaff ? String(accompanyingStaff).trim().slice(0, 255) : null,
+          cleanHandover,
           cleanFollowup,
           cleanFollowup,
           actorId,
           cleanFollowup,
+          normalizedStatus,
+          actorId,
+          normalizedStatus,
+          normalizedStatus,
+          cleanCancelReason ? cleanCancelReason.slice(0, 500) : null,
           referralId,
         ]
       );

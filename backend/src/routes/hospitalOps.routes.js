@@ -59,4 +59,22 @@ router.get('/management/staff-workload', authenticateUser, requireAnyPermission(
 router.get('/management/resources', authenticateUser, requireAnyPermission('reports.view', 'hmis.view'), mgmtCtrl.getResources);
 router.get('/management/export', authenticateUser, requireAnyPermission('reports.view', 'hmis.export'), mgmtCtrl.exportReport);
 
+// Stage 2B — Bed Lifecycle, Cleaning, Maintenance & Reservations
+router.get('/beds/lifecycle', authenticateUser, requireAnyPermission('beds.status.view', 'admissions.view', 'admissions.manage'), ctrl.getBedLifecycleBoard);
+router.post('/beds/:bedId/cleaning', authenticateUser, requirePermission('beds.cleaning.manage'), ctrl.createBedCleaningTask);
+router.post('/beds/cleaning/:taskId/start', authenticateUser, requirePermission('beds.cleaning.manage'), ctrl.startBedCleaningTask);
+router.post('/beds/cleaning/:taskId/complete', authenticateUser, requirePermission('beds.cleaning.manage'), ctrl.completeBedCleaningTask);
+router.post('/beds/cleaning/:taskId/verify', authenticateUser, requirePermission('beds.cleaning.verify'), ctrl.verifyBedCleaningTask);
+router.post('/beds/:bedId/maintenance', authenticateUser, requirePermission('beds.maintenance.manage'), ctrl.reportBedMaintenance);
+router.post('/beds/maintenance/:ticketId/start', authenticateUser, requirePermission('beds.maintenance.manage'), ctrl.startBedMaintenance);
+router.post('/beds/maintenance/:ticketId/complete', authenticateUser, requirePermission('beds.maintenance.manage'), ctrl.completeBedMaintenance);
+router.post('/beds/:bedId/reservations', authenticateUser, requirePermission('beds.reservations.manage'), ctrl.createBedReservation);
+router.post('/beds/reservations/:reservationId/release', authenticateUser, requirePermission('beds.reservations.manage'), ctrl.releaseBedReservation);
+
+// Stage 2D — Inpatient Deterioration Alerts & Responsible Nurse Assignment
+router.get('/deterioration-alerts', authenticateUser, requireAnyPermission('clinical_alerts.deterioration.manage', 'admissions.view', 'nursing.procedures.record'), ctrl.listDeteriorationAlerts);
+router.post('/deterioration-alerts/:alertId/transition', authenticateUser, requirePermission('clinical_alerts.deterioration.manage'), ctrl.transitionDeteriorationAlert);
+router.get('/admissions/:id/nurse-assignments', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage', 'admissions.nurse.assign'), ctrl.listAdmissionNurseHistory);
+router.post('/admissions/:id/assign-nurse', authenticateUser, requirePermission('admissions.nurse.assign'), ctrl.assignAdmissionNurse);
+
 module.exports = router;

@@ -10,7 +10,10 @@ router.patch('/accounts/:id/status', authenticateUser, requirePermission('portal
 
 // Patient / Guardian self-service endpoints
 router.get('/me', authenticateUser, requirePermission('portal.self.view'), ctrl.getDashboard);
+router.get('/booking-options', authenticateUser, requirePermission('portal.appointments.manage'), ctrl.getBookingOptions);
+router.get('/available-slots', authenticateUser, requirePermission('portal.appointments.manage'), ctrl.getAvailableSlots);
 router.post('/appointments', authenticateUser, requirePermission('portal.appointments.manage'), ctrl.bookAppointment);
+router.post('/appointments/:id/reschedule', authenticateUser, requirePermission('portal.appointments.manage'), ctrl.rescheduleAppointment);
 router.post('/appointments/:id/cancel', authenticateUser, requirePermission('portal.appointments.manage'), ctrl.cancelAppointment);
 router.get('/documents/:id/content', authenticateUser, requirePermission('portal.self.view'), ctrl.downloadDocument);
 router.get('/ips', authenticateUser, requirePermission('portal.self.view'), ctrl.getIps);

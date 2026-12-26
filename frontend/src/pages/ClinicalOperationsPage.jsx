@@ -30,7 +30,19 @@ export default function ClinicalOperationsPage() {
   const canInvestigate = hasPermission(user, 'incidents.investigate');
   const canIssueCert = hasPermission(user, 'certificates.issue');
 
-  const [refForm, setRefForm] = useState({ visit_id: '', referral_scope: 'internal', to_department_id: '', receiving_facility: '', urgency: 'routine', reason: '' });
+  const [refForm, setRefForm] = useState({
+    visit_id: '',
+    referral_scope: 'internal',
+    to_department_id: '',
+    receiving_facility: '',
+    urgency: 'routine',
+    reason: '',
+    transport_arrangements: '',
+    accompanying_staff: '',
+    handover_notes: '',
+    transfer_service_id: '',
+    transfer_quantity: '1',
+  });
   const [conForm, setConForm] = useState({ patient_id: '', visit_id: '', procedure_name: '', consent_status: 'consented', refusal_reason: '', patient_or_guardian_name: '', signature_method: 'digital' });
   const [incForm, setIncForm] = useState({ patient_id: '', visit_id: '', incident_type: '', severity: 'moderate', description: '', immediate_action: '' });
   const [invForm, setInvForm] = useState({ id: '', investigation_status: 'resolved', investigation_findings: '', corrective_action: '' });
@@ -67,9 +79,26 @@ export default function ClinicalOperationsPage() {
         ...refForm,
         visit_id: Number(refForm.visit_id),
         to_department_id: refForm.to_department_id ? Number(refForm.to_department_id) : null,
+        transport_arrangements: refForm.transport_arrangements || undefined,
+        accompanying_staff: refForm.accompanying_staff || undefined,
+        handover_notes: refForm.handover_notes || undefined,
+        transfer_service_id: refForm.transfer_service_id ? Number(refForm.transfer_service_id) : undefined,
+        transfer_quantity: refForm.transfer_quantity ? Number(refForm.transfer_quantity) : 1,
       });
-      setFeedback('Referral created.');
-      setRefForm({ visit_id: '', referral_scope: 'internal', to_department_id: '', receiving_facility: '', urgency: 'routine', reason: '' });
+      setFeedback('Referral / transfer created.');
+      setRefForm({
+        visit_id: '',
+        referral_scope: 'internal',
+        to_department_id: '',
+        receiving_facility: '',
+        urgency: 'routine',
+        reason: '',
+        transport_arrangements: '',
+        accompanying_staff: '',
+        handover_notes: '',
+        transfer_service_id: '',
+        transfer_quantity: '1',
+      });
       await loadTab();
     } catch (err) {
       setError(err?.response?.data?.error?.message || 'Failed to create referral.');
@@ -197,6 +226,11 @@ export default function ClinicalOperationsPage() {
                 <option value="emergency">Emergency</option>
               </select>
               <input type="text" required placeholder="Referral Reason & Clinical Summary" value={refForm.reason} onChange={(e) => setRefForm({ ...refForm, reason: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <input type="text" placeholder="Transport Arrangements (e.g. Ambulance)" value={refForm.transport_arrangements} onChange={(e) => setRefForm({ ...refForm, transport_arrangements: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <input type="text" placeholder="Accompanying Staff" value={refForm.accompanying_staff} onChange={(e) => setRefForm({ ...refForm, accompanying_staff: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <input type="text" placeholder="Handover Notes" value={refForm.handover_notes} onChange={(e) => setRefForm({ ...refForm, handover_notes: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <input type="number" min="1" placeholder="Transfer Service ID (optional, e.g. 3428)" value={refForm.transfer_service_id} onChange={(e) => setRefForm({ ...refForm, transfer_service_id: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <input type="number" min="1" placeholder="Service Qty / km" value={refForm.transfer_quantity} onChange={(e) => setRefForm({ ...refForm, transfer_quantity: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white">Create Referral</button>
             </form>
           )}
@@ -220,7 +254,11 @@ export default function ClinicalOperationsPage() {
                     <td className="px-4 py-2">{r.to_department_name || r.receiving_facility || '-'}</td>
                     <td className="px-4 py-2 text-xs">
                       <div>{r.reason}</div>
+                      {r.transport_arrangements && <div className="text-slate-600 mt-0.5">Transport: {r.transport_arrangements} {r.accompanying_staff ? `(${r.accompanying_staff})` : ''}</div>}
+                      {r.handover_notes && <div className="text-slate-600 mt-0.5">Handover: {r.handover_notes}</div>}
+                      {r.transfer_service_name && <div className="text-indigo-700 mt-0.5">Service: {r.transfer_service_name} ({Number(r.extra_cost || 0).toLocaleString()} RWF · {r.billing_event_status || 'pending'})</div>}
                       {r.followup_notes && <div className="text-emerald-700 mt-0.5">Follow-up: {r.followup_notes}</div>}
+                      {r.cancellation_reason && <div className="text-red-700 mt-0.5">Cancelled: {r.cancellation_reason}</div>}
                     </td>
                     <td className="px-4 py-2 font-medium">{r.transfer_status}</td>
                     {canManageReferrals && (
@@ -229,34 +267,85 @@ export default function ClinicalOperationsPage() {
                           <div className="flex flex-wrap justify-end items-center gap-1">
                             <input
                               type="text"
-                              placeholder="Follow-up note..."
+                              placeholder="Handover / follow-up / reason..."
                               value={followupDrafts[r.id] || ''}
                               onChange={(e) => setFollowupDrafts((p) => ({ ...p, [r.id]: e.target.value }))}
-                              className="rounded border border-slate-300 px-2 py-1 text-xs w-32"
+                              className="rounded border border-slate-300 px-2 py-1 text-xs w-36"
                             />
-                            {r.transfer_status === 'pending' && (
+                            {['requested', 'pending'].includes(r.transfer_status) && (
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await opsService.updateReferralStatus(r.id, 'approved', followupDrafts[r.id] || undefined);
-                                  setFeedback('Referral approved.');
-                                  await loadTab();
+                                  try {
+                                    setError('');
+                                    await opsService.updateReferralStatus(r.id, 'approved', followupDrafts[r.id] || undefined);
+                                    setFeedback('Transfer approved.');
+                                    await loadTab();
+                                  } catch (err) {
+                                    setError(err?.response?.data?.error?.message || 'Failed to approve transfer.');
+                                  }
                                 }}
                                 className="rounded bg-blue-50 border border-blue-200 px-2 py-1 text-xs text-blue-700 font-medium"
                               >
                                 Approve
                               </button>
                             )}
+                            {r.transfer_status === 'approved' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    setError('');
+                                    await opsService.updateReferralStatus(r.id, 'in_transit', { handover_notes: followupDrafts[r.id] || undefined });
+                                    setFeedback('Transfer dispatched (in transit).');
+                                    await loadTab();
+                                  } catch (err) {
+                                    setError(err?.response?.data?.error?.message || 'Failed to dispatch transfer.');
+                                  }
+                                }}
+                                className="rounded bg-amber-50 border border-amber-200 px-2 py-1 text-xs text-amber-800 font-medium"
+                              >
+                                Dispatch / In Transit
+                              </button>
+                            )}
+                            {r.transfer_status === 'in_transit' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    setError('');
+                                    await opsService.updateReferralStatus(r.id, 'received', {
+                                      handover_notes: followupDrafts[r.id] || undefined,
+                                      receiving_confirmed: true,
+                                    });
+                                    setFeedback('Transfer received and handover confirmed.');
+                                    await loadTab();
+                                  } catch (err) {
+                                    setError(err?.response?.data?.error?.message || 'Failed to complete transfer.');
+                                  }
+                                }}
+                                className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1 text-xs text-emerald-700 font-medium"
+                              >
+                                Confirm Received
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={async () => {
-                                await opsService.updateReferralStatus(r.id, 'received', followupDrafts[r.id] || undefined);
-                                setFeedback('Referral marked received with follow-up.');
-                                await loadTab();
+                                try {
+                                  setError('');
+                                  await opsService.updateReferralStatus(r.id, 'cancelled', {
+                                    cancellation_reason: followupDrafts[r.id] || 'Cancelled by clinician',
+                                  });
+                                  setFeedback('Transfer cancelled.');
+                                  await loadTab();
+                                } catch (err) {
+                                  setError(err?.response?.data?.error?.message || 'Failed to cancel transfer.');
+                                }
                               }}
-                              className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1 text-xs text-emerald-700 font-medium"
+                              className="rounded bg-red-50 border border-red-200 px-2 py-1 text-xs text-red-700 font-medium"
                             >
-                              Complete / Received
+                              Cancel
                             </button>
                           </div>
                         )}

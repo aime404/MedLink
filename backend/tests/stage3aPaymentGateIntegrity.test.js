@@ -192,6 +192,8 @@ describe('MEDLINK Stage 3A — Payment Gate Integrity, Verified Arrangements & U
       }
       if (bedIds.length > 0) {
         const ph = bedIds.map(() => '?').join(',');
+        await pool.execute(`DELETE FROM bed_status_history WHERE bed_id IN (${ph})`, bedIds);
+        await pool.execute(`DELETE FROM bed_cleaning_tasks WHERE bed_id IN (${ph})`, bedIds);
         await pool.execute(`DELETE FROM beds WHERE id IN (${ph})`, bedIds);
       }
       if (createdPatientIds.length > 0) {

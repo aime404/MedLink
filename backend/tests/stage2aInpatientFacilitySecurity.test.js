@@ -259,13 +259,15 @@ test('MEDLINK Stage 2A — Inpatient Multi-Facility Security & Isolation (medlin
     });
     assert.equal(disRes.status, 200);
     const [[releasedBed]] = await pool.execute(`SELECT status FROM beds WHERE id = ?`, [bedA2]);
-    assert.equal(releasedBed.status, 'available');
+    assert.equal(releasedBed.status, 'cleaning');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     if (createdUserIds.length) {
       await pool.execute(`DELETE FROM audit_logs WHERE user_id IN (${createdUserIds.map(() => '?').join(',')})`, createdUserIds);
     }
     if (createdAdmissionIds.length) {
+      await pool.execute(`DELETE FROM bed_status_history WHERE bed_id IN (${createdBedIds.map(() => '?').join(',')})`, createdBedIds);
+      await pool.execute(`DELETE FROM bed_cleaning_tasks WHERE bed_id IN (${createdBedIds.map(() => '?').join(',')})`, createdBedIds);
       await pool.execute(`DELETE FROM bed_transfers WHERE admission_id IN (${createdAdmissionIds.map(() => '?').join(',')})`, createdAdmissionIds);
       await pool.execute(`DELETE FROM admissions WHERE id IN (${createdAdmissionIds.map(() => '?').join(',')})`, createdAdmissionIds);
     }

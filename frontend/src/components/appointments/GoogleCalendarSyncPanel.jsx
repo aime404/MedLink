@@ -8,6 +8,7 @@ import {
 export default function GoogleCalendarSyncPanel({ canConnect = false }) {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
+  const [feedback, setFeedback] = useState('');
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -21,6 +22,14 @@ export default function GoogleCalendarSyncPanel({ canConnect = false }) {
   }, []);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const gcalStatus = params.get('gcal_status');
+    const gcalReason = params.get('gcal_reason');
+    if (gcalStatus === 'connected') {
+      setFeedback('Google Calendar connected successfully.');
+    } else if (gcalStatus === 'error') {
+      setError(`Google Calendar connection failed (${gcalReason || 'oauth_failed'}).`);
+    }
     load();
   }, [load]);
 
@@ -30,7 +39,7 @@ export default function GoogleCalendarSyncPanel({ canConnect = false }) {
     try {
       const res = await getGoogleOAuthUrl();
       if (res?.authorization_url) {
-        window.open(res.authorization_url, '_blank', 'noopener,noreferrer');
+        window.location.assign(res.authorization_url);
       }
     } catch (err) {
       setError(err?.response?.data?.message || 'Google Calendar OAuth is not configured.');
@@ -91,6 +100,7 @@ export default function GoogleCalendarSyncPanel({ canConnect = false }) {
           ))}
         </div>
       </div>
+      {feedback && <div className="text-emerald-700 font-medium">{feedback}</div>}
       {error && <div className="text-rose-700">{error}</div>}
       <p className="text-[11px] text-slate-500">
         MEDLINK remains the authoritative scheduling source. Calendar events omit diagnoses, prescriptions, and clinical PHI.

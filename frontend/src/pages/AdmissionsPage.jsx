@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { hasAnyPermission, hasPermission } from '../utils/permissions';
 import * as opsService from '../services/operationsService';
 import { getClinicalCatalogs } from '../services/consultationsService';
+import BedLifecyclePanel from '../components/inpatient/BedLifecyclePanel';
 
 export default function AdmissionsPage() {
   const { user } = useAuth();
@@ -41,6 +42,10 @@ export default function AdmissionsPage() {
   });
   const [dischargeReqNotes, setDischargeReqNotes] = useState('');
   const [dischargeForm, setDischargeForm] = useState({ discharge_diagnosis: '', discharge_summary: '', discharge_instructions: '' });
+  const [nurseHistory, setNurseHistory] = useState([]);
+  const [nurseForm, setNurseForm] = useState({ nurse_id: '', handover_notes: '' });
+  const [deteriorationAlerts, setDeteriorationAlerts] = useState([]);
+  const [alertNotesDraft, setAlertNotesDraft] = useState({});
 
   const canCreate = hasAnyPermission(user, ['admissions.create', 'admissions.manage']);
   const canUpdate = hasAnyPermission(user, ['admissions.update', 'admissions.manage']);
@@ -50,6 +55,8 @@ export default function AdmissionsPage() {
   const canNursingAssess = hasAnyPermission(user, ['triage.record', 'nursing.procedures.record', 'admissions.update']);
   const canRequestConsumables = hasAnyPermission(user, ['nursing.procedures.record', 'consultations.create', 'admissions.update']);
   const canIssueConsumables = hasAnyPermission(user, ['inventory.issue', 'nursing.procedures.record']);
+  const canAssignNurse = hasPermission(user, 'admissions.nurse.assign');
+  const canManageDeteriorationAlerts = hasPermission(user, 'clinical_alerts.deterioration.manage');
 
   const loadAll = useCallback(async () => {
     try {
@@ -79,18 +86,57 @@ export default function AdmissionsPage() {
   async function selectAdmission(id) {
     try {
       setError('');
-      const [detail, fin, consList, consCat] = await Promise.all([
+      const [detail, fin, consList, consCat, nHist] = await Promise.all([
         opsService.getAdmissionDetail(id),
         opsService.getAdmissionFinancialSummary(id).catch(() => null),
         opsService.listAdmissionConsumables(id).catch(() => []),
         opsService.listConsumables().catch(() => []),
+        opsService.listAdmissionNurseHistory(id).catch(() => []),
       ]);
       setSelected(detail);
       setFinSummary(fin);
       setConsumableOrders(consList || []);
       setConsumableCatalog(consCat || []);
+      setNurseHistory(nHist || []);
+      if (detail?.admission?.visit_id) {
+        const alerts = await opsService.listDeteriorationAlerts({ visit_id: detail.admission.visit_id }).catch(() => []);
+        setDeteriorationAlerts(alerts || []);
+      } else {
+        setDeteriorationAlerts([]);
+      }
     } catch (err) {
       setError(err?.response?.data?.error?.message || 'Failed to load admission detail.');
+    }
+  }
+
+  async function handleAssignNurse(e) {
+    e.preventDefault();
+    if (!selected?.admission?.id || !nurseForm.nurse_id) return;
+    try {
+      setError('');
+      setFeedback('');
+      await opsService.assignAdmissionNurse(selected.admission.id, {
+        nurse_id: Number(nurseForm.nurse_id),
+        handover_notes: nurseForm.handover_notes || undefined,
+      });
+      setNurseForm({ nurse_id: '', handover_notes: '' });
+      setFeedback('Responsible nurse assigned and handover recorded.');
+      await selectAdmission(selected.admission.id);
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Failed to assign responsible nurse.');
+    }
+  }
+
+  async function handleAlertTransition(alertId, action) {
+    if (!selected?.admission?.id) return;
+    try {
+      setError('');
+      setFeedback('');
+      await opsService.transitionDeteriorationAlert(alertId, action, alertNotesDraft[alertId] || undefined);
+      setFeedback(`Deterioration alert ${action}.`);
+      await selectAdmission(selected.admission.id);
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || `Failed to mark alert ${action}.`);
     }
   }
 
@@ -793,6 +839,109 @@ export default function AdmissionsPage() {
               </div>
             </div>
 
+            {/* Stage 2D: Responsible Nurse Assignment & Clinical Deterioration Alerts */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-3 rounded-lg border border-slate-200 p-4">
+                <h3 className="text-sm font-semibold text-slate-800">
+                  Responsible Nurse &amp; Shift Handover
+                </h3>
+                {canAssignNurse && selected.admission.status === 'admitted' && (
+                  <form onSubmit={handleAssignNurse} className="space-y-2">
+                    <input
+                      type="number"
+                      min="1"
+                      required
+                      placeholder="Responsible Nurse User ID"
+                      value={nurseForm.nurse_id}
+                      onChange={(e) => setNurseForm({ ...nurseForm, nurse_id: e.target.value })}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Shift handover notes..."
+                      value={nurseForm.handover_notes}
+                      onChange={(e) => setNurseForm({ ...nurseForm, handover_notes: e.target.value })}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                    />
+                    <button type="submit" className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700">
+                      Assign / Handover Nurse
+                    </button>
+                  </form>
+                )}
+                <div className="space-y-1.5 max-h-32 overflow-y-auto pt-1">
+                  {nurseHistory.map((nh) => (
+                    <div key={nh.id} className="rounded bg-slate-50 p-2 text-xs text-slate-700">
+                      <span className="font-semibold">{nh.nurse_name}</span>{' '}
+                      {Number(nh.is_active) === 1 ? (
+                        <span className="text-emerald-700 font-semibold">(Current)</span>
+                      ) : (
+                        <span className="text-slate-400">(Previous)</span>
+                      )}
+                      {nh.handover_notes ? <div className="text-slate-600">Handover: {nh.handover_notes}</div> : null}
+                      <div className="text-[11px] text-slate-400">Assigned by {nh.assigned_by_name}</div>
+                    </div>
+                  ))}
+                  {nurseHistory.length === 0 && (
+                    <div className="text-xs text-slate-400">No responsible nurse assignment recorded yet.</div>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-3 rounded-lg border border-slate-200 p-4">
+                <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600" /> Clinical Deterioration Alerts
+                </h3>
+                <div className="space-y-2 max-h-48 overflow-y-auto">
+                  {deteriorationAlerts.map((al) => (
+                    <div key={al.id} className="rounded border border-slate-200 bg-slate-50 p-2 text-xs space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-slate-800">{al.title}</span>
+                        <span className="uppercase font-semibold text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">{al.status}</span>
+                      </div>
+                      <div className="text-slate-600">{al.description}</div>
+                      {canManageDeteriorationAlerts && al.status !== 'resolved' && (
+                        <div className="flex flex-wrap items-center gap-1 pt-1">
+                          <input
+                            type="text"
+                            placeholder="Resolution / action note..."
+                            value={alertNotesDraft[al.id] || ''}
+                            onChange={(e) => setAlertNotesDraft((p) => ({ ...p, [al.id]: e.target.value }))}
+                            className="rounded border border-slate-300 px-2 py-1 text-xs flex-1 min-w-[120px]"
+                          />
+                          {al.status === 'open' && (
+                            <button
+                              type="button"
+                              onClick={() => handleAlertTransition(al.id, 'acknowledged')}
+                              className="rounded bg-blue-50 border border-blue-200 px-2 py-1 text-[11px] text-blue-700 font-medium"
+                            >
+                              Acknowledge
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleAlertTransition(al.id, 'escalated')}
+                            className="rounded bg-amber-50 border border-amber-200 px-2 py-1 text-[11px] text-amber-800 font-medium"
+                          >
+                            Escalate
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAlertTransition(al.id, 'resolved')}
+                            className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1 text-[11px] text-emerald-700 font-medium"
+                          >
+                            Resolve
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {deteriorationAlerts.length === 0 && (
+                    <div className="text-xs text-slate-400">No deterioration alerts for this visit.</div>
+                  )}
+                </div>
+              </div>
+            </div>
+
             {/* Stage 3B: Admission Financial Summary & Consumables */}
             {finSummary && (
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2">
@@ -914,6 +1063,16 @@ export default function AdmissionsPage() {
             )}
           </div>
         </div>
+      )}
+
+      {hasAnyPermission(user, ['beds.status.view', 'admissions.view', 'admissions.manage']) && (
+        <BedLifecyclePanel
+          canManageCleaning={hasPermission(user, 'beds.cleaning.manage')}
+          canVerifyCleaning={hasPermission(user, 'beds.cleaning.verify')}
+          canManageMaintenance={hasPermission(user, 'beds.maintenance.manage')}
+          canManageReservations={hasPermission(user, 'beds.reservations.manage')}
+          onChanged={loadAll}
+        />
       )}
     </div>
   );

@@ -352,10 +352,27 @@ async function getAppointmentsAnalytics({
   departmentId = null,
   doctorId = null,
   status = null,
+  facilityIds = null,
+  allowedDepartmentIds = null,
 } = {}) {
   const today = getTodayIsoDate();
   const conditions = [];
   const params = [];
+
+  if (Array.isArray(facilityIds) && facilityIds.length > 0) {
+    const cleanFac = facilityIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (cleanFac.length > 0) {
+      conditions.push(`COALESCE(a.facility_id, d.facility_id) IN (${cleanFac.map(() => '?').join(',')})`);
+      params.push(...cleanFac);
+    }
+  }
+  if (Array.isArray(allowedDepartmentIds) && allowedDepartmentIds.length > 0) {
+    const cleanDepts = allowedDepartmentIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (cleanDepts.length > 0) {
+      conditions.push(`a.department_id IN (${cleanDepts.map(() => '?').join(',')})`);
+      params.push(...cleanDepts);
+    }
+  }
 
   if (from) {
     conditions.push('a.appointment_date >= ?');
@@ -391,6 +408,7 @@ async function getAppointmentsAnalytics({
        SUM(CASE WHEN a.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
        SUM(CASE WHEN a.status = 'no_show' THEN 1 ELSE 0 END) AS no_show
      FROM appointments a
+     LEFT JOIN departments d ON d.id = a.department_id
      ${whereClause}`,
     [today, ...params]
   );
@@ -422,6 +440,7 @@ async function getAppointmentsAnalytics({
        SUM(CASE WHEN a.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
        SUM(CASE WHEN a.status = 'no_show' THEN 1 ELSE 0 END) AS no_show
      FROM appointments a
+     LEFT JOIN departments d ON d.id = a.department_id
      LEFT JOIN users u ON u.id = a.doctor_id
      ${whereClause}
      GROUP BY a.doctor_id, u.full_name
@@ -438,6 +457,7 @@ async function getAppointmentsAnalytics({
        SUM(CASE WHEN a.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
        SUM(CASE WHEN a.status = 'no_show' THEN 1 ELSE 0 END) AS no_show
      FROM appointments a
+     LEFT JOIN departments d ON d.id = a.department_id
      ${whereClause}
      GROUP BY a.appointment_date
      ORDER BY a.appointment_date ASC`,

@@ -48,6 +48,32 @@ async function getDashboard(req, res, next) {
   } catch (err) { return next(err); }
 }
 
+async function getBookingOptions(req, res, next) {
+  try {
+    const data = await svc.getPortalBookingOptions({
+      userId: req.user.id,
+      patientId: parsePositiveInt(req.query.patient_id),
+      facilityId: parsePositiveInt(req.query.facility_id),
+      departmentId: parsePositiveInt(req.query.department_id),
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function getAvailableSlots(req, res, next) {
+  try {
+    const data = await svc.getPortalAvailableSlots({
+      userId: req.user.id,
+      patientId: parsePositiveInt(req.query.patient_id),
+      facilityId: parsePositiveInt(req.query.facility_id),
+      departmentId: parsePositiveInt(req.query.department_id),
+      doctorId: parsePositiveInt(req.query.doctor_id),
+      appointmentDate: req.query.appointment_date,
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
 async function bookAppointment(req, res, next) {
   try {
     const data = await svc.bookPortalAppointment({
@@ -56,12 +82,29 @@ async function bookAppointment(req, res, next) {
       facilityId: parsePositiveInt(req.body?.facility_id),
       departmentId: parsePositiveInt(req.body?.department_id),
       doctorId: parsePositiveInt(req.body?.doctor_id),
+      serviceId: parsePositiveInt(req.body?.service_id),
       appointmentDate: req.body?.appointment_date,
       appointmentTime: req.body?.appointment_time,
       reason: req.body?.reason,
       requestMeta: extractRequestMeta(req),
     });
     return res.status(201).json({ success: true, data });
+  } catch (err) { return next(err); }
+}
+
+async function rescheduleAppointment(req, res, next) {
+  try {
+    const appointmentId = parsePositiveInt(req.params.id);
+    if (!appointmentId) throw new AppError(400, 'Invalid appointment ID.', 'VALIDATION_ERROR');
+    const data = await svc.requestPortalReschedule({
+      userId: req.user.id,
+      appointmentId,
+      appointmentDate: req.body?.appointment_date,
+      appointmentTime: req.body?.appointment_time,
+      reason: req.body?.reason,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data });
   } catch (err) { return next(err); }
 }
 
@@ -121,7 +164,10 @@ module.exports = {
   activateAccount,
   setAccountStatus,
   getDashboard,
+  getBookingOptions,
+  getAvailableSlots,
   bookAppointment,
+  rescheduleAppointment,
   cancelAppointment,
   downloadDocument,
   getIps,

@@ -131,7 +131,53 @@ function resolveReportFacilityScope(user, requiredPermissions = [], requestedFac
   };
 }
 
+function resolveAppointmentScope(user, requiredPermissions = [], requestedFacilityId = null, requestedDepartmentId = null) {
+  const facScope = resolveReportFacilityScope(user, requiredPermissions, requestedFacilityId);
+  const reqDept =
+    requestedDepartmentId !== undefined && requestedDepartmentId !== null && requestedDepartmentId !== ''
+      ? Number(requestedDepartmentId)
+      : null;
+  if (reqDept !== null && (!Number.isInteger(reqDept) || reqDept <= 0)) {
+    throw new AppError(400, 'Invalid department_id.', 'VALIDATION_ERROR');
+  }
+
+  const assignments = (Array.isArray(user?.role_assignments) ? user.role_assignments : []).filter(isAssignmentActive);
+  const permSet = new Set(requiredPermissions || []);
+  const matching = assignments.filter((a) => {
+    if (permSet.size === 0) return true;
+    if (!Array.isArray(a.permissions) || a.permissions.length === 0) return true;
+    return a.permissions.some((p) => permSet.has(p));
+  });
+
+  const hasHigherScope = matching.some((a) => ['org_wide', 'facility'].includes(a.scope_type || ''));
+  const hasDeptScope = matching.some((a) => (a.scope_type || '') === 'department');
+  let allowedDepartmentIds = null;
+
+  if (!hasHigherScope && hasDeptScope) {
+    const deptIds = Array.from(
+      new Set(
+        matching
+          .map((a) => (a.department_id !== null && a.department_id !== undefined ? Number(a.department_id) : null))
+          .filter((d) => Number.isInteger(d) && d > 0)
+      )
+    );
+    if (deptIds.length === 0) {
+      throw new AppError(403, 'Department-scoped role assignment has no authorized department configured.', 'FORBIDDEN');
+    }
+    if (reqDept !== null && !deptIds.includes(reqDept)) {
+      throw new AppError(403, 'Access denied to department outside your authorized scope.', 'FORBIDDEN');
+    }
+    allowedDepartmentIds = deptIds;
+  }
+
+  return {
+    ...facScope,
+    allowedDepartmentIds,
+  };
+}
+
 module.exports = {
   getUserRoleNames,
   resolveReportFacilityScope,
+  resolveAppointmentScope,
 };

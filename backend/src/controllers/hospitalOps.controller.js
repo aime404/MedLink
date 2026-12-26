@@ -1,5 +1,7 @@
 const opsService = require('../services/hospitalOps.service');
 const inpatientBillingService = require('../services/inpatientBilling.service');
+const bedLifecycleService = require('../services/bedLifecycle.service');
+const stage2dService = require('../services/stage2dTransfersMonitoring.service');
 const { AppError } = require('../middleware/error.middleware');
 const { resolveReportFacilityScope } = require('../services/reportScope.service');
 
@@ -214,7 +216,10 @@ async function dischargeAdmission(req, res, next) {
 
 async function listMar(req, res, next) {
   try {
-    const data = await opsService.listMarForVisit(Number(req.params.visitId));
+    const scope = resolveInpatientScope(req.user, ['clinical.mar.record', 'admissions.view', 'consultations.view', 'nursing.procedures.record']);
+    const data = await opsService.listMarForVisit(Number(req.params.visitId), {
+      facilityIds: scope.effectiveFacilityIds,
+    });
     res.json({ success: true, data });
   } catch (err) {
     next(err);
@@ -223,6 +228,7 @@ async function listMar(req, res, next) {
 
 async function recordMar(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['clinical.mar.record']);
     const data = await opsService.recordMar({
       visitId: Number(req.params.visitId),
       expectedPatientId: req.body.patient_id ? Number(req.body.patient_id) : null,
@@ -234,6 +240,7 @@ async function recordMar(req, res, next) {
       administrationStatus: req.body.administration_status || 'administered',
       notes: req.body.notes,
       clientRequestId: req.body.client_request_id || null,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -245,7 +252,10 @@ async function recordMar(req, res, next) {
 
 async function listNursingAssessments(req, res, next) {
   try {
-    const data = await opsService.listNursingAssessmentsForVisit(Number(req.params.visitId));
+    const scope = resolveInpatientScope(req.user, ['nursing.procedures.record', 'clinical.mar.record', 'admissions.view', 'consultations.view']);
+    const data = await opsService.listNursingAssessmentsForVisit(Number(req.params.visitId), {
+      facilityIds: scope.effectiveFacilityIds,
+    });
     res.json({ success: true, data });
   } catch (err) {
     next(err);
@@ -254,8 +264,10 @@ async function listNursingAssessments(req, res, next) {
 
 async function recordNursingAssessment(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['nursing.procedures.record', 'clinical.mar.record']);
     const data = await opsService.recordNursingAssessment({
       visitId: Number(req.params.visitId),
+      expectedPatientId: req.body.patient_id ? Number(req.body.patient_id) : null,
       admissionId: req.body.admission_id ? Number(req.body.admission_id) : null,
       assessmentType: req.body.assessment_type || 'general',
       findings: req.body.findings,
@@ -265,6 +277,7 @@ async function recordNursingAssessment(req, res, next) {
       escalationRequired: Boolean(req.body.escalation_required),
       escalatedToDoctorId: req.body.escalated_to_doctor_id ? Number(req.body.escalated_to_doctor_id) : null,
       handoverToUserId: req.body.handover_to_user_id ? Number(req.body.handover_to_user_id) : null,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -276,10 +289,13 @@ async function recordNursingAssessment(req, res, next) {
 
 async function listReferrals(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['referrals.view', 'referrals.manage'], req.query?.facility_id);
     const data = await opsService.listReferrals({
       patientId: req.query.patient_id || null,
       visitId: req.query.visit_id || null,
       scope: req.query.scope || null,
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
     });
     res.json({ success: true, data });
   } catch (err) {
@@ -289,8 +305,11 @@ async function listReferrals(req, res, next) {
 
 async function createReferral(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['referrals.manage']);
     const data = await opsService.createReferral({
       visitId: Number(req.body.visit_id),
+      admissionId: req.body.admission_id ? Number(req.body.admission_id) : null,
+      expectedPatientId: req.body.patient_id ? Number(req.body.patient_id) : null,
       referralScope: req.body.referral_scope || 'internal',
       fromDepartmentId: req.body.from_department_id ? Number(req.body.from_department_id) : null,
       toDepartmentId: req.body.to_department_id ? Number(req.body.to_department_id) : null,
@@ -302,6 +321,13 @@ async function createReferral(req, res, next) {
       reason: req.body.reason,
       clinicalSummary: req.body.clinical_summary,
       treatmentReceived: req.body.treatment_received,
+      transportArrangements: req.body.transport_arrangements || null,
+      accompanyingStaff: req.body.accompanying_staff || null,
+      handoverNotes: req.body.handover_notes || null,
+      receivingNurseId: req.body.receiving_nurse_id ? Number(req.body.receiving_nurse_id) : null,
+      transferServiceId: req.body.transfer_service_id ? Number(req.body.transfer_service_id) : null,
+      transferQuantity: req.body.transfer_quantity ? Number(req.body.transfer_quantity) : 1,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -313,10 +339,83 @@ async function createReferral(req, res, next) {
 
 async function updateReferralStatus(req, res, next) {
   try {
+    const scope = resolveInpatientScope(req.user, ['referrals.manage']);
     const data = await opsService.updateReferralStatus({
       referralId: Number(req.params.id),
       status: req.body.status,
       followupNotes: req.body.followup_notes || null,
+      transportArrangements: req.body.transport_arrangements || null,
+      accompanyingStaff: req.body.accompanying_staff || null,
+      handoverNotes: req.body.handover_notes || null,
+      receivingNurseId: req.body.receiving_nurse_id ? Number(req.body.receiving_nurse_id) : null,
+      receivingConfirmed: Boolean(req.body.receiving_confirmed),
+      cancellationReason: req.body.cancellation_reason || null,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+      req,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listDeteriorationAlerts(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(
+      req.user,
+      ['clinical_alerts.deterioration.manage', 'admissions.view', 'nursing.procedures.record'],
+      req.query?.facility_id
+    );
+    const data = await stage2dService.listDeteriorationAlerts({
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
+      status: req.query?.status || null,
+      visitId: req.query?.visit_id || null,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function transitionDeteriorationAlert(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['clinical_alerts.deterioration.manage']);
+    const data = await stage2dService.transitionDeteriorationAlert({
+      alertId: Number(req.params.alertId),
+      action: req.body?.action,
+      notes: req.body?.notes || null,
+      actorId: req.user.id,
+      facilityIds: scope.effectiveFacilityIds,
+      req,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listAdmissionNurseHistory(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['admissions.view', 'admissions.manage', 'admissions.nurse.assign']);
+    const data = await stage2dService.listAdmissionNurseHistory(Number(req.params.id), {
+      facilityIds: scope.effectiveFacilityIds,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function assignAdmissionNurse(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['admissions.nurse.assign']);
+    const data = await stage2dService.assignAdmissionNurse({
+      admissionId: Number(req.params.id),
+      nurseId: Number(req.body?.nurse_id),
+      handoverNotes: req.body?.handover_notes || null,
+      facilityIds: scope.effectiveFacilityIds,
       actorId: req.user.id,
       req,
     });
@@ -538,6 +637,160 @@ async function accrueBedCharges(req, res, next) {
   }
 }
 
+async function getBedLifecycleBoard(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.status.view', 'admissions.view', 'admissions.manage'], req.query?.facility_id);
+    const data = await bedLifecycleService.getBedLifecycleBoard({
+      facilityId: scope.effectiveFacilityId,
+      facilityIds: scope.effectiveFacilityIds,
+      status: req.query?.status || null,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createBedCleaningTask(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.cleaning.manage']);
+    const data = await bedLifecycleService.createCleaningTask({
+      bedId: Number(req.params.bedId),
+      assignedTo: req.body?.assigned_to ? Number(req.body.assigned_to) : null,
+      notes: req.body?.notes || null,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function startBedCleaningTask(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.cleaning.manage']);
+    const data = await bedLifecycleService.startCleaningTask({
+      taskId: Number(req.params.taskId),
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function completeBedCleaningTask(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.cleaning.manage']);
+    const data = await bedLifecycleService.completeCleaningTask({
+      taskId: Number(req.params.taskId),
+      notes: req.body?.notes || null,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function verifyBedCleaningTask(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.cleaning.verify']);
+    const data = await bedLifecycleService.verifyCleaningTask({
+      taskId: Number(req.params.taskId),
+      verificationNotes: req.body?.verification_notes || null,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function reportBedMaintenance(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.maintenance.manage']);
+    const data = await bedLifecycleService.reportMaintenance({
+      bedId: Number(req.params.bedId),
+      priority: req.body?.priority || 'medium',
+      issueDescription: req.body?.issue_description,
+      assignedTo: req.body?.assigned_to ? Number(req.body.assigned_to) : null,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function startBedMaintenance(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.maintenance.manage']);
+    const data = await bedLifecycleService.startMaintenance({
+      ticketId: Number(req.params.ticketId),
+      assignedTo: req.body?.assigned_to ? Number(req.body.assigned_to) : null,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function completeBedMaintenance(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.maintenance.manage']);
+    const data = await bedLifecycleService.completeMaintenance({
+      ticketId: Number(req.params.ticketId),
+      resolutionNotes: req.body?.resolution_notes,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createBedReservation(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.reservations.manage']);
+    const data = await bedLifecycleService.createReservation({
+      bedId: Number(req.params.bedId),
+      patientId: req.body?.patient_id ? Number(req.body.patient_id) : null,
+      admissionRequestId: req.body?.admission_request_id ? Number(req.body.admission_request_id) : null,
+      reason: req.body?.reason,
+      expiresAt: req.body?.expires_at || null,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function releaseBedReservation(req, res, next) {
+  try {
+    const scope = resolveInpatientScope(req.user, ['beds.reservations.manage']);
+    const data = await bedLifecycleService.releaseReservation({
+      reservationId: Number(req.params.reservationId),
+      releaseReason: req.body?.release_reason || 'Released by authorized staff',
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getWardsAndBeds,
   listAdmissions,
@@ -572,4 +825,18 @@ module.exports = {
   cancelConsumableOrder,
   getAdmissionFinancialSummary,
   accrueBedCharges,
+  getBedLifecycleBoard,
+  createBedCleaningTask,
+  startBedCleaningTask,
+  completeBedCleaningTask,
+  verifyBedCleaningTask,
+  reportBedMaintenance,
+  startBedMaintenance,
+  completeBedMaintenance,
+  createBedReservation,
+  releaseBedReservation,
+  listDeteriorationAlerts,
+  transitionDeteriorationAlert,
+  listAdmissionNurseHistory,
+  assignAdmissionNurse,
 };

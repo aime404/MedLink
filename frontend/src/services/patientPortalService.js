@@ -5,8 +5,23 @@ export async function getPortalDashboard(params = {}) {
   return res.data?.data;
 }
 
+export async function getBookingOptions(params = {}) {
+  const res = await apiClient.get('/portal/booking-options', { params });
+  return res.data?.data;
+}
+
+export async function getAvailableSlots(params = {}) {
+  const res = await apiClient.get('/portal/available-slots', { params });
+  return res.data?.data;
+}
+
 export async function bookPortalAppointment(payload) {
   const res = await apiClient.post('/portal/appointments', payload);
+  return res.data?.data;
+}
+
+export async function reschedulePortalAppointment(appointmentId, payload) {
+  const res = await apiClient.post(`/portal/appointments/${appointmentId}/reschedule`, payload);
   return res.data?.data;
 }
 

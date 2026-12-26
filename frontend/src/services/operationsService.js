@@ -85,6 +85,56 @@ export async function getAdmissionFinancialSummary(admissionId) {
   return res.data?.data;
 }
 
+export async function getBedLifecycleBoard(params = {}) {
+  const res = await apiClient.get('/operations/beds/lifecycle', { params });
+  return res.data?.data;
+}
+
+export async function createBedCleaningTask(bedId, payload = {}) {
+  const res = await apiClient.post(`/operations/beds/${bedId}/cleaning`, payload);
+  return res.data?.data;
+}
+
+export async function startBedCleaningTask(taskId) {
+  const res = await apiClient.post(`/operations/beds/cleaning/${taskId}/start`);
+  return res.data?.data;
+}
+
+export async function completeBedCleaningTask(taskId, payload = {}) {
+  const res = await apiClient.post(`/operations/beds/cleaning/${taskId}/complete`, payload);
+  return res.data?.data;
+}
+
+export async function verifyBedCleaningTask(taskId, payload = {}) {
+  const res = await apiClient.post(`/operations/beds/cleaning/${taskId}/verify`, payload);
+  return res.data?.data;
+}
+
+export async function reportBedMaintenance(bedId, payload) {
+  const res = await apiClient.post(`/operations/beds/${bedId}/maintenance`, payload);
+  return res.data?.data;
+}
+
+export async function startBedMaintenance(ticketId) {
+  const res = await apiClient.post(`/operations/beds/maintenance/${ticketId}/start`);
+  return res.data?.data;
+}
+
+export async function completeBedMaintenance(ticketId, payload) {
+  const res = await apiClient.post(`/operations/beds/maintenance/${ticketId}/complete`, payload);
+  return res.data?.data;
+}
+
+export async function createBedReservation(bedId, payload) {
+  const res = await apiClient.post(`/operations/beds/${bedId}/reservations`, payload);
+  return res.data?.data;
+}
+
+export async function releaseBedReservation(reservationId, payload = {}) {
+  const res = await apiClient.post(`/operations/beds/reservations/${reservationId}/release`, payload);
+  return res.data?.data;
+}
+
 export async function listVisitMar(visitId) {
   const res = await apiClient.get(`/operations/visits/${visitId}/mar`);
   return res.data?.data || [];
@@ -115,10 +165,36 @@ export async function createReferral(payload) {
   return res.data?.data;
 }
 
-export async function updateReferralStatus(id, status, followupNotes = undefined) {
+export async function updateReferralStatus(id, status, extraOrNotes = undefined) {
   const body = { status };
-  if (followupNotes !== undefined) body.followup_notes = followupNotes;
+  if (typeof extraOrNotes === 'string') {
+    body.followup_notes = extraOrNotes;
+  } else if (extraOrNotes && typeof extraOrNotes === 'object') {
+    Object.assign(body, extraOrNotes);
+  }
   const res = await apiClient.patch(`/operations/referrals/${id}/status`, body);
+  return res.data?.data;
+}
+
+export async function listDeteriorationAlerts(params = {}) {
+  const res = await apiClient.get('/operations/deterioration-alerts', { params });
+  return res.data?.data || [];
+}
+
+export async function transitionDeteriorationAlert(alertId, action, notes = undefined) {
+  const body = { action };
+  if (notes !== undefined) body.notes = notes;
+  const res = await apiClient.post(`/operations/deterioration-alerts/${alertId}/transition`, body);
+  return res.data?.data;
+}
+
+export async function listAdmissionNurseHistory(admissionId) {
+  const res = await apiClient.get(`/operations/admissions/${admissionId}/nurse-assignments`);
+  return res.data?.data || [];
+}
+
+export async function assignAdmissionNurse(admissionId, payload) {
+  const res = await apiClient.post(`/operations/admissions/${admissionId}/assign-nurse`, payload);
   return res.data?.data;
 }
 

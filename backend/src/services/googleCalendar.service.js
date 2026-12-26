@@ -72,7 +72,9 @@ function verifyOAuthState(stateToken) {
   }
   const [body, sig] = stateToken.split('.');
   const expectedSig = crypto.createHmac('sha256', env.jwt.secret).update(body).digest('base64url');
-  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     throw new AppError(400, 'OAuth state signature verification failed.', 'INVALID_OAUTH_STATE');
   }
   const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
@@ -80,6 +82,16 @@ function verifyOAuthState(stateToken) {
     throw new AppError(400, 'OAuth state has expired.', 'EXPIRED_OAUTH_STATE');
   }
   return parsed;
+}
+
+async function resolveDefaultFacilityId() {
+  const [[row]] = await pool.execute(
+    `SELECT id FROM facilities WHERE is_active = 1 ORDER BY id ASC LIMIT 1`
+  );
+  if (!row) {
+    throw new AppError(404, 'No active facility found for Google Calendar connection.', 'FACILITY_NOT_FOUND');
+  }
+  return Number(row.id);
 }
 
 function getAuthorizationUrl({ userId, facilityId }) {
@@ -121,10 +133,85 @@ async function defaultHttpClient(url, options = {}) {
   return { ok: res.ok, status: res.status, json, text };
 }
 
+async function verifyInitiatingUserForOAuthTx(conn, { userId, facilityId }) {
+  const [[user]] = await conn.execute(
+    `SELECT id, is_active, account_status, primary_facility_id
+     FROM users
+     WHERE id = ?
+     LIMIT 1`,
+    [Number(userId)]
+  );
+  if (!user || Number(user.is_active) !== 1 || (user.account_status && user.account_status !== 'active')) {
+    throw new AppError(403, 'Initiating user is inactive or unavailable.', 'FORBIDDEN');
+  }
+
+  const [permRows] = await conn.execute(
+    `SELECT ur.scope_type, ur.facility_id, LOWER(rol.name) AS role_name
+     FROM user_roles ur
+     JOIN roles rol ON rol.id = ur.role_id
+     JOIN role_permissions rp ON rp.role_id = ur.role_id
+     JOIN permissions p ON p.id = rp.permission_id
+     WHERE ur.user_id = ?
+       AND ur.is_active = 1
+       AND (ur.starts_at IS NULL OR ur.starts_at <= NOW())
+       AND (ur.expires_at IS NULL OR ur.expires_at > NOW())
+       AND p.permission_code = 'calendar.google.connect'`,
+    [Number(userId)]
+  );
+  if (permRows.length === 0) {
+    throw new AppError(403, 'Initiating user no longer holds calendar.google.connect permission.', 'FORBIDDEN');
+  }
+
+  const [denyRows] = await conn.execute(
+    `SELECT upd.id
+     FROM user_permission_denies upd
+     JOIN permissions p ON p.id = upd.permission_id
+     WHERE upd.user_id = ? AND p.permission_code = 'calendar.google.connect'
+     LIMIT 1`,
+    [Number(userId)]
+  );
+  if (denyRows.length > 0) {
+    throw new AppError(403, 'Initiating user permission calendar.google.connect is denied.', 'FORBIDDEN');
+  }
+
+  const authorizedFacility = permRows.some((r) => {
+    if (r.scope_type === 'org_wide') return true;
+    if (r.facility_id && Number(r.facility_id) === Number(facilityId)) return true;
+    if (r.scope_type === 'unassigned') {
+      if (user.primary_facility_id) return Number(user.primary_facility_id) === Number(facilityId);
+      return true;
+    }
+    return false;
+  });
+  if (!authorizedFacility) {
+    throw new AppError(403, 'Initiating user is not authorized for target facility.', 'FORBIDDEN');
+  }
+}
+
+async function consumeOAuthNonceTx(conn, { nonce, userId, facilityId, expMs }) {
+  if (!nonce || typeof nonce !== 'string' || nonce.length < 12) {
+    throw new AppError(400, 'Invalid OAuth state nonce.', 'INVALID_OAUTH_STATE');
+  }
+  const nonceHash = crypto.createHash('sha256').update(nonce).digest('hex');
+  const expDate = new Date(Number(expMs) || Date.now() + 600000);
+  try {
+    await conn.execute(
+      `INSERT INTO google_oauth_consumed_nonces (nonce_hash, user_id, facility_id, expires_at)
+       VALUES (?, ?, ?, ?)`,
+      [nonceHash, Number(userId), Number(facilityId), expDate]
+    );
+  } catch (err) {
+    if (err && err.code === 'ER_DUP_ENTRY') {
+      throw new AppError(400, 'OAuth state has already been used.', 'REPLAYED_OAUTH_STATE');
+    }
+    throw err;
+  }
+}
+
 async function handleOAuthCallback({
   code,
   state,
-  actorUserId,
+  actorUserId = null,
   facilityIds = null,
   httpClient = defaultHttpClient,
 } = {}) {
@@ -132,11 +219,17 @@ async function handleOAuthCallback({
     throw new AppError(400, 'Authorization code is required.', 'VALIDATION_ERROR');
   }
   const stateData = verifyOAuthState(state);
-  if (Number(stateData.userId) !== Number(actorUserId)) {
+  const initiatingUserId = Number(stateData.userId);
+  const targetFacilityId = Number(stateData.facilityId);
+  if (!Number.isInteger(initiatingUserId) || initiatingUserId <= 0 || !Number.isInteger(targetFacilityId) || targetFacilityId <= 0) {
+    throw new AppError(400, 'Invalid OAuth state payload.', 'INVALID_OAUTH_STATE');
+  }
+
+  if (actorUserId !== null && actorUserId !== undefined && initiatingUserId !== Number(actorUserId)) {
     throw new AppError(403, 'OAuth state user mismatch.', 'FORBIDDEN');
   }
   const effFacIds = resolveEffFacIds(null, facilityIds);
-  if (effFacIds.length > 0 && !effFacIds.includes(Number(stateData.facilityId))) {
+  if (effFacIds.length > 0 && !effFacIds.includes(targetFacilityId)) {
     throw new AppError(403, 'Access denied to target facility for Google Calendar connection.', 'FORBIDDEN');
   }
 
@@ -144,6 +237,16 @@ async function handleOAuthCallback({
   if (!cfg.configured) {
     throw new AppError(503, 'Google Calendar OAuth is not configured.', 'GOOGLE_OAUTH_NOT_CONFIGURED');
   }
+
+  await withTransaction(async (conn) => {
+    await verifyInitiatingUserForOAuthTx(conn, { userId: initiatingUserId, facilityId: targetFacilityId });
+    await consumeOAuthNonceTx(conn, {
+      nonce: stateData.nonce,
+      userId: initiatingUserId,
+      facilityId: targetFacilityId,
+      expMs: stateData.exp,
+    });
+  });
 
   const tokenRes = await httpClient('https://oauth2.googleapis.com/token', {
     method: 'POST',
@@ -159,10 +262,10 @@ async function handleOAuthCallback({
 
   if (!tokenRes.ok || !tokenRes.json?.access_token) {
     await logAuditEvent({
-      userId: actorUserId,
+      userId: initiatingUserId,
       action: 'create',
       tableName: 'google_calendar_connections',
-      recordId: stateData.facilityId,
+      recordId: targetFacilityId,
       newValue: { status: 'oauth_failed', http_status: tokenRes.status },
       reason: 'Google OAuth token exchange failed',
     });
@@ -188,22 +291,22 @@ async function handleOAuthCallback({
        status = 'connected',
        last_error = NULL,
        disconnected_at = NULL`,
-    [stateData.facilityId, actorUserId, email, GOOGLE_CALENDAR_SCOPE, encAccess, encRefresh, expiresAt]
+    [targetFacilityId, initiatingUserId, email, GOOGLE_CALENDAR_SCOPE, encAccess, encRefresh, expiresAt]
   );
 
   const [[connRow]] = await pool.execute(
     `SELECT id, facility_id, user_id, google_account_email, calendar_id, oauth_scope, token_expires_at, status, connected_at
      FROM google_calendar_connections
      WHERE user_id = ? AND facility_id = ?`,
-    [actorUserId, stateData.facilityId]
+    [initiatingUserId, targetFacilityId]
   );
 
   await logAuditEvent({
-    userId: actorUserId,
+    userId: initiatingUserId,
     action: 'create',
     tableName: 'google_calendar_connections',
     recordId: connRow.id,
-    newValue: { facility_id: stateData.facilityId, status: 'connected', calendar_id: connRow.calendar_id },
+    newValue: { facility_id: targetFacilityId, status: 'connected', calendar_id: connRow.calendar_id },
     reason: 'Connected Google Calendar OAuth integration',
   });
 
@@ -588,6 +691,7 @@ module.exports = {
   GOOGLE_CALENDAR_SCOPE,
   MAX_RETRY_COUNT,
   getOAuthConfig,
+  resolveDefaultFacilityId,
   encryptToken,
   decryptToken,
   signOAuthState,

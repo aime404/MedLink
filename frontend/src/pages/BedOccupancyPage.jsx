@@ -20,6 +20,7 @@ const BED_COLORS = {
   Available: '#10b981',
   Occupied: '#2563eb',
   Reserved: '#f59e0b',
+  Cleaning: '#06b6d4',
   Maintenance: '#64748b',
 };
 

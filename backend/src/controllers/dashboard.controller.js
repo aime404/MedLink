@@ -5,7 +5,7 @@ const {
   validateDateRange,
 } = require('../utils/validation');
 const dashboardService = require('../services/dashboard.service');
-const { resolveReportFacilityScope, getUserRoleNames } = require('../services/reportScope.service');
+const { resolveReportFacilityScope, resolveAppointmentScope, getUserRoleNames } = require('../services/reportScope.service');
 const { logSensitiveReportEvent, extractRequestMeta } = require('../services/audit.service');
 
 async function getOverview(req, res, next) {
@@ -73,12 +73,21 @@ async function getAppointments(req, res, next) {
       }
     }
 
+    const scope = resolveAppointmentScope(
+      req.user,
+      ['dashboard.view', 'reports.view', 'appointments.view', 'hmis.view'],
+      req.query.facility_id,
+      departmentId
+    );
+
     const data = await dashboardService.getAppointmentsAnalytics({
       from: dateRange.from,
       to: dateRange.to,
       departmentId,
       doctorId,
       status,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
     });
 
     return res.status(200).json({

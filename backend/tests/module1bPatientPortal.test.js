@@ -54,6 +54,8 @@ test('MEDLINK Module 1B — Patient-Facing Portal Integration & Security (medlin
   const createdPatientIds = [];
   const createdVisitIds = [];
   const createdServiceIds = [];
+  let schedId = null;
+  let deptA = null;
   const createdOrderIds = [];
   const createdReportIds = [];
   const createdApptIds = [];
@@ -97,6 +99,15 @@ test('MEDLINK Module 1B — Patient-Facing Portal Integration & Security (medlin
     const doc = await makeUser('m1b_doc', 'doctor', facA);
     const pat1User = await makeUser('m1b_pat1', null, null);
     const pat2User = await makeUser('m1b_pat2', null, null);
+
+    const [dA] = await pool.execute(`INSERT INTO departments (name, facility_id, is_active) VALUES (?, ?, 1)`, [`[TEMP M1B] Dept ${suffix}`, facA]);
+    deptA = dA.insertId;
+    const [ssRes] = await pool.execute(
+      `INSERT INTO staff_schedules (user_id, department_id, day_of_week, shift_name, start_time, end_time, is_active, created_by)
+       VALUES (?, ?, 'WED', 'OPD', '08:00:00', '17:00:00', 1, ?)`,
+      [doc.id, deptA, recep.id]
+    );
+    schedId = ssRes.insertId;
 
     // Seed 3 patients: Pat1 (adult), Child1 (dependent of Pat1), Pat2 (unrelated)
     const [p1] = await pool.execute(
@@ -274,6 +285,7 @@ test('MEDLINK Module 1B — Patient-Facing Portal Integration & Security (medlin
         await pool.execute(`DELETE FROM patient_portal_accounts WHERE id IN (${createdPortalAccountIds.map(() => '?').join(',')})`, createdPortalAccountIds);
       }
       if (createdApptIds.length) {
+        await pool.execute(`DELETE FROM appointment_calendar_syncs WHERE appointment_id IN (${createdApptIds.map(() => '?').join(',')})`, createdApptIds);
         await pool.execute(`DELETE FROM appointments WHERE id IN (${createdApptIds.map(() => '?').join(',')})`, createdApptIds);
       }
       if (createdReportIds.length) {
@@ -292,6 +304,7 @@ test('MEDLINK Module 1B — Patient-Facing Portal Integration & Security (medlin
         await pool.execute(`DELETE FROM patients WHERE id IN (${createdPatientIds.map(() => '?').join(',')})`, createdPatientIds);
       }
       if (createdUserIds.length) {
+        if (schedId) await pool.execute(`DELETE FROM staff_schedules WHERE id = ?`, [schedId]);
         const uph = createdUserIds.map(() => '?').join(',');
         await pool.execute(`DELETE FROM notifications WHERE recipient_user_id IN (${uph})`, createdUserIds);
         await pool.execute(`DELETE FROM user_sessions WHERE user_id IN (${uph})`, createdUserIds);
@@ -300,7 +313,10 @@ test('MEDLINK Module 1B — Patient-Facing Portal Integration & Security (medlin
         await pool.execute(`DELETE FROM users WHERE id IN (${uph})`, createdUserIds);
       }
       if (createdFacilityIds.length) {
-        await pool.execute(`DELETE FROM facilities WHERE id IN (${createdFacilityIds.map(() => '?').join(',')})`, createdFacilityIds);
+        const fph = createdFacilityIds.map(() => '?').join(',');
+        await pool.execute(`DELETE FROM notifications WHERE facility_id IN (${fph})`, createdFacilityIds);
+        if (deptA) await pool.execute(`DELETE FROM departments WHERE id = ?`, [deptA]);
+        await pool.execute(`DELETE FROM facilities WHERE id IN (${fph})`, createdFacilityIds);
       }
     } finally {
       await new Promise((resolve) => server.close(resolve));

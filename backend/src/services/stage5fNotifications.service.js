@@ -313,28 +313,77 @@ async function executeJobLogic(jobCode) {
   let processed = 0;
   if (jobCode === 'appointment_reminders') {
     const [rows] = await pool.execute(
-      `SELECT a.id, a.facility_id, a.appointment_date, a.doctor_id
+      `SELECT a.id, a.appointment_no, a.facility_id,
+              DATE_FORMAT(a.appointment_date, '%Y-%m-%d') AS appointment_date_str,
+              TIME_FORMAT(a.appointment_time, '%H:%i') AS appointment_time_str,
+              a.doctor_id, a.patient_id, ppa.user_id AS patient_user_id,
+              COALESCE(arp.first_reminder_hours, 24) AS first_reminder_hours,
+              COALESCE(arp.second_reminder_hours, 2) AS second_reminder_hours,
+              TIMESTAMPDIFF(MINUTE, NOW(), CONCAT(a.appointment_date, ' ', COALESCE(a.appointment_time, '09:00:00'))) / 60.0 AS hours_until
        FROM appointments a
-       WHERE a.status IN ('scheduled', 'confirmed')
-         AND a.appointment_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 1 DAY)
-         AND a.doctor_id IS NOT NULL
-       LIMIT 50`
+       LEFT JOIN patient_portal_accounts ppa ON ppa.patient_id = a.patient_id AND ppa.is_active = 1
+       LEFT JOIN appointment_reminder_policies arp ON arp.facility_id = a.facility_id AND arp.is_active = 1
+       WHERE a.status IN ('requested', 'pending_confirmation', 'scheduled', 'confirmed', 'rescheduled')
+         AND a.appointment_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 2 DAY)
+       LIMIT 100`
     );
     for (const r of rows) {
-      await createNotification({
-        recipientUserId: r.doctor_id,
-        facilityId: r.facility_id,
-        category: 'appointments',
-        severity: 'low',
-        title: 'Upcoming Appointment Reminder',
-        message: `Scheduled appointment #${r.id} on ${String(r.appointment_date).slice(0, 10)}.`,
-        sourceModule: 'appointments',
-        sourceTable: 'appointments',
-        sourceId: r.id,
-        actionUrl: '/appointments',
-        eventKey: `appt_rem:${r.id}:${String(r.appointment_date).slice(0, 10)}`,
-      });
-      processed += 1;
+      const dateStr = r.appointment_date_str;
+      const timeLabel = r.appointment_time_str || '09:00';
+      const hoursUntil = Number(r.hours_until ?? 999);
+      const firstHrs = Number(r.first_reminder_hours || 24);
+      const secondHrs = Number(r.second_reminder_hours || 2);
+
+      if (r.doctor_id && hoursUntil <= firstHrs && hoursUntil >= -1) {
+        await createNotification({
+          recipientUserId: r.doctor_id,
+          facilityId: r.facility_id,
+          category: 'appointments',
+          severity: 'low',
+          title: 'Upcoming Appointment Reminder',
+          message: `Scheduled appointment ${r.appointment_no || `#${r.id}`} on ${dateStr} at ${timeLabel}.`,
+          sourceModule: 'appointments',
+          sourceTable: 'appointments',
+          sourceId: r.id,
+          actionUrl: '/appointments',
+          eventKey: `appt_rem:${r.id}:${dateStr}`,
+        });
+        processed += 1;
+      }
+
+      if (r.patient_user_id && hoursUntil > 0 && hoursUntil <= firstHrs) {
+        await createNotification({
+          recipientUserId: r.patient_user_id,
+          facilityId: r.facility_id,
+          category: 'appointments',
+          severity: 'low',
+          title: 'Appointment Reminder (1st Notice)',
+          message: `Reminder: Your appointment ${r.appointment_no || `#${r.id}`} is scheduled for ${dateStr} at ${timeLabel}.`,
+          sourceModule: 'appointments',
+          sourceTable: 'appointments',
+          sourceId: r.id,
+          actionUrl: '/patient-portal',
+          eventKey: `appt_rem_1:${r.id}:${dateStr}`,
+        });
+        processed += 1;
+      }
+
+      if (r.patient_user_id && hoursUntil > 0 && hoursUntil <= secondHrs) {
+        await createNotification({
+          recipientUserId: r.patient_user_id,
+          facilityId: r.facility_id,
+          category: 'appointments',
+          severity: 'medium',
+          title: 'Appointment Reminder (Final Notice)',
+          message: `Final reminder: Your appointment ${r.appointment_no || `#${r.id}`} is today at ${timeLabel}.`,
+          sourceModule: 'appointments',
+          sourceTable: 'appointments',
+          sourceId: r.id,
+          actionUrl: '/patient-portal',
+          eventKey: `appt_rem_2:${r.id}:${dateStr}`,
+        });
+        processed += 1;
+      }
     }
   } else if (jobCode === 'shift_reminders') {
     const [rows] = await pool.execute(
