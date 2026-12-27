@@ -265,3 +265,13 @@ export async function exportManagementOperationsCsv(params = {}) {
   });
   return res.data;
 }
+
+export async function getNurseDashboard(params = {}) {
+  const res = await apiClient.get('/hospital-ops/nurse-dashboard', { params });
+  return res.data?.data;
+}
+
+export async function acknowledgeNurseHandover(assignmentId, payload = {}) {
+  const res = await apiClient.post(`/hospital-ops/nurse-assignments/${assignmentId}/acknowledge`, payload);
+  return res.data?.data;
+}

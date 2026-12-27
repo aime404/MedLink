@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import * as portalSvc from '../services/patientPortalService';
+import * as rpmSvc from '../services/rpmService';
 import LiveKitTelehealthRoom from '../components/telehealth/LiveKitTelehealthRoom';
+import RpmTrendChart from '../components/rpm/RpmTrendChart';
 
 export default function PatientPortalPage() {
   const [data, setData] = useState(null);
@@ -11,6 +13,11 @@ export default function PatientPortalPage() {
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [virtualRooms, setVirtualRooms] = useState([]);
+  const [rpmEnrollments, setRpmEnrollments] = useState([]);
+  const [rpmDetails, setRpmDetails] = useState(null);
+  const [rpmAlerts, setRpmAlerts] = useState([]);
+  const [rpmReminders, setRpmReminders] = useState([]);
+  const [rpmManualForm, setRpmManualForm] = useState({ enrollment_id: '', parameter_type: 'heart_rate', numeric_value: '', unit: 'bpm' });
   const [joinNotice, setJoinNotice] = useState('');
   const [activeLiveKitRoom, setActiveLiveKitRoom] = useState(null);
   const [options, setOptions] = useState({ facilities: [], departments: [], doctors: [], services: [] });
@@ -36,6 +43,21 @@ export default function PatientPortalPage() {
       setData(res);
       const vRooms = await portalSvc.listPortalVirtualConsultations(pid ? { patient_id: pid } : {}).catch(() => []);
       setVirtualRooms(vRooms || []);
+      const rEnrs = await rpmSvc.listPortalRpmEnrollments(pid ? { patient_id: pid } : {}).catch(() => []);
+      setRpmEnrollments(rEnrs || []);
+      const [pAlts, pRems] = await Promise.all([
+        rpmSvc.listPortalRpmAlerts().catch(() => []),
+        rpmSvc.listPortalRpmReminders().catch(() => []),
+      ]);
+      setRpmAlerts(pAlts || []);
+      setRpmReminders(pRems || []);
+      if (rEnrs && rEnrs.length > 0) {
+        const det = await rpmSvc.getPortalRpmEnrollmentDetails(rEnrs[0].id).catch(() => null);
+        setRpmDetails(det);
+        setRpmManualForm((f) => ({ ...f, enrollment_id: String(rEnrs[0].id) }));
+      } else {
+        setRpmDetails(null);
+      }
       try {
         const ipsRes = await portalSvc.getPortalIps(pid ? { patient_id: pid } : {});
         setIpsData(ipsRes);
@@ -192,6 +214,7 @@ export default function PatientPortalPage() {
             {[
               { id: 'appointments', label: 'Appointments' },
               { id: 'virtual', label: `Virtual Consultations (${virtualRooms.length})` },
+              { id: 'rpm', label: `Remote Monitoring (${rpmEnrollments.length})` },
               { id: 'results', label: 'Released Results' },
               { id: 'prescriptions', label: 'Prescriptions' },
               { id: 'invoices', label: 'Invoices' },
@@ -485,6 +508,191 @@ export default function PatientPortalPage() {
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === 'rpm' && (
+            <div className="space-y-3 rounded-lg border bg-white p-4 text-xs">
+              <div className="rounded border border-amber-200 bg-amber-50 p-2.5 text-amber-900">
+                <strong>Important:</strong> Remote monitoring supports clinical care but does not replace direct clinical assessment or emergency services. Seek urgent medical help for serious symptoms even when no device alert is generated.
+              </div>
+              {rpmEnrollments.length === 0 ? (
+                <p className="text-slate-400">No remote patient monitoring plans assigned.</p>
+              ) : (
+                <div className="space-y-3">
+                  {rpmEnrollments.map((enr) => (
+                    <div key={enr.id} className="rounded border border-slate-200 p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono font-semibold">{enr.enrollment_no}</span> · {enr.condition_name} ({enr.clinician_name})
+                        </div>
+                        <span className="rounded bg-slate-100 px-2 py-0.5 font-semibold uppercase text-[10px]">{enr.status}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2 text-[11px]">
+                        <span>Consent: <strong>{enr.consent_status || 'pending'}</strong></span>
+                        <span>GPS Emergency Consent: <strong>{enr.gps_emergency_consented ? 'Yes' : 'No'}</strong></span>
+                        {enr.active_plan_name && <span>Plan: <strong>{enr.active_plan_name}</strong></span>}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {enr.consent_status !== 'consented' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await rpmSvc.recordPortalRpmConsent(enr.id, { consent_status: 'consented' });
+                              setFeedback('RPM consent recorded.');
+                              await loadDashboard();
+                            }}
+                            className="rounded bg-indigo-600 px-2.5 py-1 text-white"
+                          >
+                            Give RPM Consent
+                          </button>
+                        )}
+                        {enr.consent_status === 'consented' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await rpmSvc.recordPortalRpmConsent(enr.id, { consent_status: 'withdrawn', withdrawal_reason: 'Withdrawn by patient via portal' });
+                              setFeedback('RPM consent withdrawn.');
+                              await loadDashboard();
+                            }}
+                            className="rounded border border-rose-300 px-2.5 py-1 text-rose-700"
+                          >
+                            Withdraw RPM Consent
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const det = await rpmSvc.getPortalRpmEnrollmentDetails(enr.id);
+                            setRpmDetails(det);
+                            setRpmManualForm((f) => ({ ...f, enrollment_id: String(enr.id) }));
+                          }}
+                          className="rounded border border-slate-300 px-2.5 py-1 text-slate-700"
+                        >
+                          View Readings &amp; Devices
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {rpmDetails && (
+                    <div className="space-y-3 border-t pt-3">
+                      {rpmDetails.enrollment.status === 'active' && rpmDetails.latest_consent?.consent_status === 'consented' && (
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            try {
+                              setError('');
+                              await rpmSvc.recordPortalManualRpmReading(rpmDetails.enrollment.id, {
+                                parameter_type: rpmManualForm.parameter_type,
+                                numeric_value: Number(rpmManualForm.numeric_value),
+                                unit: rpmManualForm.unit,
+                                measured_at: new Date().toISOString(),
+                                idempotency_key: `portal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                              });
+                              setRpmManualForm((f) => ({ ...f, numeric_value: '' }));
+                              setFeedback('Manual reading submitted.');
+                              const det = await rpmSvc.getPortalRpmEnrollmentDetails(rpmDetails.enrollment.id);
+                              setRpmDetails(det);
+                            } catch (err) {
+                              setError(err?.response?.data?.error?.message || 'Failed to submit manual reading.');
+                            }
+                          }}
+                          className="flex flex-wrap gap-2 items-center"
+                        >
+                          <select
+                            value={rpmManualForm.parameter_type}
+                            onChange={(e) => setRpmManualForm((f) => ({ ...f, parameter_type: e.target.value, unit: e.target.value === 'spo2' ? '%' : e.target.value === 'temperature' ? 'C' : 'bpm' }))}
+                            className="rounded border px-2 py-1 bg-white"
+                          >
+                            <option value="heart_rate">Heart Rate (bpm)</option>
+                            <option value="spo2">SpO2 (%)</option>
+                            <option value="temperature">Temperature (C)</option>
+                          </select>
+                          <input
+                            type="number"
+                            step="0.1"
+                            required
+                            placeholder="Value"
+                            value={rpmManualForm.numeric_value}
+                            onChange={(e) => setRpmManualForm((f) => ({ ...f, numeric_value: e.target.value }))}
+                            className="rounded border px-2 py-1 w-24"
+                          />
+                          <button type="submit" className="rounded bg-blue-600 px-2.5 py-1 text-white">Submit Manual Reading</button>
+                        </form>
+                      )}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <div className="font-semibold text-slate-700">Recent Readings ({rpmDetails.readings?.length || 0})</div>
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const blob = await rpmSvc.exportPortalRpmReport(rpmDetails.enrollment.id, 'csv');
+                                const u = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = u;
+                                a.download = `rpm-report-${rpmDetails.enrollment.enrollment_no}.csv`;
+                                a.click();
+                                URL.revokeObjectURL(u);
+                              }}
+                              className="rounded border border-slate-300 px-2 py-0.5 text-[11px]"
+                            >
+                              Download CSV Report
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const blob = await rpmSvc.exportPortalRpmReport(rpmDetails.enrollment.id, 'pdf');
+                                const u = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = u;
+                                a.download = `rpm-report-${rpmDetails.enrollment.enrollment_no}.pdf`;
+                                a.click();
+                                URL.revokeObjectURL(u);
+                              }}
+                              className="rounded border border-slate-300 px-2 py-0.5 text-[11px]"
+                            >
+                              Download PDF Report
+                            </button>
+                          </div>
+                        </div>
+                        {(rpmDetails.readings || []).slice(0, 10).map((r) => (
+                          <div key={r.id} className="flex flex-wrap justify-between border-b py-1 text-[11px]">
+                            <span><strong>{r.parameter_type}</strong>: {r.secondary_value != null ? `${r.numeric_value}/${r.secondary_value}` : r.numeric_value} {r.unit} ({r.source_type}, {r.quality_status}{r.is_delayed ? ', delayed' : ''})</span>
+                            <span className="text-slate-500">{String(r.measured_at || '').slice(0, 19).replace('T', ' ')}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <RpmTrendChart enrollmentId={rpmDetails.enrollment.id} fetchTrends={rpmSvc.getPortalRpmTrends} />
+                      <div className="space-y-1 border-t pt-2">
+                        <div className="font-semibold text-slate-700">Monitoring Notices ({rpmAlerts.length})</div>
+                        {rpmAlerts.map((a) => (
+                          <div key={a.id} className="flex justify-between border-b py-1 text-[11px]">
+                            <span>{a.title} ({a.severity})</span>
+                            <span className="uppercase">{a.status}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="space-y-1 border-t pt-2">
+                        <div className="font-semibold text-slate-700">Medication &amp; Appointment Reminders ({rpmReminders.length})</div>
+                        {rpmReminders.map((rem) => (
+                          <div key={rem.id} className="flex flex-wrap items-center justify-between gap-2 border-b py-1 text-[11px]">
+                            <span><strong>{rem.reminder_type}</strong>: {rem.title} ({rem.status})</span>
+                            {['scheduled', 'sent', 'delivered', 'overdue'].includes(rem.status) && (
+                              <div className="flex gap-1.5">
+                                <button type="button" onClick={async () => { await rpmSvc.acknowledgePortalRpmReminder(rem.id, { action: 'acknowledged' }); await loadDashboard(); }} className="rounded bg-slate-800 px-2 py-0.5 text-white">Acknowledge</button>
+                                {rem.reminder_type === 'medication' && (
+                                  <button type="button" onClick={async () => { await rpmSvc.acknowledgePortalRpmReminder(rem.id, { action: 'patient_reported_taken' }); await loadDashboard(); }} className="rounded bg-emerald-600 px-2 py-0.5 text-white">Report Taken (Self-Reported)</button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -30,6 +30,8 @@ const recordCorrectionsRoutes = require('./routes/recordCorrections.routes');
 const googleCalendarRoutes = require('./routes/googleCalendar.routes');
 const virtualConsultationsRoutes = require('./routes/virtualConsultations.routes');
 const patientDocumentsRoutes = require('./routes/patientDocuments.routes');
+const rpmRoutes = require('./routes/rpm.routes');
+const requestsRequisitionsRoutes = require('./routes/requestsRequisitions.routes');
 
 const app = express();
 
@@ -43,7 +45,7 @@ app.use(
   cors({
     origin: env.frontendOrigin,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-RPM-Device-Token'],
   })
 );
 app.use('/api/documents', express.json({ limit: '8mb' }), patientDocumentsRoutes);
@@ -86,6 +88,8 @@ app.use('/api/clinical-alerts', clinicalAlertsRoutes);
 app.use('/api/record-corrections', recordCorrectionsRoutes);
 app.use('/api/calendar/google', googleCalendarRoutes);
 app.use('/api/virtual-consultations', virtualConsultationsRoutes);
+app.use('/api/rpm', rpmRoutes);
+app.use('/api/requests-requisitions', requestsRequisitionsRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

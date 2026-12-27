@@ -1,3 +1,4 @@
+const { pool } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const {
   sanitizeString,
@@ -6,6 +7,13 @@ const {
   validatePagination,
 } = require('../utils/validation');
 const { extractRequestMeta } = require('../services/audit.service');
+const {
+  resolveAppointmentScope,
+  assertVisitFacilityScope,
+  assertConsultationFacilityScope,
+  assertOrderFacilityScope,
+  assertPrescriptionFacilityScope,
+} = require('../services/reportScope.service');
 const consultationsService = require('../services/consultations.service');
 const billingEngineService = require('../services/billingEngine.service');
 const visitsService = require('../services/visits.service');
@@ -101,10 +109,19 @@ async function listDoctorQueue(req, res, next) {
     const includeCompleted =
       req.query.include_completed === '1' || req.query.include_completed === 'true';
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query.facility_id,
+      departmentId
+    );
+
     const data = await consultationsService.listDoctorQueue({
       search,
       queueStatus,
       departmentId,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
       includeCompleted,
       page,
       limit,
@@ -122,6 +139,13 @@ async function getVisitClinicalWorkspace(req, res, next) {
     if (!visitId) {
       throw new AppError(400, 'Invalid visit ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
 
     const { expectedPatientId } = parseOptionalPatientOrVisitGuard(req.query || {});
     const perms = new Set(req.user.permissions || []);
@@ -146,6 +170,13 @@ async function getConsultationById(req, res, next) {
     if (!consultationId) {
       throw new AppError(400, 'Invalid consultation ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
+
     const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard(req.query || {});
     const consultation = await consultationsService.getConsultationById(consultationId, {
       expectedVisitId,
@@ -165,6 +196,13 @@ async function createConsultation(req, res, next) {
     }
 
     const body = req.body || {};
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      body.facility_id ?? req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
+
     const { expectedPatientId } = parseOptionalPatientOrVisitGuard(body);
     const structured = extractStructuredConsultationFields(body, { forCreate: true });
 
@@ -231,6 +269,13 @@ async function updateConsultation(req, res, next) {
     }
 
     const body = req.body || {};
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      body.facility_id ?? req.query?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
+
     const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard({
       ...req.query,
       ...body,
@@ -261,6 +306,13 @@ async function finalizeConsultation(req, res, next) {
     if (!consultationId) {
       throw new AppError(400, 'Invalid consultation ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
+
     const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard({
       ...req.query,
       ...(req.body || {}),
@@ -287,6 +339,13 @@ async function amendConsultation(req, res, next) {
       throw new AppError(400, 'Invalid consultation ID.', 'VALIDATION_ERROR');
     }
     const body = req.body || {};
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      body.facility_id ?? req.query?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
+
     const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard({
       ...req.query,
       ...body,
@@ -323,6 +382,12 @@ async function addDiagnosis(req, res, next) {
     if (!consultationId || !diagnosisId) {
       throw new AppError(400, 'Valid consultation ID and diagnosis_id are required.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
     const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard(req.body || {});
     let diagnosisType = 'provisional';
     if (req.body?.diagnosis_type !== undefined && req.body?.diagnosis_type !== '') {
@@ -360,6 +425,12 @@ async function updateDiagnosis(req, res, next) {
       throw new AppError(400, 'Valid consultation ID and diagnosisId are required.', 'VALIDATION_ERROR');
     }
     const body = req.body || {};
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      body.facility_id ?? req.query?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
     let diagnosisType = undefined;
     if (body.diagnosis_type !== undefined && body.diagnosis_type !== '') {
       diagnosisType = validateEnum(body.diagnosis_type, consultationsService.DIAGNOSIS_TYPES);
@@ -404,6 +475,13 @@ async function removeDiagnosis(req, res, next) {
       throw new AppError(400, 'Valid consultation ID and diagnosisId are required.', 'VALIDATION_ERROR');
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id ?? req.body?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
+
     const consultation = await consultationsService.removeDiagnosisFromConsultation({
       consultationId,
       diagnosisId,
@@ -430,6 +508,13 @@ async function createPrescription(req, res, next) {
         'VALIDATION_ERROR'
       );
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
 
     const dose = sanitizeString(req.body?.dose, { maxLength: 100 });
     const frequency = sanitizeString(req.body?.frequency, { maxLength: 100 });
@@ -486,6 +571,13 @@ async function cancelPrescription(req, res, next) {
       throw new AppError(400, 'Invalid prescription ID.', 'VALIDATION_ERROR');
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertPrescriptionFacilityScope(pool, prescriptionId, scope.effectiveFacilityIds);
+
     const prescription = await consultationsService.cancelPrescription({
       prescriptionId,
       actorId: req.user.id,
@@ -505,6 +597,13 @@ async function createServiceOrder(req, res, next) {
     if (!visitId || !serviceId) {
       throw new AppError(400, 'Valid visitId and service_id are required.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
 
     let quantity = 1;
     if (req.body?.quantity !== undefined && req.body?.quantity !== null && req.body?.quantity !== '') {
@@ -561,6 +660,13 @@ async function cancelServiceOrder(req, res, next) {
       throw new AppError(400, 'Invalid service order ID.', 'VALIDATION_ERROR');
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
+
     const reason =
       req.body?.reason !== undefined && req.body?.reason !== null
         ? sanitizeString(req.body.reason, { maxLength: 255 })
@@ -586,6 +692,13 @@ async function getReleasedServiceOrderReport(req, res, next) {
     if (!visitId || !orderId) {
       throw new AppError(400, 'Valid visitId and orderId are required.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const { expectedPatientId } = parseOptionalPatientOrVisitGuard(req.query || {});
     const data = await consultationsService.getReleasedOrderReportForVisit({
       visitId,
@@ -604,6 +717,13 @@ async function reopenConsultation(req, res, next) {
     if (!consultationId) {
       throw new AppError(400, 'Invalid consultation ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
+
     const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard(req.body || {});
     const reason = sanitizeString(req.body?.reason, { maxLength: 500 });
     const consultation = await consultationsService.reopenExpiredConsultation({
@@ -631,6 +751,13 @@ async function getConsultationLifecycle(req, res, next) {
     if (!consultationId) {
       throw new AppError(400, 'Invalid consultation ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertConsultationFacilityScope(pool, consultationId, scope.effectiveFacilityIds);
+
     const { expectedPatientId, expectedVisitId } = parseOptionalPatientOrVisitGuard(req.query || {});
     const events = await consultationsService.getConsultationLifecycle({
       consultationId,
@@ -649,6 +776,13 @@ async function completeConsultationVisit(req, res, next) {
     if (!visitId) {
       throw new AppError(400, 'Invalid visit ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
 
     let dischargeStatus = 'recovered';
     if (
@@ -690,6 +824,15 @@ async function recordNursingProcedure(req, res, next) {
     if (!visitId || (!serviceId && !serviceOrderId)) {
       throw new AppError(400, 'Valid visitId and service_id (or service_order_id) are required.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
+    if (serviceOrderId) {
+      await assertOrderFacilityScope(pool, serviceOrderId, scope.effectiveFacilityIds);
+    }
     const mode = req.body?.mode === 'order' ? 'order' : 'deliver';
     let quantity = 1;
     if (req.body?.quantity !== undefined && req.body?.quantity !== null && req.body?.quantity !== '') {
@@ -721,6 +864,12 @@ async function completeServiceOrderProcedure(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid service order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const expectedVisitId = req.body?.visit_id ? parsePositiveInt(req.body.visit_id) : null;
     const notes = req.body?.notes ? sanitizeString(req.body.notes, { maxLength: 500 }) : null;
     const data = await billingEngineService.completeServiceOrderProcedure({
@@ -736,9 +885,29 @@ async function completeServiceOrderProcedure(req, res, next) {
   }
 }
 
+async function getDoctorDashboard(req, res, next) {
+  try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id,
+      req.query?.department_id
+    );
+    const data = await consultationsService.getDoctorDashboard({
+      actorId: req.user.id,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   getClinicalCatalogs,
   listDoctorQueue,
+  getDoctorDashboard,
   getVisitClinicalWorkspace,
   getConsultationById,
   createConsultation,

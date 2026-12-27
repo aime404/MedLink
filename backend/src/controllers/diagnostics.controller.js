@@ -1,3 +1,4 @@
+const { pool } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const {
   sanitizeString,
@@ -6,6 +7,12 @@ const {
   validatePagination,
 } = require('../utils/validation');
 const { extractRequestMeta } = require('../services/audit.service');
+const {
+  resolveAppointmentScope,
+  assertOrderFacilityScope,
+  assertReportFacilityScope,
+  assertSpecimenFacilityScope,
+} = require('../services/reportScope.service');
 const diagnosticsService = require('../services/diagnostics.service');
 
 function parseOptionalNumeric(val) {
@@ -32,10 +39,16 @@ function parseOptionalDateTime(val) {
 
 async function getDashboard(req, res, next) {
   try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
     const perms = new Set(req.user?.permissions || []);
     const data = await diagnosticsService.getDiagnosticsDashboard({
       canViewLab: perms.has('lab.view'),
       canViewImaging: perms.has('imaging.view'),
+      facilityIds: scope.effectiveFacilityIds,
     });
     return res.status(200).json({ success: true, data });
   } catch (err) {
@@ -45,6 +58,11 @@ async function getDashboard(req, res, next) {
 
 async function listOrders(modality, req, res, next) {
   try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
     const { page, limit } = validatePagination(req.query, { defaultLimit: 20, maxLimit: 100 });
     const search = sanitizeString(req.query.search, { maxLength: 100 });
 
@@ -71,6 +89,7 @@ async function listOrders(modality, req, res, next) {
       search,
       workflowStage,
       priority,
+      facilityIds: scope.effectiveFacilityIds,
       openOnly,
       page,
       limit,
@@ -87,6 +106,12 @@ async function getOrderDetail(modality, req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid diagnostic order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const data = await diagnosticsService.getDiagnosticOrderDetail(orderId, {
       expectedModality: modality,
     });
@@ -102,6 +127,12 @@ async function updatePriority(modality, req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const priority = validateEnum(req.body?.priority, diagnosticsService.ORDER_PRIORITIES);
     if (!priority) {
       throw new AppError(400, 'Priority must be routine, urgent, or stat.', 'VALIDATION_ERROR');
@@ -125,6 +156,12 @@ async function registerSpecimen(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid laboratory order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const specimenType = sanitizeString(body.specimen_type, { maxLength: 80 });
     if (!specimenType || specimenType.length < 2) {
@@ -162,6 +199,12 @@ async function rejectSpecimen(req, res, next) {
     if (!specimenId) {
       throw new AppError(400, 'Invalid specimen ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertSpecimenFacilityScope(pool, specimenId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const rejectionReason = sanitizeString(body.rejection_reason, { maxLength: 255 });
     if (!rejectionReason || rejectionReason.length < 3) {
@@ -196,6 +239,12 @@ async function enterLabResult(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid laboratory order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const numericCheck = parseOptionalNumeric(body.numeric_value);
     if (!numericCheck.valid) {
@@ -254,6 +303,12 @@ async function verifyLabResult(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid laboratory order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const verificationNotes = sanitizeString(req.body?.verification_notes, { maxLength: 255 }) || null;
 
     const data = await diagnosticsService.verifyLabResult({
@@ -279,6 +334,12 @@ async function releaseLabResult(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid laboratory order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const data = await diagnosticsService.releaseLabResult({
       orderId,
       actorId: req.user.id,
@@ -300,6 +361,12 @@ async function scheduleImagingOrder(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid imaging order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const dtCheck = parseOptionalDateTime(body.scheduled_for);
     if (!dtCheck.valid || !dtCheck.value) {
@@ -330,6 +397,12 @@ async function enterImagingReport(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid imaging order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const dtCheck = parseOptionalDateTime(body.scheduled_for);
     if (!dtCheck.valid) {
@@ -375,6 +448,12 @@ async function verifyAndReleaseImagingReport(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid imaging order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const verificationNotes = sanitizeString(body.verification_notes, { maxLength: 255 }) || null;
     const releaseNow = body.release_now !== false;
@@ -402,6 +481,12 @@ async function startImagingExam(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid imaging order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const notes = sanitizeString(body.notes, { maxLength: 500 }) || null;
     const patientIdentityVerified = Boolean(body.patient_identity_verified);
@@ -430,6 +515,12 @@ async function completeImagingExam(req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid imaging order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const notes = sanitizeString(req.body?.notes, { maxLength: 500 }) || null;
     const data = await diagnosticsService.completeImagingExam({
       orderId,
@@ -453,6 +544,12 @@ async function cancelOrder(modality, req, res, next) {
     if (!orderId) {
       throw new AppError(400, 'Invalid diagnostic order ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertOrderFacilityScope(pool, orderId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const reason = sanitizeString(body.reason, { maxLength: 255 });
     if (!reason || reason.length < 3) {
@@ -486,6 +583,12 @@ async function acknowledgeCriticalResult(req, res, next) {
     if (!reportId) {
       throw new AppError(400, 'Invalid diagnostic report ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertReportFacilityScope(pool, reportId, scope.effectiveFacilityIds);
     const data = await diagnosticsService.acknowledgeCriticalResult({
       reportId,
       escalationNotes: sanitizeString(req.body?.escalation_notes, { maxLength: 1000 }) || null,
@@ -504,6 +607,12 @@ async function amendDiagnosticReport(req, res, next) {
     if (!reportId) {
       throw new AppError(400, 'Invalid diagnostic report ID.', 'VALIDATION_ERROR');
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertReportFacilityScope(pool, reportId, scope.effectiveFacilityIds);
     const body = req.body || {};
     const amendmentReason = sanitizeString(body.amendment_reason, { maxLength: 500 });
     if (!amendmentReason || amendmentReason.length < 5) {

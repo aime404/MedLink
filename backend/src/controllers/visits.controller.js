@@ -1,3 +1,4 @@
+const { pool } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const {
   sanitizeString,
@@ -6,6 +7,11 @@ const {
   validatePagination,
 } = require('../utils/validation');
 const { extractRequestMeta } = require('../services/audit.service');
+const {
+  resolveAppointmentScope,
+  assertPatientFacilityScope,
+  assertVisitFacilityScope,
+} = require('../services/reportScope.service');
 const visitsService = require('../services/visits.service');
 
 function validateOptionalIntRange(raw, fieldLabel, minVal, maxVal) {
@@ -46,6 +52,12 @@ async function getReferenceOptions(req, res, next) {
       if (!patientId) {
         throw new AppError(400, 'Invalid patient_id.', 'VALIDATION_ERROR');
       }
+      const scope = await resolveAppointmentScope(
+        req.user,
+        req.user?.permissions || [],
+        req.query.facility_id
+      );
+      await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
     }
     const data = await visitsService.getReferenceOptions({ patientId });
     return res.status(200).json({ success: true, data });
@@ -56,14 +68,23 @@ async function getReferenceOptions(req, res, next) {
 
 async function listEligibleAppointments(req, res, next) {
   try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query.facility_id
+    );
     let patientId = null;
     if (req.query.patient_id !== undefined && req.query.patient_id !== '') {
       patientId = parsePositiveInt(req.query.patient_id);
       if (!patientId) {
         throw new AppError(400, 'Invalid patient_id filter.', 'VALIDATION_ERROR');
       }
+      await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
     }
-    const appointments = await visitsService.listEligibleAppointments({ patientId });
+    const appointments = await visitsService.listEligibleAppointments({
+      patientId,
+      facilityIds: scope.effectiveFacilityIds,
+    });
     return res.status(200).json({
       success: true,
       data: { appointments, total: appointments.length },
@@ -127,6 +148,12 @@ async function listVisits(req, res, next) {
     }
 
     const activeOnly = req.query.active_only === '1' || req.query.active_only === 'true';
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query.facility_id,
+      departmentId
+    );
 
     const result = await visitsService.listVisits({
       search,
@@ -136,6 +163,8 @@ async function listVisits(req, res, next) {
       departmentId,
       visitSource,
       patientId,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
       activeOnly,
       page,
       limit,
@@ -156,6 +185,13 @@ async function getVisitById(req, res, next) {
     if (!visitId) {
       throw new AppError(400, 'Invalid visit ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
 
     const perms = new Set(req.user.permissions || []);
     const includeTriage = perms.has('triage.view') || perms.has('triage.record');
@@ -269,7 +305,16 @@ async function openVisit(req, res, next) {
     // Stage 3 Closure: Payment gates are mandatory on every newly opened visit; staff cannot disable via API.
     const paymentGateEnforced = true;
 
-    const facilityId = parsePositiveInt(body.facility_id) || parsePositiveInt(req.user?.facility_id) || null;
+    const requestedFacilityId = parsePositiveInt(body.facility_id);
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      requestedFacilityId,
+      departmentId
+    );
+    await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
+
+    const facilityId = requestedFacilityId || scope.effectiveFacilityId || parsePositiveInt(req.user?.facility_id) || null;
     const visit = await visitsService.openVisit({
       patientId,
       facilityId,
@@ -361,6 +406,14 @@ async function updateVisitQueue(req, res, next) {
       );
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      body.facility_id ?? req.query?.facility_id,
+      departmentId
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
+
     const visit = await visitsService.updateVisitQueueStatus({
       visitId,
       queueStatus,
@@ -388,6 +441,13 @@ async function listVisitTriage(req, res, next) {
       throw new AppError(400, 'Invalid visit ID.', 'VALIDATION_ERROR');
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
+
     const triageHistory = await visitsService.listVisitTriageHistory(visitId);
     return res.status(200).json({
       success: true,
@@ -408,6 +468,13 @@ async function recordTriage(req, res, next) {
     if (!visitId) {
       throw new AppError(400, 'Invalid visit ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertVisitFacilityScope(pool, visitId, scope.effectiveFacilityIds);
 
     const body = req.body || {};
     const bpSystolic = validateOptionalIntRange(body.bp_systolic, 'bp_systolic', 30, 300);

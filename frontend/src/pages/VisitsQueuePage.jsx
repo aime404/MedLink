@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
+  CalendarCheck2,
   CheckCircle2,
   ClipboardList,
   Clock,
@@ -18,9 +19,11 @@ import { useAuth } from '../contexts/AuthContext';
 import { hasAnyPermission, hasPermission } from '../utils/permissions';
 import {
   getVisitOptions,
+  listEligibleAppointments,
   listVisits,
   updateVisitQueue,
 } from '../services/visitsService';
+import { checkInAppointment } from '../services/appointmentsService';
 import StatCard from '../components/common/StatCard';
 import StatusBadge from '../components/common/StatusBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
@@ -62,6 +65,8 @@ export default function VisitsQueuePage() {
   });
   const [pagination, setPagination] = useState({ page: 1, limit: 20, total: 0, total_pages: 1 });
   const [departments, setDepartments] = useState([]);
+  const [eligibleAppointments, setEligibleAppointments] = useState([]);
+  const [checkingInId, setCheckingInId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [feedback, setFeedback] = useState(null);
@@ -81,7 +86,7 @@ export default function VisitsQueuePage() {
     setLoading(true);
     setError(null);
     try {
-      const [listData, optsData] = await Promise.all([
+      const [listData, optsData, apptData] = await Promise.all([
         listVisits({
           search,
           active_only: activeOnly ? 'true' : '',
@@ -92,21 +97,42 @@ export default function VisitsQueuePage() {
           limit: 20,
         }),
         getVisitOptions(),
+        canOpenVisit ? listEligibleAppointments() : Promise.resolve({ appointments: [] }),
       ]);
       setVisits(listData?.visits || []);
       setQueueSummary(listData?.queue_summary || {});
       setPagination(listData?.pagination || { page: 1, limit: 20, total: 0, total_pages: 1 });
       setDepartments(optsData?.departments || []);
+      setEligibleAppointments(apptData?.appointments || []);
     } catch (err) {
       setError(getApiErrorMessage(err, 'Could not load visits and reception queue.'));
     } finally {
       setLoading(false);
     }
-  }, [search, activeOnly, queueFilter, visitTypeFilter, departmentFilter, page]);
+  }, [search, activeOnly, queueFilter, visitTypeFilter, departmentFilter, page, canOpenVisit]);
 
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  const handleArrivalCheckIn = async (appt) => {
+    setCheckingInId(appt.id);
+    setError(null);
+    try {
+      const res = await checkInAppointment(appt.id, {});
+      const visitNo = res?.visit?.visit_no || 'Visit';
+      setFeedback({
+        type: 'success',
+        message: `${appt.appointment_no} (${appt.patient_name}) checked in -> ${visitNo}.`,
+      });
+      await fetchData();
+    } catch (err) {
+      setFeedback(null);
+      setError(getApiErrorMessage(err, 'Could not check in scheduled arrival.'));
+    } finally {
+      setCheckingInId(null);
+    }
+  };
 
   const handleQuickQueueTransition = async (visit, nextStatus) => {
     setBusyVisitId(visit.id);
@@ -221,6 +247,57 @@ export default function VisitsQueuePage() {
           tone="emerald"
         />
       </div>
+
+      {/* Unified Receptionist Scheduled Arrivals & Check-In Handoff */}
+      {canOpenVisit && eligibleAppointments.length > 0 && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 shadow-xs">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarCheck2 className="h-4 w-4 text-blue-600" />
+              <h2 className="text-sm font-semibold text-slate-900">
+                Scheduled Arrivals Ready for Check-In ({eligibleAppointments.length})
+              </h2>
+            </div>
+            <Link
+              to="/appointments"
+              className="text-xs font-medium text-blue-700 hover:text-blue-800"
+            >
+              Open Full Appointments Calendar →
+            </Link>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+            {eligibleAppointments.slice(0, 6).map((appt) => (
+              <div
+                key={appt.id}
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs shadow-2xs"
+              >
+                <div className="min-w-0">
+                  <p className="truncate font-semibold text-slate-900">
+                    {appt.patient_name}{' '}
+                    <span className="font-mono font-normal text-slate-500">
+                      ({appt.patient_no})
+                    </span>
+                  </p>
+                  <p className="truncate text-slate-600">
+                    {appt.appointment_date} {appt.appointment_time || ''} ·{' '}
+                    {appt.department_name || 'General'}
+                    {appt.doctor_name ? ` · ${appt.doctor_name}` : ''}
+                  </p>
+                  <p className="font-mono text-[11px] text-blue-700">{appt.appointment_no}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleArrivalCheckIn(appt)}
+                  disabled={checkingInId === appt.id}
+                  className="shrink-0 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  {checkingInId === appt.id ? 'Checking in...' : 'Check In'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">

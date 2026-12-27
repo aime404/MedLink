@@ -1,3 +1,4 @@
+const { pool } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const {
   sanitizeString,
@@ -6,13 +7,25 @@ const {
   validatePagination,
 } = require('../utils/validation');
 const { extractRequestMeta } = require('../services/audit.service');
+const {
+  resolveAppointmentScope,
+  assertPrescriptionFacilityScope,
+  assertDispensationFacilityScope,
+} = require('../services/reportScope.service');
 const pharmacyService = require('../services/pharmacy.service');
 
 const QUEUE_FILTER_VALUES = ['pending_queue', ...pharmacyService.PRESCRIPTION_STATUSES];
 
 async function getDashboard(req, res, next) {
   try {
-    const data = await pharmacyService.getPharmacyDashboard();
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    const data = await pharmacyService.getPharmacyDashboard({
+      facilityIds: scope.effectiveFacilityIds,
+    });
     return res.status(200).json({ success: true, data });
   } catch (err) {
     return next(err);
@@ -21,6 +34,11 @@ async function getDashboard(req, res, next) {
 
 async function listPrescriptions(req, res, next) {
   try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
     const { page, limit } = validatePagination(req.query, { defaultLimit: 20, maxLimit: 100 });
     const search = sanitizeString(req.query.search, { maxLength: 100 });
 
@@ -53,6 +71,7 @@ async function listPrescriptions(req, res, next) {
       status,
       visitId,
       patientId,
+      facilityIds: scope.effectiveFacilityIds,
       page,
       limit,
     });
@@ -70,6 +89,13 @@ async function getPrescriptionDetail(req, res, next) {
       throw new AppError(400, 'Invalid prescription ID.', 'VALIDATION_ERROR');
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertPrescriptionFacilityScope(pool, prescriptionId, scope.effectiveFacilityIds);
+
     const data = await pharmacyService.getPrescriptionDetail(prescriptionId);
     return res.status(200).json({ success: true, data });
   } catch (err) {
@@ -83,6 +109,13 @@ async function dispensePrescription(req, res, next) {
     if (!prescriptionId) {
       throw new AppError(400, 'Invalid prescription ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertPrescriptionFacilityScope(pool, prescriptionId, scope.effectiveFacilityIds);
 
     const body = req.body || {};
     const quantityDispensed = parsePositiveInt(body.quantity_dispensed);
@@ -139,6 +172,13 @@ async function reverseDispensation(req, res, next) {
       throw new AppError(400, 'Invalid dispensation ID.', 'VALIDATION_ERROR');
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertDispensationFacilityScope(pool, dispensationId, scope.effectiveFacilityIds);
+
     const body = req.body || {};
     const reason = sanitizeString(body.reason, { maxLength: 255 });
     if (!reason || reason.length < 3) {
@@ -168,6 +208,11 @@ async function reverseDispensation(req, res, next) {
 
 async function listDispensations(req, res, next) {
   try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
     const { page, limit } = validatePagination(req.query, { defaultLimit: 20, maxLimit: 100 });
     const search = sanitizeString(req.query.search, { maxLength: 100 });
 
@@ -191,6 +236,7 @@ async function listDispensations(req, res, next) {
       search,
       status,
       dispenseType,
+      facilityIds: scope.effectiveFacilityIds,
       page,
       limit,
     });
@@ -207,6 +253,13 @@ async function cancelPrescription(req, res, next) {
     if (!prescriptionId) {
       throw new AppError(400, 'Invalid prescription ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertPrescriptionFacilityScope(pool, prescriptionId, scope.effectiveFacilityIds);
 
     const body = req.body || {};
     const reason = sanitizeString(body.reason, { maxLength: 255 });
@@ -276,8 +329,19 @@ async function adjustStock(req, res, next) {
 
 async function substitutePrescription(req, res, next) {
   try {
+    const prescriptionId = parsePositiveInt(req.params.id);
+    if (!prescriptionId) {
+      throw new AppError(400, 'Invalid prescription ID.', 'VALIDATION_ERROR');
+    }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertPrescriptionFacilityScope(pool, prescriptionId, scope.effectiveFacilityIds);
+
     const data = await pharmacyService.substitutePrescriptionDrug({
-      prescriptionId: Number(req.params.id),
+      prescriptionId,
       substituteDrugId: Number(req.body.substitute_drug_id),
       reason: req.body.reason,
       protocolRef: req.body.protocol_ref,

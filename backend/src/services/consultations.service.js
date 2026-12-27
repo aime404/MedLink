@@ -170,12 +170,27 @@ async function listDoctorQueue({
   search = null,
   queueStatus = null,
   departmentId = null,
+  facilityIds = null,
+  allowedDepartmentIds = null,
   includeCompleted = false,
   page = 1,
   limit = 20,
 } = {}) {
   const conditions = [];
   const params = [];
+
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      conditions.push('1 = 0');
+    } else {
+      conditions.push(`v.facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      params.push(...facilityIds);
+    }
+  }
+  if (Array.isArray(allowedDepartmentIds) && allowedDepartmentIds.length > 0) {
+    conditions.push(`vq.department_id IN (${allowedDepartmentIds.map(() => '?').join(',')})`);
+    params.push(...allowedDepartmentIds);
+  }
 
   if (queueStatus) {
     conditions.push('vq.queue_status = ?');
@@ -2747,12 +2762,112 @@ async function getConsultationLifecycle({
   }));
 }
 
+async function getDoctorDashboard({ actorId, facilityIds = null, allowedDepartmentIds = null } = {}) {
+  const hasFac = Array.isArray(facilityIds);
+  const facList = hasFac ? facilityIds : [];
+  const hasDept = Array.isArray(allowedDepartmentIds) && allowedDepartmentIds.length > 0;
+
+  const vFacClause = hasFac
+    ? facList.length === 0
+      ? ' AND 1 = 0'
+      : ` AND v.facility_id IN (${facList.map(() => '?').join(',')})`
+    : '';
+  const vDeptClause = hasDept
+    ? ` AND vq.department_id IN (${allowedDepartmentIds.map(() => '?').join(',')})`
+    : '';
+  const facParams = hasFac && facList.length > 0 ? facList : [];
+  const deptParams = hasDept ? allowedDepartmentIds : [];
+
+  const [[queueRow]] = await pool.execute(
+    `SELECT
+       SUM(CASE WHEN vq.queue_status = 'awaiting_doctor' THEN 1 ELSE 0 END) AS waiting_consultations_count,
+       SUM(CASE WHEN vq.queue_status = 'in_consultation' THEN 1 ELSE 0 END) AS in_consultation_count,
+       SUM(CASE WHEN vq.assigned_doctor_id = ? THEN 1 ELSE 0 END) AS assigned_patients_count
+     FROM visits v
+     INNER JOIN visit_queues vq ON vq.visit_id = v.id
+     WHERE v.status IN ('pending', 'in_progress')${vFacClause}${vDeptClause}`,
+    [Number(actorId), ...facParams, ...deptParams]
+  );
+
+  const [[consultRow]] = await pool.execute(
+    `SELECT COUNT(*) AS active_draft_consultations_count
+     FROM consultations c
+     JOIN visits v ON v.id = c.visit_id
+     WHERE c.status = 'draft' AND c.doctor_id = ?${vFacClause}`,
+    [Number(actorId), ...facParams]
+  );
+
+  const aFacClause = hasFac
+    ? facList.length === 0
+      ? ' AND 1 = 0'
+      : ` AND a.facility_id IN (${facList.map(() => '?').join(',')})`
+    : '';
+  const [todaysAppointments] = await pool.execute(
+    `SELECT a.id, a.appointment_no, a.patient_id, p.patient_no, p.full_name AS patient_name,
+            TIME_FORMAT(a.appointment_time, '%H:%i') AS appointment_time, a.status, d.name AS department_name
+     FROM appointments a
+     JOIN patients p ON p.id = a.patient_id
+     LEFT JOIN departments d ON d.id = a.department_id
+     WHERE a.appointment_date = CURDATE()
+       AND a.status IN ('scheduled', 'confirmed', 'checked_in')
+       AND (a.doctor_id = ? OR a.doctor_id IS NULL)${aFacClause}
+     ORDER BY a.appointment_time ASC
+     LIMIT 10`,
+    [Number(actorId), ...facParams]
+  );
+
+  const [outstandingOrders] = await pool.execute(
+    `SELECT so.id, so.visit_id, v.visit_no, p.full_name AS patient_name, s.name AS service_name,
+            s.service_type, so.priority, so.workflow_stage, so.created_at AS ordered_at
+     FROM service_orders so
+     JOIN visits v ON v.id = so.visit_id
+     JOIN patients p ON p.id = v.patient_id
+     JOIN services s ON s.id = so.service_id
+     WHERE s.service_type IN ('lab', 'imaging')
+       AND so.workflow_stage NOT IN ('released', 'cancelled', 'not_performed')${vFacClause}
+     ORDER BY FIELD(so.priority, 'stat', 'urgent', 'routine'), so.created_at DESC
+     LIMIT 12`,
+    facParams
+  );
+
+  const oaFacClause = hasFac
+    ? facList.length === 0
+      ? ' AND 1 = 0'
+      : ` AND oa.facility_id IN (${facList.map(() => '?').join(',')})`
+    : '';
+  const [criticalAlerts] = await pool.execute(
+    `SELECT oa.id, oa.alert_type, oa.severity, oa.status, oa.title, oa.description, oa.created_at
+     FROM operational_alerts oa
+     WHERE oa.status IN ('open', 'acknowledged', 'escalated')${oaFacClause}
+     ORDER BY FIELD(oa.severity, 'critical', 'high', 'medium', 'low'), oa.created_at DESC
+     LIMIT 10`,
+    facParams
+  );
+
+  return {
+    summary: {
+      todays_appointments_count: todaysAppointments.length,
+      waiting_consultations_count: Number(queueRow?.waiting_consultations_count || 0),
+      in_consultation_count: Number(queueRow?.in_consultation_count || 0),
+      active_draft_consultations_count: Number(consultRow?.active_draft_consultations_count || 0),
+      assigned_patients_count: Number(queueRow?.assigned_patients_count || 0),
+      outstanding_lab_orders_count: outstandingOrders.filter((o) => o.service_type === 'lab').length,
+      outstanding_imaging_orders_count: outstandingOrders.filter((o) => o.service_type === 'imaging').length,
+      open_critical_alerts_count: criticalAlerts.length,
+    },
+    todays_appointments: todaysAppointments,
+    outstanding_orders: outstandingOrders,
+    critical_alerts: criticalAlerts,
+  };
+}
+
 module.exports = {
   DISCHARGE_STATUSES,
   CONSULTATION_STATUSES,
   DIAGNOSIS_TYPES,
   getClinicalCatalogs,
   listDoctorQueue,
+  getDoctorDashboard,
   listConsultationsForVisit,
   listPrescriptionsForVisit,
   listServiceOrdersForVisit,

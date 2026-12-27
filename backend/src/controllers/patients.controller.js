@@ -1,3 +1,4 @@
+const { pool } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const {
   sanitizeString,
@@ -7,6 +8,10 @@ const {
   validatePagination,
 } = require('../utils/validation');
 const { extractRequestMeta } = require('../services/audit.service');
+const {
+  resolveAppointmentScope,
+  assertPatientFacilityScope,
+} = require('../services/reportScope.service');
 const patientsService = require('../services/patients.service');
 
 const PHONE_REGEX = /^[+0-9()\-\s]{6,25}$/;
@@ -129,6 +134,11 @@ function validateEmergencyContactPayload(raw, { partial = false } = {}) {
 
 async function listPatients(req, res, next) {
   try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query.facility_id
+    );
     const { page, limit } = validatePagination(req.query, { defaultLimit: 20, maxLimit: 100 });
     const search = sanitizeString(req.query.search, { maxLength: 100 });
 
@@ -176,6 +186,7 @@ async function listPatients(req, res, next) {
       bloodGroup,
       nationalityGroup,
       inCatchmentArea,
+      facilityIds: scope.effectiveFacilityIds,
       page,
       limit,
     });
@@ -191,6 +202,11 @@ async function listPatients(req, res, next) {
 
 async function checkDuplicates(req, res, next) {
   try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
     const nationalId = validateNationalIdOptional(req.body?.national_id);
     const fullName = validateOptionalShortText(req.body?.full_name, 'full_name', 150);
     const phone = validatePhoneOptional(req.body?.phone);
@@ -202,6 +218,9 @@ async function checkDuplicates(req, res, next) {
       req.body?.exclude_patient_id !== undefined && req.body?.exclude_patient_id !== null
         ? parsePositiveInt(req.body.exclude_patient_id)
         : null;
+    if (excludePatientId) {
+      await assertPatientFacilityScope(pool, excludePatientId, scope.effectiveFacilityIds);
+    }
 
     const result = await patientsService.checkDuplicates({
       nationalId,
@@ -209,6 +228,7 @@ async function checkDuplicates(req, res, next) {
       dateOfBirth,
       phone,
       excludePatientId,
+      facilityIds: scope.effectiveFacilityIds,
     });
 
     return res.status(200).json({
@@ -226,6 +246,13 @@ async function getPatientById(req, res, next) {
     if (!patientId) {
       throw new AppError(400, 'Invalid patient ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
 
     const patient = await patientsService.getPatientById(patientId);
     return res.status(200).json({
@@ -299,6 +326,14 @@ async function createPatient(req, res, next) {
         throw new AppError(400, 'Invalid registered_facility_id.', 'VALIDATION_ERROR');
       }
     }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      registeredFacilityId ?? req.body?.facility_id ?? null
+    );
+    if (!registeredFacilityId && scope.effectiveFacilityId) {
+      registeredFacilityId = scope.effectiveFacilityId;
+    }
 
     let emergencyContact = null;
     if (req.body?.emergency_contact) {
@@ -348,6 +383,13 @@ async function updatePatient(req, res, next) {
     if (!patientId) {
       throw new AppError(400, 'Invalid patient ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.registered_facility_id ?? req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
 
     const body = req.body || {};
     const updates = {};
@@ -459,6 +501,13 @@ async function listEmergencyContacts(req, res, next) {
       throw new AppError(400, 'Invalid patient ID.', 'VALIDATION_ERROR');
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
+
     const contacts = await patientsService.listEmergencyContacts(patientId);
     return res.status(200).json({
       success: true,
@@ -475,6 +524,13 @@ async function addEmergencyContact(req, res, next) {
     if (!patientId) {
       throw new AppError(400, 'Invalid patient ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
 
     const parsed = validateEmergencyContactPayload(req.body, { partial: false });
     const contact = await patientsService.addEmergencyContact({
@@ -501,6 +557,13 @@ async function updateEmergencyContact(req, res, next) {
     if (!patientId || !contactId) {
       throw new AppError(400, 'Invalid patient ID or contact ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
 
     const parsed = validateEmergencyContactPayload(req.body, { partial: true });
     const updates = {};
@@ -541,6 +604,13 @@ async function deleteEmergencyContact(req, res, next) {
       throw new AppError(400, 'Invalid patient ID or contact ID.', 'VALIDATION_ERROR');
     }
 
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
+
     const result = await patientsService.deleteEmergencyContact({
       patientId,
       contactId,
@@ -563,6 +633,13 @@ async function getPatientHistory(req, res, next) {
     if (!patientId) {
       throw new AppError(400, 'Invalid patient ID.', 'VALIDATION_ERROR');
     }
+
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id
+    );
+    await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
 
     const userPerms = new Set(req.user.permissions || []);
     const includeBilling =

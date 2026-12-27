@@ -127,23 +127,53 @@ function formatDrugInventoryItem(d) {
   };
 }
 
-async function getPharmacyDashboard() {
+async function getPharmacyDashboard({ facilityIds = null } = {}) {
+  const hasFacilityFilter = Array.isArray(facilityIds);
+  const facJoin = hasFacilityFilter ? ' INNER JOIN visits v ON v.id = prescriptions.visit_id' : '';
+  const facWhere = hasFacilityFilter
+    ? facilityIds.length === 0
+      ? ' WHERE 1 = 0'
+      : ` WHERE v.facility_id IN (${facilityIds.map(() => '?').join(',')})`
+    : '';
+  const facAnd = hasFacilityFilter
+    ? facilityIds.length === 0
+      ? ' AND 1 = 0'
+      : ` AND v.facility_id IN (${facilityIds.map(() => '?').join(',')})`
+    : '';
+  const facParams = hasFacilityFilter && facilityIds.length > 0 ? facilityIds : [];
+
   const [[summaryRow]] = await pool.execute(
-    `SELECT
-       SUM(CASE WHEN status IN ('prescribed', 'paid') THEN 1 ELSE 0 END) AS pending_count,
-       SUM(CASE WHEN status = 'partially_dispensed' THEN 1 ELSE 0 END) AS partially_dispensed_count,
-       SUM(CASE WHEN status = 'dispensed' THEN 1 ELSE 0 END) AS dispensed_count,
-       SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count,
-       COUNT(*) AS total_prescriptions
-     FROM prescriptions`
+    hasFacilityFilter
+      ? `SELECT
+           SUM(CASE WHEN prescriptions.status IN ('prescribed', 'paid') THEN 1 ELSE 0 END) AS pending_count,
+           SUM(CASE WHEN prescriptions.status = 'partially_dispensed' THEN 1 ELSE 0 END) AS partially_dispensed_count,
+           SUM(CASE WHEN prescriptions.status = 'dispensed' THEN 1 ELSE 0 END) AS dispensed_count,
+           SUM(CASE WHEN prescriptions.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count,
+           COUNT(*) AS total_prescriptions
+         FROM prescriptions${facJoin}${facWhere}`
+      : `SELECT
+           SUM(CASE WHEN status IN ('prescribed', 'paid') THEN 1 ELSE 0 END) AS pending_count,
+           SUM(CASE WHEN status = 'partially_dispensed' THEN 1 ELSE 0 END) AS partially_dispensed_count,
+           SUM(CASE WHEN status = 'dispensed' THEN 1 ELSE 0 END) AS dispensed_count,
+           SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count,
+           COUNT(*) AS total_prescriptions
+         FROM prescriptions`,
+    facParams
   );
 
   const [[todayRow]] = await pool.execute(
-    `SELECT
-       COUNT(*) AS dispensed_today_count,
-       COALESCE(SUM(quantity_dispensed), 0) AS units_dispensed_today
-     FROM prescription_dispensations
-     WHERE status = 'recorded' AND DATE(dispensed_at) = CURDATE()`
+    hasFacilityFilter
+      ? `SELECT
+           COUNT(*) AS dispensed_today_count,
+           COALESCE(SUM(pd.quantity_dispensed), 0) AS units_dispensed_today
+         FROM prescription_dispensations pd INNER JOIN visits v ON v.id = pd.visit_id
+         WHERE pd.status = 'recorded' AND DATE(pd.dispensed_at) = CURDATE()${facAnd}`
+      : `SELECT
+           COUNT(*) AS dispensed_today_count,
+           COALESCE(SUM(quantity_dispensed), 0) AS units_dispensed_today
+         FROM prescription_dispensations
+         WHERE status = 'recorded' AND DATE(dispensed_at) = CURDATE()`,
+    facParams
   );
 
   const [[stockRow]] = await pool.execute(
@@ -188,9 +218,10 @@ async function getPharmacyDashboard() {
      INNER JOIN patients p ON p.id = v.patient_id
      LEFT JOIN drugs dr ON dr.id = pd.drug_id
      LEFT JOIN users u_disp ON u_disp.id = pd.dispensed_by
-     LEFT JOIN users u_rev ON u_rev.id = pd.reversed_by
+     LEFT JOIN users u_rev ON u_rev.id = pd.reversed_by${facWhere}
      ORDER BY pd.dispensed_at DESC, pd.id DESC
-     LIMIT 8`
+     LIMIT 8`,
+    facParams
   );
 
   let drugs;
@@ -239,11 +270,21 @@ async function listPharmacyPrescriptions({
   status = null,
   visitId = null,
   patientId = null,
+  facilityIds = null,
   page = 1,
   limit = 20,
 } = {}) {
   const conditions = ["v.status <> 'cancelled'"];
   const params = [];
+
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      conditions.push('1 = 0');
+    } else {
+      conditions.push(`v.facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      params.push(...facilityIds);
+    }
+  }
 
   if (search) {
     const escaped = `%${escapeLikePattern(search)}%`;
@@ -1001,11 +1042,21 @@ async function listDispensations({
   search = null,
   status = null,
   dispenseType = null,
+  facilityIds = null,
   page = 1,
   limit = 20,
 } = {}) {
   const conditions = [];
   const params = [];
+
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      conditions.push('1 = 0');
+    } else {
+      conditions.push(`v.facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      params.push(...facilityIds);
+    }
+  }
 
   if (search) {
     const escaped = `%${escapeLikePattern(search)}%`;

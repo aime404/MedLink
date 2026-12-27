@@ -129,3 +129,8 @@ export async function getConsultationLifecycle(consultationId, params = {}) {
   });
   return response.data?.data;
 }
+
+export async function getDoctorDashboard(params = {}) {
+  const response = await apiClient.get('/clinical/doctor-dashboard', { params });
+  return response.data?.data;
+}

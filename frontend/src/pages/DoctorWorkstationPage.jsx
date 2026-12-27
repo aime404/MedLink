@@ -11,7 +11,7 @@ import {
   Stethoscope,
 } from 'lucide-react';
 import { getVisitOptions } from '../services/visitsService';
-import { listDoctorQueue } from '../services/consultationsService';
+import { getDoctorDashboard, listDoctorQueue } from '../services/consultationsService';
 import {
   listDoctorVirtualRooms,
   transitionDoctorVirtualRoom,
@@ -40,6 +40,7 @@ export default function DoctorWorkstationPage() {
     in_consultation: 0,
     pending_triage: 0,
   });
+  const [doctorDash, setDoctorDash] = useState(null);
   const [pagination, setPagination] = useState({ page: 1, limit: 20, total: 0, total_pages: 1 });
   const [departments, setDepartments] = useState([]);
   const [virtualRooms, setVirtualRooms] = useState([]);
@@ -58,7 +59,7 @@ export default function DoctorWorkstationPage() {
     setLoading(true);
     setError(null);
     try {
-      const [queueData, opts] = await Promise.all([
+      const [queueData, opts, dashData] = await Promise.all([
         listDoctorQueue({
           search,
           queue_status: queueFilter,
@@ -68,9 +69,11 @@ export default function DoctorWorkstationPage() {
           limit: 20,
         }),
         getVisitOptions().catch(() => ({ departments: [] })),
+        getDoctorDashboard().catch(() => null),
       ]);
       setVisits(queueData?.visits || []);
       setSummary(queueData?.summary || { awaiting_doctor: 0, in_consultation: 0, pending_triage: 0 });
+      setDoctorDash(dashData);
       setPagination(queueData?.pagination || { page: 1, limit: 20, total: 0, total_pages: 1 });
       setDepartments(opts?.departments || []);
       const vRooms = await listDoctorVirtualRooms().catch(() => []);
@@ -117,7 +120,7 @@ export default function DoctorWorkstationPage() {
       </div>
 
       {/* KPIs */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <StatCard
           label="Awaiting Doctor"
           value={formatNumber(summary.awaiting_doctor)}
@@ -128,18 +131,91 @@ export default function DoctorWorkstationPage() {
         <StatCard
           label="In Consultation"
           value={formatNumber(summary.in_consultation)}
-          subtitle="Active clinician encounters"
+          subtitle={`${formatNumber(doctorDash?.summary?.active_draft_consultations_count || 0)} active drafts`}
           icon={ClipboardList}
           tone="indigo"
         />
         <StatCard
-          label="Pending Nursing Triage"
-          value={formatNumber(summary.pending_triage)}
-          subtitle="Checked in or in triage"
+          label="Today's Appointments"
+          value={formatNumber(doctorDash?.summary?.todays_appointments_count || 0)}
+          subtitle={`${formatNumber(doctorDash?.summary?.assigned_patients_count || 0)} assigned patients`}
           icon={Clock}
+          tone="emerald"
+        />
+        <StatCard
+          label="Outstanding Orders"
+          value={formatNumber(
+            (doctorDash?.summary?.outstanding_lab_orders_count || 0) +
+              (doctorDash?.summary?.outstanding_imaging_orders_count || 0)
+          )}
+          subtitle={`${formatNumber(doctorDash?.summary?.outstanding_lab_orders_count || 0)} Lab · ${formatNumber(doctorDash?.summary?.outstanding_imaging_orders_count || 0)} Imaging`}
+          icon={HeartPulse}
           tone="amber"
         />
+        <StatCard
+          label="Critical Alerts"
+          value={formatNumber(doctorDash?.summary?.open_critical_alerts_count || 0)}
+          subtitle={`${formatNumber(summary.pending_triage)} pending triage`}
+          icon={AlertTriangle}
+          tone="rose"
+        />
       </div>
+
+      {/* Doctor Outstanding Investigations & Critical Alerts */}
+      {(doctorDash?.outstanding_orders?.length > 0 || doctorDash?.critical_alerts?.length > 0) && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {doctorDash?.outstanding_orders?.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+              <h2 className="mb-2.5 text-sm font-semibold text-slate-900">
+                Outstanding Lab & Imaging Orders ({doctorDash.outstanding_orders.length})
+              </h2>
+              <div className="space-y-2 max-h-48 overflow-y-auto">
+                {doctorDash.outstanding_orders.slice(0, 6).map((ord) => (
+                  <div
+                    key={ord.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold text-slate-900">
+                        {ord.patient_name} · {ord.service_name}
+                      </p>
+                      <p className="font-mono text-[11px] text-slate-500">
+                        {ord.visit_no} · {ord.service_type.toUpperCase()} · {ord.workflow_stage}
+                      </p>
+                    </div>
+                    <Link
+                      to={`/doctor/visits/${ord.visit_id}`}
+                      className="shrink-0 font-semibold text-blue-600 hover:text-blue-700"
+                    >
+                      Open →
+                    </Link>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {doctorDash?.critical_alerts?.length > 0 && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50/40 p-4 shadow-xs">
+              <h2 className="mb-2.5 text-sm font-semibold text-rose-900">
+                Open Clinical & Deterioration Alerts ({doctorDash.critical_alerts.length})
+              </h2>
+              <div className="space-y-2 max-h-48 overflow-y-auto">
+                {doctorDash.critical_alerts.slice(0, 6).map((al) => (
+                  <div
+                    key={al.id}
+                    className="rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs"
+                  >
+                    <p className="font-semibold text-slate-900">
+                      [{String(al.severity || '').toUpperCase()}] {al.title}
+                    </p>
+                    {al.description && <p className="mt-0.5 text-slate-600">{al.description}</p>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Filters */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">

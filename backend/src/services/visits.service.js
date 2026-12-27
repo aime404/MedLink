@@ -245,9 +245,18 @@ async function getReferenceOptions({ patientId = null } = {}) {
   };
 }
 
-async function listEligibleAppointments({ patientId = null } = {}) {
+async function listEligibleAppointments({ patientId = null, facilityIds = null } = {}) {
   const conditions = ["a.status IN ('scheduled', 'confirmed')", 'vq.id IS NULL'];
   const params = [];
+
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      conditions.push('1 = 0');
+    } else {
+      conditions.push(`a.facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      params.push(...facilityIds);
+    }
+  }
 
   if (patientId) {
     conditions.push('a.patient_id = ?');
@@ -309,12 +318,27 @@ async function listVisits({
   departmentId = null,
   visitSource = null,
   patientId = null,
+  facilityIds = null,
+  allowedDepartmentIds = null,
   activeOnly = false,
   page = 1,
   limit = 20,
 } = {}) {
   const conditions = [];
   const params = [];
+
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      conditions.push('1 = 0');
+    } else {
+      conditions.push(`v.facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      params.push(...facilityIds);
+    }
+  }
+  if (Array.isArray(allowedDepartmentIds) && allowedDepartmentIds.length > 0) {
+    conditions.push(`vq.department_id IN (${allowedDepartmentIds.map(() => '?').join(',')})`);
+    params.push(...allowedDepartmentIds);
+  }
 
   if (search) {
     const escaped = `%${escapeLikePattern(search)}%`;

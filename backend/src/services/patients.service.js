@@ -143,7 +143,7 @@ async function resolveOptionalPatientFacilityId(conn, requestedFacilityId = null
 
 async function findDuplicateCandidates(
   executor,
-  { nationalId = null, fullName = null, dateOfBirth = null, phone = null, excludePatientId = null, forUpdate = false }
+  { nationalId = null, fullName = null, dateOfBirth = null, phone = null, excludePatientId = null, facilityIds = null, forUpdate = false }
 ) {
   const normNid = normalizeNationalIdCompare(nationalId);
   const normName = fullName ? String(fullName).trim().toLowerCase() : null;
@@ -175,6 +175,14 @@ async function findDuplicateCandidates(
   }
 
   const conditions = [`(${orClauses.join(' OR ')})`];
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      conditions.push('1 = 0');
+    } else {
+      conditions.push(`p.registered_facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      params.push(...facilityIds);
+    }
+  }
   if (excludePatientId) {
     conditions.push('p.id <> ?');
     params.push(excludePatientId);
@@ -252,11 +260,21 @@ async function listPatients({
   bloodGroup = null,
   nationalityGroup = null,
   inCatchmentArea = null,
+  facilityIds = null,
   page = 1,
   limit = 20,
 } = {}) {
   const conditions = [];
   const params = [];
+
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      conditions.push('1 = 0');
+    } else {
+      conditions.push(`p.registered_facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      params.push(...facilityIds);
+    }
+  }
 
   if (search) {
     const escaped = `%${escapeLikePattern(search)}%`;

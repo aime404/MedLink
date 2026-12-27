@@ -47,6 +47,8 @@ const Stage5dWorkforcePage = lazy(() => import('../pages/Stage5dWorkforcePage'))
 const Stage5eHospitalOpsPage = lazy(() => import('../pages/Stage5eHospitalOpsPage'));
 const Stage5fNotificationsPage = lazy(() => import('../pages/Stage5fNotificationsPage'));
 const PatientPortalPage = lazy(() => import('../pages/PatientPortalPage'));
+const RpmClinicianPage = lazy(() => import('../pages/RpmClinicianPage'));
+const RequestsRequisitionsPage = lazy(() => import('../pages/RequestsRequisitionsPage'));
 
 function PageFallback({ fullScreen = false }) {
   return (
@@ -532,6 +534,26 @@ export default function AppRoutes() {
             <ProtectedRoute anyPermissions={['portal.self.view']}>
               <Suspense fallback={<PageFallback />}>
                 <PatientPortalPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/rpm"
+          element={
+            <ProtectedRoute anyPermissions={['rpm.enrollments.view', 'rpm.readings.view']}>
+              <Suspense fallback={<PageFallback />}>
+                <RpmClinicianPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/requests-requisitions"
+          element={
+            <ProtectedRoute anyPermissions={['requests.view', 'requests.create', 'requests.approve', 'requests.fulfill']}>
+              <Suspense fallback={<PageFallback />}>
+                <RequestsRequisitionsPage />
               </Suspense>
             </ProtectedRoute>
           }

@@ -166,4 +166,11 @@ router.post(
   consultationsController.completeConsultationVisit
 );
 
+router.get(
+  '/doctor-dashboard',
+  authenticateUser,
+  requirePermission('consultations.view'),
+  consultationsController.getDoctorDashboard
+);
+
 module.exports = router;

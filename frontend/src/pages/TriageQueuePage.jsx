@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  Activity,
   AlertTriangle,
+  BedDouble,
   CheckCircle2,
   ClipboardList,
   Eye,
   HeartPulse,
+  Pill,
   RefreshCw,
   Search,
   X,
@@ -13,6 +16,8 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { hasPermission } from '../utils/permissions';
 import { listVisits } from '../services/visitsService';
+import { acknowledgeNurseHandover, getNurseDashboard } from '../services/operationsService';
+import StatCard from '../components/common/StatCard';
 import StatusBadge from '../components/common/StatusBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
@@ -26,6 +31,8 @@ export default function TriageQueuePage() {
   const canRecordTriage = hasPermission(user, 'triage.record');
 
   const [visits, setVisits] = useState([]);
+  const [nurseDash, setNurseDash] = useState(null);
+  const [acknowledgingId, setAcknowledgingId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [feedback, setFeedback] = useState(null);
@@ -37,18 +44,36 @@ export default function TriageQueuePage() {
     setLoading(true);
     setError(null);
     try {
-      const data = await listVisits({
-        search,
-        active_only: 'true',
-        limit: 50,
-      });
+      const [data, dash] = await Promise.all([
+        listVisits({
+          search,
+          active_only: 'true',
+          limit: 50,
+        }),
+        getNurseDashboard().catch(() => null),
+      ]);
       setVisits(data?.visits || []);
+      setNurseDash(dash);
     } catch (err) {
       setError(err?.response?.data?.error?.message || err?.message || 'Could not load triage queue.');
     } finally {
       setLoading(false);
     }
   }, [search]);
+
+  const handleAcknowledgeHandover = async (assignmentId) => {
+    setAcknowledgingId(assignmentId);
+    setError(null);
+    try {
+      await acknowledgeNurseHandover(assignmentId, {});
+      setFeedback('Shift handover acknowledged.');
+      await loadQueue();
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || err?.message || 'Could not acknowledge handover.');
+    } finally {
+      setAcknowledgingId(null);
+    }
+  };
 
   useEffect(() => {
     loadQueue();
@@ -73,6 +98,13 @@ export default function TriageQueuePage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Link
+            to="/admissions"
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <BedDouble className="h-4 w-4 text-blue-600" />
+            Inpatient & MAR
+          </Link>
           <Link
             to="/visits"
             className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
@@ -109,6 +141,96 @@ export default function TriageQueuePage() {
           >
             <X className="h-4 w-4" />
           </button>
+        </div>
+      )}
+
+      {/* Nurse Operational Summary */}
+      {nurseDash?.summary && (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          <StatCard
+            label="Waiting Triage"
+            value={formatNumber(nurseDash.summary.waiting_triage_count)}
+            subtitle="Patients queued for vitals"
+            icon={HeartPulse}
+            tone="amber"
+          />
+          <StatCard
+            label="Assigned Inpatients"
+            value={formatNumber(nurseDash.summary.assigned_inpatients_count)}
+            subtitle={`${formatNumber(nurseDash.summary.pending_handovers_count)} pending handover`}
+            icon={BedDouble}
+            tone="blue"
+          />
+          <StatCard
+            label="Active Inpatients"
+            value={formatNumber(nurseDash.summary.active_inpatients_count)}
+            subtitle="Admitted in facility"
+            icon={Activity}
+            tone="indigo"
+          />
+          <StatCard
+            label="Pending MAR"
+            value={formatNumber(nurseDash.summary.pending_mar_count)}
+            subtitle="Due medications today"
+            icon={Pill}
+            tone="emerald"
+          />
+          <StatCard
+            label="Clinical Alerts"
+            value={formatNumber(nurseDash.summary.open_alerts_count)}
+            subtitle="Open deterioration alerts"
+            icon={AlertTriangle}
+            tone="rose"
+          />
+        </div>
+      )}
+
+      {/* Assigned Inpatients & Handover Acknowledgement */}
+      {nurseDash?.assigned_patients?.length > 0 && (
+        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Assigned Inpatients & Shift Handovers ({nurseDash.assigned_patients.length})
+            </h2>
+            <Link to="/admissions" className="text-xs font-medium text-blue-600 hover:text-blue-700">
+              Open Inpatient MAR & Care Plans →
+            </Link>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+            {nurseDash.assigned_patients.map((ap) => (
+              <div
+                key={ap.assignment_id}
+                className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-slate-900">
+                    {ap.patient_name}{' '}
+                    <span className="font-mono font-normal text-slate-500">({ap.patient_no})</span>
+                  </p>
+                  <p className="text-slate-600">
+                    {ap.ward_name || 'Ward'} · Bed {ap.bed_number || 'Unassigned'} · {ap.admission_no}
+                  </p>
+                  {ap.handover_notes && (
+                    <p className="mt-1 text-slate-700">Handover: {ap.handover_notes}</p>
+                  )}
+                </div>
+                {ap.acknowledged_at ? (
+                  <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                    Acknowledged
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleAcknowledgeHandover(ap.assignment_id)}
+                    disabled={acknowledgingId === ap.assignment_id}
+                    className="shrink-0 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                  >
+                    {acknowledgingId === ap.assignment_id ? 'Saving...' : 'Acknowledge'}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

@@ -1033,6 +1033,7 @@ async function checkInAppointment({
 
   const visit = await visitsService.openVisit({
     patientId: appt.patient_id,
+    facilityId: appt.facility_id || null,
     departmentId: departmentId || appt.department_id,
     visitType,
     visitSource: 'appointment',

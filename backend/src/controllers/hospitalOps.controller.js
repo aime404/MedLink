@@ -3,7 +3,7 @@ const inpatientBillingService = require('../services/inpatientBilling.service');
 const bedLifecycleService = require('../services/bedLifecycle.service');
 const stage2dService = require('../services/stage2dTransfersMonitoring.service');
 const { AppError } = require('../middleware/error.middleware');
-const { resolveReportFacilityScope } = require('../services/reportScope.service');
+const { resolveReportFacilityScope, resolveAppointmentScope } = require('../services/reportScope.service');
 
 function resolveInpatientScope(user, perms, requestedFacilityId = null) {
   const scope = resolveReportFacilityScope(user, perms, requestedFacilityId);
@@ -791,6 +791,49 @@ async function releaseBedReservation(req, res, next) {
   }
 }
 
+async function getNurseDashboard(req, res, next) {
+  try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query?.facility_id,
+      req.query?.department_id
+    );
+    const data = await stage2dService.getNurseDashboard({
+      actorId: req.user.id,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function acknowledgeNurseHandover(req, res, next) {
+  try {
+    const assignmentId = Number(req.params.id);
+    if (!Number.isInteger(assignmentId) || assignmentId <= 0) {
+      throw new AppError(400, 'Invalid nurse assignment id.', 'VALIDATION_ERROR');
+    }
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.body?.facility_id ?? req.query?.facility_id
+    );
+    const data = await stage2dService.acknowledgeNurseHandover({
+      assignmentId,
+      notes: req.body?.acknowledgement_notes ?? req.body?.notes ?? null,
+      facilityIds: scope.effectiveFacilityIds,
+      actorId: req.user.id,
+      req,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getWardsAndBeds,
   listAdmissions,
@@ -839,4 +882,6 @@ module.exports = {
   transitionDeteriorationAlert,
   listAdmissionNurseHistory,
   assignAdmissionNurse,
+  getNurseDashboard,
+  acknowledgeNurseHandover,
 };

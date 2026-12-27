@@ -176,8 +176,114 @@ function resolveAppointmentScope(user, requiredPermissions = [], requestedFacili
   };
 }
 
+function assertFacilityAccess(effectiveFacilityIds, targetFacilityId, message = 'Access denied to record outside your authorized facility.') {
+  if (!Array.isArray(effectiveFacilityIds)) return;
+  if (effectiveFacilityIds.length === 0) {
+    throw new AppError(403, message, 'FORBIDDEN');
+  }
+  const fid = Number(targetFacilityId);
+  if (!Number.isInteger(fid) || !effectiveFacilityIds.includes(fid)) {
+    throw new AppError(403, message, 'FORBIDDEN');
+  }
+}
+
+async function assertPatientFacilityScope(db, patientId, effectiveFacilityIds) {
+  if (!Array.isArray(effectiveFacilityIds) || !patientId) return;
+  const [[row]] = await db.execute(`SELECT id, registered_facility_id FROM patients WHERE id = ? LIMIT 1`, [Number(patientId)]);
+  if (!row) return; // let service return 404
+  assertFacilityAccess(effectiveFacilityIds, row.registered_facility_id, 'Access denied to patient outside your authorized facility.');
+}
+
+async function assertVisitFacilityScope(db, visitId, effectiveFacilityIds) {
+  if (!Array.isArray(effectiveFacilityIds) || !visitId) return;
+  const [[row]] = await db.execute(`SELECT id, facility_id FROM visits WHERE id = ? LIMIT 1`, [Number(visitId)]);
+  if (!row) return;
+  assertFacilityAccess(effectiveFacilityIds, row.facility_id, 'Access denied to visit outside your authorized facility.');
+}
+
+async function assertConsultationFacilityScope(db, consultationId, effectiveFacilityIds) {
+  if (!Array.isArray(effectiveFacilityIds) || !consultationId) return;
+  const [[row]] = await db.execute(
+    `SELECT c.id, v.facility_id FROM consultations c JOIN visits v ON v.id = c.visit_id WHERE c.id = ? LIMIT 1`,
+    [Number(consultationId)]
+  );
+  if (!row) return;
+  assertFacilityAccess(effectiveFacilityIds, row.facility_id, 'Access denied to consultation outside your authorized facility.');
+}
+
+async function assertOrderFacilityScope(db, orderId, effectiveFacilityIds) {
+  if (!Array.isArray(effectiveFacilityIds) || !orderId) return;
+  const [[row]] = await db.execute(
+    `SELECT so.id, v.facility_id FROM service_orders so JOIN visits v ON v.id = so.visit_id WHERE so.id = ? LIMIT 1`,
+    [Number(orderId)]
+  );
+  if (!row) return;
+  assertFacilityAccess(effectiveFacilityIds, row.facility_id, 'Access denied to diagnostic order outside your authorized facility.');
+}
+
+async function assertReportFacilityScope(db, reportId, effectiveFacilityIds) {
+  if (!Array.isArray(effectiveFacilityIds) || !reportId) return;
+  const [[row]] = await db.execute(
+    `SELECT dr.id, v.facility_id
+     FROM diagnostic_reports dr
+     JOIN service_orders so ON so.id = dr.service_order_id
+     JOIN visits v ON v.id = so.visit_id
+     WHERE dr.id = ? LIMIT 1`,
+    [Number(reportId)]
+  );
+  if (!row) return;
+  assertFacilityAccess(effectiveFacilityIds, row.facility_id, 'Access denied to diagnostic report outside your authorized facility.');
+}
+
+async function assertPrescriptionFacilityScope(db, prescriptionId, effectiveFacilityIds) {
+  if (!Array.isArray(effectiveFacilityIds) || !prescriptionId) return;
+  const [[row]] = await db.execute(
+    `SELECT p.id, v.facility_id FROM prescriptions p JOIN visits v ON v.id = p.visit_id WHERE p.id = ? LIMIT 1`,
+    [Number(prescriptionId)]
+  );
+  if (!row) return;
+  assertFacilityAccess(effectiveFacilityIds, row.facility_id, 'Access denied to prescription outside your authorized facility.');
+}
+
+async function assertDispensationFacilityScope(db, dispensationId, effectiveFacilityIds) {
+  if (!Array.isArray(effectiveFacilityIds) || !dispensationId) return;
+  const [[row]] = await db.execute(
+    `SELECT pd.id, v.facility_id
+     FROM prescription_dispensations pd
+     JOIN prescriptions p ON p.id = pd.prescription_id
+     JOIN visits v ON v.id = p.visit_id
+     WHERE pd.id = ? LIMIT 1`,
+    [Number(dispensationId)]
+  );
+  if (!row) return;
+  assertFacilityAccess(effectiveFacilityIds, row.facility_id, 'Access denied to dispensation outside your authorized facility.');
+}
+
+async function assertSpecimenFacilityScope(db, specimenId, effectiveFacilityIds) {
+  if (!Array.isArray(effectiveFacilityIds) || !specimenId) return;
+  const [[row]] = await db.execute(
+    `SELECT ls.id, v.facility_id
+     FROM lab_specimens ls
+     JOIN service_orders so ON so.id = ls.service_order_id
+     JOIN visits v ON v.id = so.visit_id
+     WHERE ls.id = ? LIMIT 1`,
+    [Number(specimenId)]
+  );
+  if (!row) return;
+  assertFacilityAccess(effectiveFacilityIds, row.facility_id, 'Access denied to specimen outside your authorized facility.');
+}
+
 module.exports = {
   getUserRoleNames,
   resolveReportFacilityScope,
   resolveAppointmentScope,
+  assertFacilityAccess,
+  assertPatientFacilityScope,
+  assertVisitFacilityScope,
+  assertConsultationFacilityScope,
+  assertOrderFacilityScope,
+  assertReportFacilityScope,
+  assertPrescriptionFacilityScope,
+  assertDispensationFacilityScope,
+  assertSpecimenFacilityScope,
 };

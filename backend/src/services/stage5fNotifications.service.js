@@ -441,6 +441,9 @@ async function executeJobLogic(jobCode) {
   } else if (jobCode === 'low_stock_alert_sync') {
     const syncRes = await stage5e.syncOperationalAlerts({ actorId: 1 }).catch(() => ({ newly_created: 0 }));
     processed = Number(syncRes?.newly_created || 0);
+  } else if (jobCode === 'rpm_missing_readings_check') {
+    const rpmAlertsSvc = require('./rpmAlerts.service');
+    processed = await rpmAlertsSvc.runMissingReadingsCheckJob();
   }
   return processed;
 }

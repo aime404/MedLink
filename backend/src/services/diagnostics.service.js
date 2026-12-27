@@ -213,9 +213,17 @@ function formatReportRow(dr) {
   };
 }
 
-async function getDiagnosticsDashboard({ canViewLab = false, canViewImaging = false } = {}) {
+async function getDiagnosticsDashboard({ canViewLab = false, canViewImaging = false, facilityIds = null } = {}) {
   let lab = null;
   let imaging = null;
+  const hasFacilityFilter = Array.isArray(facilityIds);
+  const facJoin = hasFacilityFilter ? ' INNER JOIN visits v ON v.id = so.visit_id' : '';
+  const facClause = hasFacilityFilter
+    ? facilityIds.length === 0
+      ? ' AND 1 = 0'
+      : ` AND v.facility_id IN (${facilityIds.map(() => '?').join(',')})`
+    : '';
+  const facParams = hasFacilityFilter && facilityIds.length > 0 ? facilityIds : [];
 
   if (canViewLab) {
     const [[labRow]] = await pool.execute(
@@ -228,8 +236,9 @@ async function getDiagnosticsDashboard({ canViewLab = false, canViewImaging = fa
          SUM(CASE WHEN so.workflow_stage = 'released' THEN 1 ELSE 0 END) AS released_total,
          SUM(CASE WHEN so.priority IN ('urgent', 'stat') AND so.workflow_stage NOT IN ('released', 'cancelled', 'not_performed') THEN 1 ELSE 0 END) AS urgent_open
        FROM service_orders so
-       INNER JOIN services s ON s.id = so.service_id
-       WHERE s.service_type = 'lab' AND so.status <> 'cancelled'`
+       INNER JOIN services s ON s.id = so.service_id${facJoin}
+       WHERE s.service_type = 'lab' AND so.status <> 'cancelled'${facClause}`,
+      facParams
     );
     lab = {
       pending_orders: Number(labRow?.pending_orders || 0),
@@ -254,8 +263,9 @@ async function getDiagnosticsDashboard({ canViewLab = false, canViewImaging = fa
          SUM(CASE WHEN so.workflow_stage = 'released' THEN 1 ELSE 0 END) AS released_total,
          SUM(CASE WHEN so.priority IN ('urgent', 'stat') AND so.workflow_stage NOT IN ('released', 'cancelled', 'not_performed') THEN 1 ELSE 0 END) AS urgent_open
        FROM service_orders so
-       INNER JOIN services s ON s.id = so.service_id
-       WHERE s.service_type = 'imaging' AND so.status <> 'cancelled'`
+       INNER JOIN services s ON s.id = so.service_id${facJoin}
+       WHERE s.service_type = 'imaging' AND so.status <> 'cancelled'${facClause}`,
+      facParams
     );
     imaging = {
       pending_orders: Number(imgRow?.pending_orders || 0),
@@ -280,12 +290,22 @@ async function listDiagnosticOrders({
   status = null,
   visitId = null,
   patientId = null,
+  facilityIds = null,
   openOnly = false,
   page = 1,
   limit = 20,
 } = {}) {
   const conditions = ['s.service_type = ?', "so.status <> 'cancelled'"];
   const params = [modality];
+
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      conditions.push('1 = 0');
+    } else {
+      conditions.push(`v.facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      params.push(...facilityIds);
+    }
+  }
 
   if (search) {
     const escaped = `%${escapeLikePattern(search)}%`;

@@ -76,5 +76,7 @@ router.get('/deterioration-alerts', authenticateUser, requireAnyPermission('clin
 router.post('/deterioration-alerts/:alertId/transition', authenticateUser, requirePermission('clinical_alerts.deterioration.manage'), ctrl.transitionDeteriorationAlert);
 router.get('/admissions/:id/nurse-assignments', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage', 'admissions.nurse.assign'), ctrl.listAdmissionNurseHistory);
 router.post('/admissions/:id/assign-nurse', authenticateUser, requirePermission('admissions.nurse.assign'), ctrl.assignAdmissionNurse);
+router.post('/nurse-assignments/:id/acknowledge', authenticateUser, requireAnyPermission('triage.record', 'nursing.procedures.record', 'clinical.mar.record', 'admissions.update', 'admissions.nurse.assign'), ctrl.acknowledgeNurseHandover);
+router.get('/nurse-dashboard', authenticateUser, requireAnyPermission('triage.view', 'triage.record', 'nursing.procedures.record', 'clinical.mar.record', 'admissions.view'), ctrl.getNurseDashboard);
 
 module.exports = router;

@@ -412,6 +412,177 @@ async function assignAdmissionNurse({ admissionId, nurseId, handoverNotes = null
   return { assignment_id: assignmentId, admission_id: Number(admissionId), nurse_id: Number(nurseId), history };
 }
 
+async function acknowledgeNurseHandover({ assignmentId, notes = null, facilityIds = null, actorId, req }) {
+  if (!assignmentId) {
+    throw new AppError(400, 'Valid nurse assignment ID is required.', 'VALIDATION_ERROR');
+  }
+  const effFacIds = resolveEffFacIds(null, facilityIds);
+  return withTransaction(async (conn) => {
+    const [[row]] = await conn.execute(
+      `SELECT ana.*, COALESCE(ana.facility_id, a.facility_id, v.facility_id) AS resolved_facility_id
+       FROM admission_nurse_assignments ana
+       JOIN admissions a ON a.id = ana.admission_id
+       LEFT JOIN visits v ON v.id = a.visit_id
+       WHERE ana.id = ? FOR UPDATE`,
+      [Number(assignmentId)]
+    );
+    if (!row) {
+      throw new AppError(404, 'Nurse handover assignment not found.', 'HANDOVER_NOT_FOUND');
+    }
+    assertFacilityMatch(effFacIds, row.resolved_facility_id, 'nurse handover');
+    if (Number(row.nurse_id) !== Number(actorId)) {
+      throw new AppError(403, 'Only the assigned receiving nurse can acknowledge this handover.', 'FORBIDDEN');
+    }
+    if (row.acknowledged_at) {
+      throw new AppError(409, 'This handover has already been acknowledged.', 'ALREADY_ACKNOWLEDGED');
+    }
+
+    const cleanNotes = notes ? String(notes).trim().slice(0, 500) : null;
+    await conn.execute(
+      `UPDATE admission_nurse_assignments
+       SET acknowledged_by = ?, acknowledged_at = NOW(), acknowledgement_notes = ?
+       WHERE id = ?`,
+      [actorId, cleanNotes, Number(assignmentId)]
+    );
+
+    await logAuditEvent(
+      {
+        userId: actorId,
+        action: 'update',
+        tableName: 'admission_nurse_assignments',
+        recordId: Number(assignmentId),
+        newValue: { acknowledged_by: actorId, acknowledgement_notes: cleanNotes },
+        reason: 'Receiving nurse acknowledged shift handover',
+        ip: req ? req.ip : undefined,
+      },
+      conn
+    );
+
+    const [[updated]] = await conn.execute(
+      `SELECT ana.*, nu.full_name AS nurse_name, ab.full_name AS assigned_by_name
+       FROM admission_nurse_assignments ana
+       JOIN users nu ON nu.id = ana.nurse_id
+       JOIN users ab ON ab.id = ana.assigned_by
+       WHERE ana.id = ?`,
+      [Number(assignmentId)]
+    );
+    return updated;
+  });
+}
+
+async function getNurseDashboard({ actorId, facilityIds = null, allowedDepartmentIds = null } = {}) {
+  const hasFac = Array.isArray(facilityIds);
+  const facList = hasFac ? facilityIds : [];
+  const hasDept = Array.isArray(allowedDepartmentIds) && allowedDepartmentIds.length > 0;
+
+  const vFacClause = hasFac
+    ? facList.length === 0
+      ? ' AND 1 = 0'
+      : ` AND v.facility_id IN (${facList.map(() => '?').join(',')})`
+    : '';
+  const vDeptClause = hasDept
+    ? ` AND vq.department_id IN (${allowedDepartmentIds.map(() => '?').join(',')})`
+    : '';
+  const vParams = [...(hasFac && facList.length > 0 ? facList : []), ...(hasDept ? allowedDepartmentIds : [])];
+
+  const [[triageRow]] = await pool.execute(
+    `SELECT COUNT(*) AS waiting_triage_count
+     FROM visits v
+     INNER JOIN visit_queues vq ON vq.visit_id = v.id
+     WHERE v.status IN ('pending', 'in_progress')
+       AND vq.queue_status IN ('waiting_reception', 'checked_in', 'waiting_triage', 'in_triage')${vFacClause}${vDeptClause}`,
+    vParams
+  );
+
+  const aFacClause = hasFac
+    ? facList.length === 0
+      ? ' AND 1 = 0'
+      : ` AND COALESCE(a.facility_id, v.facility_id) IN (${facList.map(() => '?').join(',')})`
+    : '';
+  const aFacParams = hasFac && facList.length > 0 ? facList : [];
+
+  const [[inpatientRow]] = await pool.execute(
+    `SELECT
+       COUNT(*) AS active_inpatients_count,
+       SUM(CASE WHEN a.attending_nurse_id = ? THEN 1 ELSE 0 END) AS assigned_inpatients_count
+     FROM admissions a
+     LEFT JOIN visits v ON v.id = a.visit_id
+     WHERE a.status = 'admitted'${aFacClause}`,
+    [Number(actorId), ...aFacParams]
+  );
+
+  const [assignedPatients] = await pool.execute(
+    `SELECT
+       a.id AS admission_id,
+       CONCAT('ADM-', LPAD(a.id, 4, '0')) AS admission_no,
+       a.visit_id,
+       a.patient_id,
+       p.patient_no,
+       p.full_name AS patient_name,
+       w.ward_name AS ward_name,
+       b.bed_number,
+       ana.id AS assignment_id,
+       ana.handover_notes,
+       ana.assigned_at,
+       ana.acknowledged_at,
+       ab.full_name AS assigned_by_name
+     FROM admission_nurse_assignments ana
+     JOIN admissions a ON a.id = ana.admission_id
+     JOIN patients p ON p.id = a.patient_id
+     LEFT JOIN visits v ON v.id = a.visit_id
+     LEFT JOIN beds b ON b.id = a.bed_id
+     LEFT JOIN wards w ON w.id = b.ward_id
+     LEFT JOIN users ab ON ab.id = ana.assigned_by
+     WHERE ana.is_active = 1
+       AND ana.nurse_id = ?
+       AND a.status = 'admitted'${aFacClause}
+     ORDER BY ana.acknowledged_at IS NULL DESC, ana.assigned_at DESC
+     LIMIT 12`,
+    [Number(actorId), ...aFacParams]
+  );
+
+  const [[marRow]] = await pool.execute(
+    `SELECT COUNT(*) AS pending_mar_count
+     FROM prescriptions pr
+     JOIN visits v ON v.id = pr.visit_id
+     WHERE v.status IN ('pending', 'in_progress')
+       AND pr.status IN ('paid', 'partially_dispensed', 'dispensed')
+       AND NOT EXISTS (
+         SELECT 1 FROM medication_administrations ma
+         WHERE ma.prescription_id = pr.id
+           AND DATE(ma.administered_at) = CURDATE()
+       )${vFacClause}`,
+    hasFac && facList.length > 0 ? facList : []
+  );
+
+  const oaFacClause = hasFac
+    ? facList.length === 0
+      ? ' AND 1 = 0'
+      : ` AND oa.facility_id IN (${facList.map(() => '?').join(',')})`
+    : '';
+  const [criticalAlerts] = await pool.execute(
+    `SELECT oa.id, oa.alert_type, oa.severity, oa.status, oa.title, oa.description, oa.created_at
+     FROM operational_alerts oa
+     WHERE oa.status IN ('open', 'acknowledged', 'escalated')${oaFacClause}
+     ORDER BY FIELD(oa.severity, 'critical', 'high', 'medium', 'low'), oa.created_at DESC
+     LIMIT 10`,
+    aFacParams
+  );
+
+  return {
+    summary: {
+      waiting_triage_count: Number(triageRow?.waiting_triage_count || 0),
+      assigned_inpatients_count: Number(inpatientRow?.assigned_inpatients_count || 0),
+      active_inpatients_count: Number(inpatientRow?.active_inpatients_count || 0),
+      pending_mar_count: Number(marRow?.pending_mar_count || 0),
+      pending_handovers_count: assignedPatients.filter((r) => !r.acknowledged_at).length,
+      open_alerts_count: criticalAlerts.length,
+    },
+    assigned_patients: assignedPatients,
+    critical_alerts: criticalAlerts,
+  };
+}
+
 module.exports = {
   TRANSFER_ALLOWED_TRANSITIONS,
   attachTransferBillingTx,
@@ -422,4 +593,6 @@ module.exports = {
   transitionDeteriorationAlert,
   listAdmissionNurseHistory,
   assignAdmissionNurse,
+  acknowledgeNurseHandover,
+  getNurseDashboard,
 };
