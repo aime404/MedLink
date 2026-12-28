@@ -4,6 +4,35 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  test: {
+    environment: 'jsdom',
+    globals: true,
+    include: ['src/**/*.test.{js,jsx}'],
+    setupFiles: './src/test/setup.js',
+    css: false,
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'json-summary'],
+      include: [
+        'src/components/common/PortalWelcomeHeader.jsx',
+        'src/components/common/StatCard.jsx',
+        'src/components/common/SectionCard.jsx',
+        'src/components/common/ClinicalAlertPanel.jsx',
+        'src/components/common/LoadingSpinner.jsx',
+        'src/components/common/EmptyState.jsx',
+        'src/components/common/ErrorState.jsx',
+        'src/layouts/AdminSidebar.jsx',
+        'src/routes/ProtectedRoute.jsx',
+        'src/pages/LoginPage.jsx',
+        'src/pages/DoctorWorkstationPage.jsx',
+        'src/pages/TriageQueuePage.jsx',
+        'src/pages/AppointmentsPage.jsx',
+        'src/pages/DiagnosticOrderPage.jsx',
+        'src/pages/PharmacyPage.jsx',
+        'src/pages/PatientPortalPage.jsx',
+      ],
+    },
+  },
   server: {
     host: 'localhost',
     port: 5173,

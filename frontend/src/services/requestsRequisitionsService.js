@@ -64,3 +64,44 @@ export async function updatePoSupplierStatus(poId, payload) {
   const { data } = await api.patch(`/requests-requisitions/purchase-orders/${poId}/supplier-status`, payload);
   return data.data;
 }
+
+// Stage P10 — Inter-Store Stock Transfers & Auto-Reorder Proposals
+export async function listStockTransfers(params = {}) {
+  const { data } = await api.get('/requests-requisitions/transfers', { params });
+  return data.data || [];
+}
+
+export async function createStockTransfer(payload) {
+  const { data } = await api.post('/requests-requisitions/transfers', payload);
+  return data.data;
+}
+
+export async function approveStockTransfer(id) {
+  const { data } = await api.post(`/requests-requisitions/transfers/${id}/approve`, {});
+  return data.data;
+}
+
+export async function dispatchStockTransfer(id) {
+  const { data } = await api.post(`/requests-requisitions/transfers/${id}/dispatch`, {});
+  return data.data;
+}
+
+export async function receiveStockTransfer(id) {
+  const { data } = await api.post(`/requests-requisitions/transfers/${id}/receive`, {});
+  return data.data;
+}
+
+export async function listAutoReorderProposals(params = {}) {
+  const { data } = await api.get('/requests-requisitions/reorder-proposals', { params });
+  return data.data || [];
+}
+
+export async function generateAutoReorderProposals(payload = {}) {
+  const { data } = await api.post('/requests-requisitions/reorder-proposals/generate', payload);
+  return data.data;
+}
+
+export async function reviewAutoReorderProposal(id, payload) {
+  const { data } = await api.post(`/requests-requisitions/reorder-proposals/${id}/review`, payload);
+  return data.data;
+}

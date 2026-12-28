@@ -81,3 +81,54 @@ export async function substitutePrescriptionDrug(prescriptionId, payload) {
   const response = await apiClient.post(`/pharmacy/prescriptions/${prescriptionId}/substitute`, payload);
   return response.data?.data;
 }
+
+// Stage P10 — Multi-batch FEFO, Recalls, Controlled Register, OTC POS & Analytics
+export async function listDrugBatches(params = {}) {
+  const response = await apiClient.get('/pharmacy/batches', { params: cleanParams(params) });
+  return response.data?.data || [];
+}
+
+export async function createDrugBatch(payload) {
+  const response = await apiClient.post('/pharmacy/batches', payload);
+  return response.data?.data;
+}
+
+export async function quarantineDrugBatch(batchId, payload) {
+  const response = await apiClient.post(`/pharmacy/batches/${batchId}/quarantine`, payload);
+  return response.data?.data;
+}
+
+export async function listDrugRecalls(params = {}) {
+  const response = await apiClient.get('/pharmacy/recalls', { params: cleanParams(params) });
+  return response.data?.data || [];
+}
+
+export async function verifyDrugRecall(recallId, payload) {
+  const response = await apiClient.post(`/pharmacy/recalls/${recallId}/verify`, payload);
+  return response.data?.data;
+}
+
+export async function listControlledDrugLogs(params = {}) {
+  const response = await apiClient.get('/pharmacy/controlled-logs', { params: cleanParams(params) });
+  return response.data?.data || [];
+}
+
+export async function listPosSales(params = {}) {
+  const response = await apiClient.get('/pharmacy/pos/sales', { params: cleanParams(params) });
+  return response.data?.data || [];
+}
+
+export async function createPosSale(payload) {
+  const response = await apiClient.post('/pharmacy/pos/sales', payload);
+  return response.data?.data;
+}
+
+export async function returnPosSale(saleId, payload) {
+  const response = await apiClient.post(`/pharmacy/pos/sales/${saleId}/return`, payload);
+  return response.data?.data;
+}
+
+export async function getPharmacyAnalytics() {
+  const response = await apiClient.get('/pharmacy/analytics');
+  return response.data?.data;
+}

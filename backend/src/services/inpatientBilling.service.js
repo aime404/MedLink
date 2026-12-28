@@ -958,6 +958,74 @@ async function getAdmissionFinancialSummary(admissionId) {
   };
 }
 
+/**
+ * Stage P11 (M01-R15): Hour-capable inpatient billing using ward.hourly_rate
+ */
+async function accrueHourlyBedCharges({ admissionId, asOfTime = null, actorId = null, facilityIds = null, requestMeta = {} }) {
+  return withTransaction(async (conn) => {
+    const [[adm]] = await conn.execute(
+      `SELECT a.id, a.visit_id, a.patient_id, a.facility_id, a.bed_id,
+              a.admitted_at, a.discharged_at, a.status, a.billing_basis, a.hours_billed,
+              w.ward_name, w.hourly_rate
+       FROM admissions a
+       JOIN beds b ON b.id = a.bed_id
+       JOIN wards w ON w.id = b.ward_id
+       WHERE a.id = ? FOR UPDATE`,
+      [Number(admissionId)]
+    );
+    if (!adm) throw new AppError(404, 'Admission not found.', 'ADMISSION_NOT_FOUND');
+    if (Array.isArray(facilityIds) && facilityIds.length > 0 && !facilityIds.includes(Number(adm.facility_id))) {
+      throw new AppError(403, 'Access denied for admission facility.', 'FORBIDDEN');
+    }
+    const hourlyRate = Number(adm.hourly_rate || 0);
+    if (hourlyRate <= 0) {
+      throw new AppError(409, `Ward "${adm.ward_name}" does not have an hourly_rate configured.`, 'HOURLY_TARIFF_UNCONFIGURED');
+    }
+
+    const startMs = new Date(adm.admitted_at).getTime();
+    const endMs = adm.discharged_at
+      ? new Date(adm.discharged_at).getTime()
+      : asOfTime
+        ? new Date(asOfTime).getTime()
+        : Date.now();
+    const elapsedHours = Math.max(1, Math.ceil(Math.max(0, endMs - startMs) / 3600000));
+    const alreadyBilled = Number(adm.hours_billed || 0);
+    const deltaHours = elapsedHours - alreadyBilled;
+    if (deltaHours <= 0) {
+      return { admission_id: adm.id, accrued_hours: 0, total_hours_billed: alreadyBilled, amount: 0 };
+    }
+
+    const activeKey = `bed_hr:${adm.id}:${elapsedHours}`;
+    await emitBillingEventTx(conn, {
+      patientId: Number(adm.patient_id),
+      visitId: Number(adm.visit_id),
+      sourceModule: 'inpatient',
+      sourceType: 'admission_bed',
+      sourceId: adm.id,
+      activeSourceKey: activeKey,
+      description: `Hourly Bed Stay (${adm.ward_name}) — ${deltaHours} hr(s) @ ${hourlyRate.toFixed(2)}`,
+      quantity: deltaHours,
+      fallbackUnitPrice: hourlyRate,
+      performedBy: actorId,
+      actorId,
+      requestMeta,
+    });
+
+    await conn.execute(
+      `UPDATE admissions SET billing_basis = 'hourly', hours_billed = ? WHERE id = ?`,
+      [elapsedHours, adm.id]
+    );
+
+    return {
+      admission_id: adm.id,
+      accrued_hours: deltaHours,
+      total_hours_billed: elapsedHours,
+      hourly_rate: hourlyRate,
+      amount: Number((deltaHours * hourlyRate).toFixed(2)),
+    };
+  });
+}
+
 module.exports = {
   listConsumableItems,
   listConsumableOrdersForAdmission,
@@ -967,6 +1035,7 @@ module.exports = {
   resolveBedForAdmissionDateTx,
   resolveStrictBedTariffTx,
   accrueDailyBedChargeForDateTx,
+  accrueHourlyBedCharges,
   accrueOverdueBedChargesBatch,
   startInpatientBedBillingScheduler,
   getAdmissionFinancialSummary,

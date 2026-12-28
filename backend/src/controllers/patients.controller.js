@@ -671,6 +671,64 @@ async function getPatientHistory(req, res, next) {
   }
 }
 
+async function listImmunizations(req, res, next) {
+  try {
+    const immSvc = require('../services/immunizations.service');
+    const { resolveReportFacilityScope } = require('../services/reportScope.service');
+    const scope = resolveReportFacilityScope(req.user, ['patients.view', 'patients.update']);
+    const data = await immSvc.listPatientImmunizations({ patientId: req.params.id, facilityIds: scope.allowedFacilityIds });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function recordImmunization(req, res, next) {
+  try {
+    const immSvc = require('../services/immunizations.service');
+    const { resolveReportFacilityScope } = require('../services/reportScope.service');
+    const scope = resolveReportFacilityScope(req.user, ['patients.update', 'patients.view'], req.body?.facility_id);
+    const data = await immSvc.recordImmunization({
+      patientId: req.params.id,
+      facilityId: scope.requestedFacilityId || scope.effectiveFacilityId || null,
+      visitId: req.body?.visit_id || null,
+      vaccineName: req.body?.vaccine_name,
+      vaccineCode: req.body?.vaccine_code || null,
+      doseNumber: req.body?.dose_number || 1,
+      lotNumber: req.body?.lot_number || null,
+      administeredDate: req.body?.administered_date,
+      site: req.body?.site || null,
+      route: req.body?.route || null,
+      nextDueDate: req.body?.next_due_date || null,
+      notes: req.body?.notes || null,
+      actorId: req.user.id,
+      facilityIds: scope.allowedFacilityIds,
+      requestMeta: { ipAddress: req.ip || null, userAgent: req.get('user-agent') || null },
+    });
+    res.status(201).json({ success: true, message: 'Immunization recorded.', data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function cancelImmunization(req, res, next) {
+  try {
+    const immSvc = require('../services/immunizations.service');
+    const { resolveReportFacilityScope } = require('../services/reportScope.service');
+    const scope = resolveReportFacilityScope(req.user, ['patients.update']);
+    const data = await immSvc.cancelImmunization({
+      immunizationId: req.params.immId,
+      reason: req.body?.cancellation_reason || req.body?.reason,
+      actorId: req.user.id,
+      facilityIds: scope.allowedFacilityIds,
+      requestMeta: { ipAddress: req.ip || null, userAgent: req.get('user-agent') || null },
+    });
+    res.json({ success: true, message: 'Immunization cancelled.', data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listPatients,
   checkDuplicates,
@@ -682,4 +740,7 @@ module.exports = {
   updateEmergencyContact,
   deleteEmergencyContact,
   getPatientHistory,
+  listImmunizations,
+  recordImmunization,
+  cancelImmunization,
 };

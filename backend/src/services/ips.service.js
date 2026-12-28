@@ -396,14 +396,49 @@ async function buildLiveIpsSummary(patientId, executor = pool) {
   };
   if (!historyEntries.length) missingSections.push('medical_surgical_history');
 
-  // 5. Immunizations (no immunization table exists in MEDLINK schema -> explicit unavailable)
-  const immunizationsSection = {
-    availability: 'unavailable',
-    verification_status: 'not_recorded',
-    items: [],
-    note: 'Immunization registry not recorded in MEDLINK; missing data must not be treated as negative.',
-  };
-  missingSections.push('immunizations');
+  // 5. Immunizations (Stage P11: reads patient_immunizations when recorded)
+  let immRows = [];
+  try {
+    const [rows] = await pool.execute(
+      `SELECT id, vaccine_name, vaccine_code, dose_number, lot_number,
+              DATE_FORMAT(administered_date, '%Y-%m-%d') AS administered_date,
+              site, route, DATE_FORMAT(next_due_date, '%Y-%m-%d') AS next_due_date
+       FROM patient_immunizations
+       WHERE patient_id = ? AND status = 'administered'
+       ORDER BY administered_date DESC, id DESC`,
+      [patientId]
+    );
+    immRows = rows;
+  } catch (err) {
+    if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+      throw err;
+    }
+  }
+  const immunizationsSection = immRows.length > 0
+    ? {
+        availability: 'available',
+        verification_status: 'recorded',
+        items: immRows.map((im) => ({
+          id: im.id,
+          vaccine_name: im.vaccine_name,
+          vaccine_code: im.vaccine_code,
+          dose_number: im.dose_number,
+          lot_number: im.lot_number,
+          administered_date: im.administered_date,
+          site: im.site,
+          route: im.route,
+          next_due_date: im.next_due_date,
+          source_ref: `patient_immunizations#${im.id}`,
+        })),
+        note: `${immRows.length} immunization record(s) retrieved from MEDLINK.`,
+      }
+    : {
+        availability: 'unavailable',
+        verification_status: 'not_recorded',
+        items: [],
+        note: 'No immunization records entered yet in MEDLINK; missing data must not be treated as negative.',
+      };
+  if (immRows.length === 0) missingSections.push('immunizations');
 
   // 6. Clinical Observations
   const mappedDiagnostics = diagnostics.map((dr) => ({

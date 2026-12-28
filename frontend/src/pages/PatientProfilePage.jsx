@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import PatientDocumentsPanel from '../components/common/PatientDocumentsPanel';
 import IpsSummaryPanel from '../components/common/IpsSummaryPanel';
 import RecordCorrectionsPanel from '../components/common/RecordCorrectionsPanel';
+import PatientImmunizationsPanel from '../components/patients/PatientImmunizationsPanel';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -1476,6 +1477,13 @@ export default function PatientProfilePage() {
         onConfirm={handleDeleteContact}
         onCancel={() => !deletingContact && setDeleteTarget(null)}
       />
+
+      {patient?.id && (
+        <PatientImmunizationsPanel
+          patientId={patient.id}
+          canEdit={hasPermission(user, 'patients.update')}
+        />
+      )}
     </div>
   );
 }

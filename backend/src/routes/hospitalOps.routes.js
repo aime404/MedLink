@@ -26,6 +26,7 @@ router.post('/consumables/orders/:orderId/issue', authenticateUser, requireAnyPe
 router.post('/consumables/orders/:orderId/cancel', authenticateUser, requireAnyPermission('nursing.procedures.record', 'consultations.create', 'admissions.update', 'inventory.issue'), ctrl.cancelConsumableOrder);
 router.get('/admissions/:id/financial-summary', authenticateUser, requireAnyPermission('admissions.view', 'finance.invoices.view', 'billing.manage'), ctrl.getAdmissionFinancialSummary);
 router.post('/admissions/:id/accrue-bed-charges', authenticateUser, requireAnyPermission('finance.invoices.create', 'billing.manage', 'admissions.manage'), ctrl.accrueBedCharges);
+router.post('/admissions/:id/accrue-hourly-bed-charges', authenticateUser, requireAnyPermission('finance.invoices.create', 'billing.manage', 'admissions.manage'), ctrl.accrueHourlyBedCharges);
 
 // Medication Administration Record (MAR) & Nursing Assessments
 router.get('/visits/:visitId/mar', authenticateUser, requireAnyPermission('clinical.mar.record', 'admissions.view', 'consultations.view', 'nursing.procedures.record'), ctrl.listMar);

@@ -28,6 +28,11 @@ import {
 import StatCard from '../components/common/StatCard';
 import PortalWelcomeHeader from '../components/common/PortalWelcomeHeader';
 import StatusBadge from '../components/common/StatusBadge';
+import {
+  PharmacyAnalyticsTab,
+  PharmacyBatchesAndRecallsTab,
+  PharmacyPosTab,
+} from '../components/pharmacy/PharmacyStageP10Panels';
 import PaymentGateBadge from '../components/common/PaymentGateBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
@@ -365,6 +370,39 @@ export default function PharmacyPage() {
         >
           <Package className="h-4 w-4" />
           Drug Inventory ({formatNumber(drugs.length)})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('pos')}
+          className={`pb-3 text-sm font-semibold border-b-2 transition-colors ${
+            activeTab === 'pos'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-700'
+          }`}
+        >
+          OTC Point of Sale (POS)
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('batches')}
+          className={`pb-3 text-sm font-semibold border-b-2 transition-colors ${
+            activeTab === 'batches'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-700'
+          }`}
+        >
+          FEFO Batches, Recalls & Controlled
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('analytics')}
+          className={`pb-3 text-sm font-semibold border-b-2 transition-colors ${
+            activeTab === 'analytics'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-700'
+          }`}
+        >
+          Analytics
         </button>
       </div>
 
@@ -875,6 +913,25 @@ export default function PharmacyPage() {
           )}
         </div>
       )}
+
+      {activeTab === 'pos' && (
+        <PharmacyPosTab
+          drugs={drugs}
+          canSell={canDispense || hasPermission(user, 'finance.payments.collect')}
+          canApproveReturn={canManageStock || hasPermission(user, 'finance.approve')}
+          onSaleComplete={loadDrugs}
+        />
+      )}
+
+      {activeTab === 'batches' && (
+        <PharmacyBatchesAndRecallsTab
+          drugs={drugs}
+          canManageStock={canManageStock}
+          onChanged={loadDrugs}
+        />
+      )}
+
+      {activeTab === 'analytics' && <PharmacyAnalyticsTab />}
 
       {/* Reversal Confirmation Modal */}
       <ConfirmationModal

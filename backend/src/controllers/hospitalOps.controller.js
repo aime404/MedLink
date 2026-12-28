@@ -637,6 +637,23 @@ async function accrueBedCharges(req, res, next) {
   }
 }
 
+async function accrueHourlyBedCharges(req, res, next) {
+  try {
+    const { resolveReportFacilityScope } = require('../services/reportScope.service');
+    const scope = resolveReportFacilityScope(req.user, ['finance.invoices.create', 'billing.manage', 'admissions.manage']);
+    const data = await inpatientBillingService.accrueHourlyBedCharges({
+      admissionId: req.params.id,
+      asOfTime: req.body?.as_of_time || null,
+      actorId: req.user.id,
+      facilityIds: scope.allowedFacilityIds,
+      requestMeta: { ipAddress: req.ip || null, userAgent: req.get('user-agent') || null },
+    });
+    res.json({ success: true, message: 'Hourly bed charges accrued.', data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function getBedLifecycleBoard(req, res, next) {
   try {
     const scope = resolveInpatientScope(req.user, ['beds.status.view', 'admissions.view', 'admissions.manage'], req.query?.facility_id);
@@ -868,6 +885,7 @@ module.exports = {
   cancelConsumableOrder,
   getAdmissionFinancialSummary,
   accrueBedCharges,
+  accrueHourlyBedCharges,
   getBedLifecycleBoard,
   createBedCleaningTask,
   startBedCleaningTask,

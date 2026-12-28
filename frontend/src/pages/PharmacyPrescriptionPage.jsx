@@ -460,6 +460,20 @@ export default function PharmacyPrescriptionPage() {
                 <dd className="font-mono text-slate-700">#{rx.consultation_id}</dd>
               </div>
             )}
+            {rx.prescription_no && (
+              <div className="flex justify-between gap-2">
+                <dt className="text-slate-500">e-Rx Number</dt>
+                <dd className="font-mono font-semibold text-slate-800">{rx.prescription_no}</dd>
+              </div>
+            )}
+            {rx.digital_signature_hash && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2 text-[11px] text-emerald-900 space-y-0.5">
+                <div className="font-semibold">Digitally Signed e-Rx</div>
+                <div>Signer: {rx.prescriber_name_snapshot || rx.prescribed_by_name || 'Clinician'}</div>
+                <div className="font-mono truncate">QR Token: {rx.qr_verification_token?.slice(0, 18)}...</div>
+                <div className="font-mono truncate">Sig: {rx.digital_signature_hash.slice(0, 18)}...</div>
+              </div>
+            )}
           </dl>
         </div>
 

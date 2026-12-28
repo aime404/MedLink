@@ -32,6 +32,7 @@ const virtualConsultationsRoutes = require('./routes/virtualConsultations.routes
 const patientDocumentsRoutes = require('./routes/patientDocuments.routes');
 const rpmRoutes = require('./routes/rpm.routes');
 const requestsRequisitionsRoutes = require('./routes/requestsRequisitions.routes');
+const hmisRoutes = require('./routes/hmis.routes');
 
 const app = express();
 
@@ -90,6 +91,7 @@ app.use('/api/calendar/google', googleCalendarRoutes);
 app.use('/api/virtual-consultations', virtualConsultationsRoutes);
 app.use('/api/rpm', rpmRoutes);
 app.use('/api/requests-requisitions', requestsRequisitionsRoutes);
+app.use('/api/hmis', hmisRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ClipboardList, PackageCheck, ShoppingCart } from 'lucide-react';
+import StockTransfersAndReorderPanel from '../components/requests/StockTransfersAndReorderPanel';
 import {
   getRequestsDashboard,
   listInternalRequests,
@@ -236,6 +237,8 @@ export default function RequestsRequisitionsPage() {
           )}
         </div>
       </div>
+
+      <StockTransfersAndReorderPanel />
     </div>
   );
 }

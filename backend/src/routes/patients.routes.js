@@ -69,4 +69,24 @@ router.get(
   patientsController.getPatientHistory
 );
 
+// Stage P11 — Patient Immunizations (M01-R09)
+router.get(
+  '/:id/immunizations',
+  authenticateUser,
+  requirePermission('patients.view'),
+  patientsController.listImmunizations
+);
+router.post(
+  '/:id/immunizations',
+  authenticateUser,
+  requirePermission('patients.update'),
+  patientsController.recordImmunization
+);
+router.post(
+  '/:id/immunizations/:immId/cancel',
+  authenticateUser,
+  requirePermission('patients.update'),
+  patientsController.cancelImmunization
+);
+
 module.exports = router;

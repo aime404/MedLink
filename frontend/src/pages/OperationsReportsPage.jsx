@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import HmisReportingPanel from '../components/reports/HmisReportingPanel';
 import {
   Activity,
   AlertTriangle,
@@ -603,6 +604,8 @@ export default function OperationsReportsPage() {
           </div>
         </div>
       )}
+
+      <HmisReportingPanel canExport={canExport} />
     </div>
   );
 }

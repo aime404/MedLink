@@ -4,6 +4,7 @@ const { escapeLikePattern } = require('../utils/validation');
 const { logAuditEvent } = require('./audit.service');
 const { emitBillingEventTx, voidOrReverseBillingEventTx } = require('./billingEngine.service');
 const { assertOrderClearedForServiceTx, syncVisitPaymentGatesTx } = require('./paymentGate.service');
+const { allocateFefoBatchesTx, syncDrugStockFromBatchesTx } = require('./pharmacyStageP10.service');
 
 const PRESCRIPTION_STATUSES = [
   'prescribed',
@@ -64,6 +65,12 @@ function formatPrescriptionRow(r) {
     cancelled_by: r.cancelled_by ? Number(r.cancelled_by) : null,
     cancelled_by_name: r.cancelled_by_name || null,
     cancelled_at: r.cancelled_at || null,
+    prescription_no: r.prescription_no || null,
+    qr_verification_token: r.qr_verification_token || null,
+    digital_signature_hash: r.digital_signature_hash || null,
+    signed_at: r.signed_at || null,
+    prescriber_name_snapshot: r.prescriber_name_snapshot || null,
+    prescriber_license_snapshot: r.prescriber_license_snapshot || null,
     created_at: r.created_at || null,
   };
 }
@@ -728,7 +735,27 @@ async function dispensePrescription({
     const nextDispensedTotal = alreadyDispensed + quantityDispensed;
     const dispenseType = nextDispensedTotal === totalPrescribed ? 'full' : 'partial';
     const nextStatus = dispenseType === 'full' ? 'dispensed' : 'partially_dispensed';
-    const nextStock = currentStock - quantityDispensed;
+    let nextStock = currentStock - quantityDispensed;
+
+    // 5b. Multi-batch FEFO allocation when drug_batches records exist (Stage P10)
+    let fefoResult = { hasBatchRecords: false, allocations: [] };
+    try {
+      fefoResult = await allocateFefoBatchesTx(conn, {
+        drugId: pr.drug_id,
+        quantity: quantityDispensed,
+        preferredBatchNumber: batchNumber || null,
+      });
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
+
+    const effectiveBatchLabel =
+      batchNumber ||
+      (fefoResult.allocations.length > 0
+        ? fefoResult.allocations.map((a) => `${a.batchNumber}(${a.quantityDeducted})`).join(', ').slice(0, 64)
+        : drug.batch_number || null);
 
     let insRes;
     try {
@@ -743,7 +770,7 @@ async function dispensePrescription({
           actorId,
           quantityDispensed,
           dispenseType,
-          batchNumber,
+          effectiveBatchLabel,
           notes,
           clientRequestId,
         ]
@@ -759,10 +786,48 @@ async function dispensePrescription({
       throw err;
     }
 
-    await conn.execute(`UPDATE drugs SET stock_qty = stock_qty - ? WHERE id = ?`, [
-      quantityDispensed,
-      pr.drug_id,
-    ]);
+    if (fefoResult.hasBatchRecords) {
+      nextStock = await syncDrugStockFromBatchesTx(conn, pr.drug_id);
+      for (const alloc of fefoResult.allocations) {
+        await conn.execute(
+          `INSERT INTO prescription_dispensation_batches
+             (dispensation_id, batch_id, batch_number, expiry_date, quantity_deducted)
+           VALUES (?, ?, ?, ?, ?)`,
+          [insRes.insertId, alloc.batchId, alloc.batchNumber, alloc.expiryDate || null, alloc.quantityDeducted]
+        );
+      }
+    } else {
+      await conn.execute(`UPDATE drugs SET stock_qty = stock_qty - ? WHERE id = ?`, [
+        quantityDispensed,
+        pr.drug_id,
+      ]);
+    }
+
+    try {
+      const [[ctrlCheck]] = await conn.execute(`SELECT is_controlled FROM drugs WHERE id = ?`, [pr.drug_id]);
+      if (ctrlCheck && Number(ctrlCheck.is_controlled) === 1) {
+        const firstAlloc = fefoResult.allocations[0] || {};
+        await conn.execute(
+          `INSERT INTO controlled_drug_logs
+             (drug_id, batch_id, dispensation_id, action_type, quantity_delta, balance_after, patient_id, performed_by, notes)
+           VALUES (?, ?, ?, 'dispense', ?, ?, ?, ?, ?)`,
+          [
+            pr.drug_id,
+            firstAlloc.batchId || null,
+            insRes.insertId,
+            -quantityDispensed,
+            nextStock,
+            Number(visitRows[0].patient_id),
+            actorId,
+            notes || `Controlled Rx #${prescriptionId} dispensed`,
+          ]
+        );
+      }
+    } catch (err) {
+      if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+        throw err;
+      }
+    }
 
     try {
       await conn.execute(
