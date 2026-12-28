@@ -25,6 +25,8 @@ import {
 } from '../services/visitsService';
 import { checkInAppointment } from '../services/appointmentsService';
 import StatCard from '../components/common/StatCard';
+import PortalWelcomeHeader from '../components/common/PortalWelcomeHeader';
+import SectionCard from '../components/common/SectionCard';
 import StatusBadge from '../components/common/StatusBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorState from '../components/common/ErrorState';
@@ -155,45 +157,50 @@ export default function VisitsQueuePage() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Visits & Reception Queue</h1>
-          <p className="mt-0.5 text-sm text-slate-500">
-            Open walk-in or appointment visits, manage reception check-in & department routing, and dispatch to nursing triage.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {canSeeTriage && (
+      <PortalWelcomeHeader
+        eyebrow="Receptionist Portal · Front Desk & Arrivals"
+        title="Visits, Arrivals & Reception Queue"
+        subtitle="Check in scheduled arrivals, open walk-in visits, verify payment readiness, and hand off patients to nursing triage."
+        user={user}
+        actions={
+          <>
             <Link
-              to="/triage"
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              to="/patients"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
-              <HeartPulse className="h-4 w-4 text-red-500" />
-              Nursing Triage Desk
+              Patient Registry
             </Link>
-          )}
-          <button
-            type="button"
-            onClick={fetchData}
-            disabled={loading}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-          >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-          {canOpenVisit && (
+            {canSeeTriage && (
+              <Link
+                to="/triage"
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <HeartPulse className="h-4 w-4 text-rose-500" />
+                Nursing Triage Desk
+              </Link>
+            )}
             <button
               type="button"
-              onClick={() => setOpenVisitOpen(true)}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-blue-700"
+              onClick={fetchData}
+              disabled={loading}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
             >
-              <Plus className="h-4 w-4" />
-              Open New Visit
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
             </button>
-          )}
-        </div>
-      </div>
+            {canOpenVisit && (
+              <button
+                type="button"
+                onClick={() => setOpenVisitOpen(true)}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#1677F2] px-4 py-2 text-sm font-semibold text-white shadow-xs hover:bg-[#1262CA]"
+              >
+                <Plus className="h-4 w-4" />
+                Open New Visit
+              </button>
+            )}
+          </>
+        }
+      />
 
       {/* Feedback */}
       {feedback && (

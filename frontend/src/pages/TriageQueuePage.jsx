@@ -17,6 +17,9 @@ import { useAuth } from '../contexts/AuthContext';
 import { hasPermission } from '../utils/permissions';
 import { listVisits } from '../services/visitsService';
 import { acknowledgeNurseHandover, getNurseDashboard } from '../services/operationsService';
+import PortalWelcomeHeader from '../components/common/PortalWelcomeHeader';
+import SectionCard from '../components/common/SectionCard';
+import ClinicalAlertPanel from '../components/common/ClinicalAlertPanel';
 import StatCard from '../components/common/StatCard';
 import StatusBadge from '../components/common/StatusBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
@@ -90,39 +93,39 @@ export default function TriageQueuePage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Nursing Triage Workstation</h1>
-          <p className="mt-0.5 text-sm text-slate-500">
-            Review checked-in patients waiting for vital signs, record triage assessments, and route to clinicians.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Link
-            to="/admissions"
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <BedDouble className="h-4 w-4 text-blue-600" />
-            Inpatient & MAR
-          </Link>
-          <Link
-            to="/visits"
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <ClipboardList className="h-4 w-4 text-slate-500" />
-            Full Visits Queue
-          </Link>
-          <button
-            type="button"
-            onClick={loadQueue}
-            disabled={loading}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-          >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-        </div>
-      </div>
+      <PortalWelcomeHeader
+        eyebrow="Nurse Portal · Nursing Operations"
+        title="Nursing Triage & Inpatient Care Station"
+        subtitle="Monitor waiting triage, record vital signs, manage inpatient assignments, administer MAR, and acknowledge shift handovers."
+        user={user}
+        actions={
+          <>
+            <Link
+              to="/admissions"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <BedDouble className="h-4 w-4 text-[#1677F2]" />
+              Inpatient & MAR
+            </Link>
+            <Link
+              to="/visits"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ClipboardList className="h-4 w-4 text-slate-500" />
+              Full Visits Queue
+            </Link>
+            <button
+              type="button"
+              onClick={loadQueue}
+              disabled={loading}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1677F2] px-3.5 py-2 text-sm font-semibold text-white hover:bg-[#1262CA] disabled:opacity-60"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </>
+        }
+      />
 
       {feedback && (
         <div
@@ -185,52 +188,64 @@ export default function TriageQueuePage() {
         </div>
       )}
 
-      {/* Assigned Inpatients & Handover Acknowledgement */}
-      {nurseDash?.assigned_patients?.length > 0 && (
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900">
-              Assigned Inpatients & Shift Handovers ({nurseDash.assigned_patients.length})
-            </h2>
-            <Link to="/admissions" className="text-xs font-medium text-blue-600 hover:text-blue-700">
-              Open Inpatient MAR & Care Plans →
-            </Link>
-          </div>
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
-            {nurseDash.assigned_patients.map((ap) => (
-              <div
-                key={ap.assignment_id}
-                className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs"
-              >
-                <div className="min-w-0">
-                  <p className="font-semibold text-slate-900">
-                    {ap.patient_name}{' '}
-                    <span className="font-mono font-normal text-slate-500">({ap.patient_no})</span>
-                  </p>
-                  <p className="text-slate-600">
-                    {ap.ward_name || 'Ward'} · Bed {ap.bed_number || 'Unassigned'} · {ap.admission_no}
-                  </p>
-                  {ap.handover_notes && (
-                    <p className="mt-1 text-slate-700">Handover: {ap.handover_notes}</p>
-                  )}
-                </div>
-                {ap.acknowledged_at ? (
-                  <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
-                    Acknowledged
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleAcknowledgeHandover(ap.assignment_id)}
-                    disabled={acknowledgingId === ap.assignment_id}
-                    className="shrink-0 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+      {/* Assigned Inpatients, Handovers & Critical Alerts */}
+      {(nurseDash?.assigned_patients?.length > 0 || nurseDash?.critical_alerts?.length > 0) && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <SectionCard
+            title="Assigned Inpatients & Shift Handovers"
+            badge={nurseDash?.assigned_patients?.length || 0}
+            icon={BedDouble}
+            headerAction={
+              <Link to="/admissions" className="text-xs font-semibold text-[#1677F2] hover:underline">
+                Open Inpatient MAR & Care Plans →
+              </Link>
+            }
+          >
+            {!nurseDash?.assigned_patients?.length ? (
+              <p className="py-3 text-center text-xs text-slate-500">No active inpatient assignments.</p>
+            ) : (
+              <div className="space-y-2.5 max-h-60 overflow-y-auto">
+                {nurseDash.assigned_patients.map((ap) => (
+                  <div
+                    key={ap.assignment_id}
+                    className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs"
                   >
-                    {acknowledgingId === ap.assignment_id ? 'Saving...' : 'Acknowledge'}
-                  </button>
-                )}
+                    <div className="min-w-0">
+                      <p className="font-semibold text-slate-900">
+                        {ap.patient_name}{' '}
+                        <span className="font-mono font-normal text-slate-500">({ap.patient_no})</span>
+                      </p>
+                      <p className="text-slate-600">
+                        {ap.ward_name || 'Ward'} · Bed {ap.bed_number || 'Unassigned'} · {ap.admission_no}
+                      </p>
+                      {ap.handover_notes && (
+                        <p className="mt-1 text-slate-700">Handover: {ap.handover_notes}</p>
+                      )}
+                    </div>
+                    {ap.acknowledged_at ? (
+                      <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                        Acknowledged
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleAcknowledgeHandover(ap.assignment_id)}
+                        disabled={acknowledgingId === ap.assignment_id}
+                        className="shrink-0 rounded-lg bg-[#1677F2] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1262CA] disabled:opacity-60"
+                      >
+                        {acknowledgingId === ap.assignment_id ? 'Saving...' : 'Acknowledge'}
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
+            )}
+          </SectionCard>
+          <ClinicalAlertPanel
+            title="Active Deterioration & Clinical Alerts"
+            alerts={nurseDash?.critical_alerts || []}
+            emptyText="No active deterioration alerts in your facility."
+          />
         </div>
       )}
 

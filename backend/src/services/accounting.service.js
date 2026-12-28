@@ -13,7 +13,7 @@ const {
 
 const VALID_ACCOUNT_TYPES = ['asset', 'liability', 'equity', 'revenue', 'expense'];
 const VALID_NORMAL_BALANCES = ['debit', 'credit'];
-const VALID_PAYMENT_METHODS = ['cash', 'bank', 'momo', 'airtel', 'card'];
+const VALID_PAYMENT_METHODS = ['cash', 'bank', 'momo', 'mtn_momo_code', 'airtel', 'card'];
 const VALID_AP_PAYMENT_METHODS = ['bank', 'cash', 'momo', 'card'];
 
 // ---------------------------------------------------------------------------

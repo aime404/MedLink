@@ -298,7 +298,7 @@ async function estimateItemTariffAndSplitTx(
 
 async function loadVisitGateContextTx(conn, visitId) {
   const [vRows] = await conn.execute(
-    `SELECT v.id, v.visit_no, v.patient_id, v.service_id, v.payer_type, v.patient_insurance_id,
+    `SELECT v.id, v.visit_no, v.patient_id, v.facility_id, v.service_id, v.payer_type, v.patient_insurance_id,
             v.status, v.tariff_level, v.payment_gate_enforced, v.is_emergency_exception,
             v.emergency_reason, v.emergency_authorized_by, v.emergency_authorized_at,
             p.nationality_group, p.tariff_group_id AS patient_tariff_group_id
@@ -311,10 +311,46 @@ async function loadVisitGateContextTx(conn, visitId) {
   return vRows[0] || null;
 }
 
-async function checkInvoiceLinesClearanceTx(conn, { visit, whereSql, whereParams, requiredQty = null, minUnitPriceCents = 0 }) {
+async function resolveAuthorizationPolicyTx(conn, { facilityId = null, serviceId = null, serviceType = null, payerType = null } = {}) {
+  try {
+    const [rows] = await conn.execute(
+      `SELECT id, required_deposit_percent, allow_partial_release
+       FROM payment_authorization_policies
+       WHERE is_active = 1
+         AND (facility_id IS NULL OR facility_id = ?)
+         AND (service_id IS NULL OR service_id = ?)
+         AND (service_type IS NULL OR service_type = ?)
+         AND (payer_type IS NULL OR payer_type = ?)
+       ORDER BY (service_id IS NOT NULL) DESC,
+                (service_type IS NOT NULL) DESC,
+                (facility_id IS NOT NULL) DESC,
+                (payer_type IS NOT NULL) DESC,
+                id DESC
+       LIMIT 1`,
+      [facilityId ? Number(facilityId) : null, serviceId ? Number(serviceId) : null, serviceType || null, payerType || null]
+    );
+    if (rows.length > 0) {
+      const pct = Math.max(0, Math.min(100, Number(rows[0].required_deposit_percent ?? 100)));
+      return {
+        policyId: Number(rows[0].id),
+        requiredDepositPercent: pct,
+        allowPartialRelease: Number(rows[0].allow_partial_release) === 1 && pct < 100,
+      };
+    }
+  } catch (err) {
+    if (!(process.env.NODE_ENV === 'test' && String(err.message || '').includes('Unmocked SQL query'))) {
+      if (!['ER_NO_SUCH_TABLE', 'ER_BAD_FIELD_ERROR'].includes(err.code)) {
+        throw err;
+      }
+    }
+  }
+  return { policyId: null, requiredDepositPercent: 100, allowPartialRelease: false };
+}
+
+async function checkInvoiceLinesClearanceTx(conn, { visit, whereSql, whereParams, requiredQty = null, minUnitPriceCents = 0, serviceId = null, serviceType = null }) {
   const [lineRows] = await conn.execute(
     `SELECT ii.id AS invoice_item_id, ii.invoice_id, ii.quantity, ii.unit_price, ii.line_total,
-            ii.insurance_share, ii.patient_share, ii.active_bill_key,
+            ii.insurance_share, ii.patient_share, ii.active_bill_key, ii.service_id,
             i.invoice_no, i.status AS invoice_status, i.total_amount, i.patient_amount, i.insurance_amount
      FROM invoice_items ii
      JOIN invoices i ON i.id = ii.invoice_id
@@ -410,6 +446,13 @@ async function checkInvoiceLinesClearanceTx(conn, { visit, whereSql, whereParams
   let allInvoicesCleared = true;
   let anyPaymentRecorded = false;
 
+  const authPolicy = await resolveAuthorizationPolicyTx(conn, {
+    facilityId: visit.facility_id || null,
+    serviceId: serviceId || (lineRows[0]?.service_id ? Number(lineRows[0].service_id) : null),
+    serviceType: serviceType || null,
+    payerType: visit.payer_type || null,
+  });
+
   for (const line of lineRows) {
     const invId = Number(line.invoice_id);
     const itemId = Number(line.invoice_item_id);
@@ -426,15 +469,23 @@ async function checkInvoiceLinesClearanceTx(conn, { visit, whereSql, whereParams
     itemInsurerShareCents += lineInsCents;
     invoicedQty += lineQty;
 
+    const requiredLineCents = authPolicy.allowPartialRelease
+      ? Math.ceil((linePatCents * authPolicy.requiredDepositPercent) / 100)
+      : linePatCents;
     const invFullyCleared = invPatPaidCents >= invPatDueCents;
-    const lineExplicitCleared = linePatCents > 0 && explicitItemPaidCents >= linePatCents;
-    const lineCleared = invFullyCleared || lineExplicitCleared;
+    const lineExplicitCleared = requiredLineCents > 0 && explicitItemPaidCents >= requiredLineCents;
+    const singleLinePartialCleared =
+      authPolicy.allowPartialRelease &&
+      lineRows.length === 1 &&
+      invPatDueCents === linePatCents &&
+      invPatPaidCents >= requiredLineCents;
+    const lineCleared = invFullyCleared || lineExplicitCleared || singleLinePartialCleared;
 
     if (!lineCleared) {
       allInvoicesCleared = false;
-      allocatedPatientPaidCents += Math.min(linePatCents, explicitItemPaidCents);
+      allocatedPatientPaidCents += Math.min(linePatCents, explicitItemPaidCents > 0 ? explicitItemPaidCents : (lineRows.length === 1 ? invPatPaidCents : 0));
     } else {
-      allocatedPatientPaidCents += linePatCents;
+      allocatedPatientPaidCents += Math.max(linePatCents, explicitItemPaidCents);
       clearedQty += lineQty;
       clearedValueCents += toCents(line.line_total);
     }

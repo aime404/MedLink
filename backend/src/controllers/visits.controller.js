@@ -46,20 +46,24 @@ function validateOptionalDecimalRange(raw, fieldLabel, minVal, maxVal) {
 
 async function getReferenceOptions(req, res, next) {
   try {
+    const scope = await resolveAppointmentScope(
+      req.user,
+      req.user?.permissions || [],
+      req.query.facility_id
+    );
     let patientId = null;
     if (req.query.patient_id !== undefined && req.query.patient_id !== '') {
       patientId = parsePositiveInt(req.query.patient_id);
       if (!patientId) {
         throw new AppError(400, 'Invalid patient_id.', 'VALIDATION_ERROR');
       }
-      const scope = await resolveAppointmentScope(
-        req.user,
-        req.user?.permissions || [],
-        req.query.facility_id
-      );
       await assertPatientFacilityScope(pool, patientId, scope.effectiveFacilityIds);
     }
-    const data = await visitsService.getReferenceOptions({ patientId });
+    const data = await visitsService.getReferenceOptions({
+      patientId,
+      facilityIds: scope.effectiveFacilityIds,
+      allowedDepartmentIds: scope.allowedDepartmentIds,
+    });
     return res.status(200).json({ success: true, data });
   } catch (err) {
     return next(err);

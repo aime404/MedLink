@@ -1,8 +1,10 @@
 const facilityService = require('../services/facilityConfig.service');
+const p8 = require('../services/facilityReadinessP8.service');
 
 async function getProfile(req, res, next) {
   try {
-    res.json({ success: true, data: await facilityService.getFacilityProfile() });
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({ success: true, data: await facilityService.getFacilityProfile({ facilityId: req.query.facility_id ? Number(req.query.facility_id) : null, scope }) });
   } catch (err) {
     next(err);
   }
@@ -37,7 +39,8 @@ async function upsertProfile(req, res, next) {
 
 async function listLocations(req, res, next) {
   try {
-    res.json({ success: true, data: await facilityService.listLocations({ locationType: req.query.location_type || null }) });
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({ success: true, data: await facilityService.listLocations({ locationType: req.query.location_type || null, facilityId: req.query.facility_id ? Number(req.query.facility_id) : null, scope }) });
   } catch (err) {
     next(err);
   }
@@ -45,10 +48,12 @@ async function listLocations(req, res, next) {
 
 async function createLocation(req, res, next) {
   try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.body.facility_id || null);
     const data = await facilityService.createLocation({
       locationCode: req.body.location_code,
       name: req.body.name,
       locationType: req.body.location_type,
+      facilityId: req.body.facility_id ? Number(req.body.facility_id) : null,
       departmentId: req.body.department_id ? Number(req.body.department_id) : null,
       roomNumber: req.body.room_number,
       operationalStatus: req.body.operational_status || 'active',
@@ -56,6 +61,7 @@ async function createLocation(req, res, next) {
       notes: req.body.notes,
       equipmentRef: req.body.equipment_ref || null,
       equipmentVerified: Boolean(req.body.equipment_verified),
+      scope,
       actorId: req.user.id,
     });
     res.status(201).json({ success: true, data });
@@ -75,7 +81,8 @@ async function updateLocation(req, res, next) {
 
 async function listWards(req, res, next) {
   try {
-    res.json({ success: true, data: await facilityService.listWards() });
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({ success: true, data: await facilityService.listWards({ facilityId: req.query.facility_id ? Number(req.query.facility_id) : null, scope }) });
   } catch (err) {
     next(err);
   }
@@ -83,11 +90,14 @@ async function listWards(req, res, next) {
 
 async function createWard(req, res, next) {
   try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.body.facility_id || null);
     const data = await facilityService.createWard({
       wardName: req.body.ward_name,
       wardType: req.body.ward_type || 'General',
+      facilityId: req.body.facility_id ? Number(req.body.facility_id) : null,
       departmentId: req.body.department_id ? Number(req.body.department_id) : null,
       isActive: req.body.is_active !== false,
+      scope,
       actorId: req.user.id,
     });
     res.status(201).json({ success: true, data });
@@ -107,7 +117,8 @@ async function updateWard(req, res, next) {
 
 async function listBeds(req, res, next) {
   try {
-    res.json({ success: true, data: await facilityService.listBeds({ wardId: req.query.ward_id || null }) });
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({ success: true, data: await facilityService.listBeds({ wardId: req.query.ward_id || null, facilityId: req.query.facility_id ? Number(req.query.facility_id) : null, scope }) });
   } catch (err) {
     next(err);
   }
@@ -115,13 +126,16 @@ async function listBeds(req, res, next) {
 
 async function createBed(req, res, next) {
   try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.body.facility_id || null);
     const data = await facilityService.createBed({
       wardId: Number(req.body.ward_id),
+      roomId: req.body.room_id ? Number(req.body.room_id) : null,
       bedNumber: req.body.bed_number,
       bedType: req.body.bed_type || 'standard',
       status: req.body.status || 'available',
       dailyRate: req.body.daily_rate || 0,
       notes: req.body.notes,
+      scope,
       actorId: req.user.id,
     });
     res.status(201).json({ success: true, data });
@@ -141,7 +155,8 @@ async function updateBed(req, res, next) {
 
 async function getReadiness(req, res, next) {
   try {
-    res.json({ success: true, data: await facilityService.getOperationalReadiness() });
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({ success: true, data: await facilityService.getOperationalReadiness({ facilityId: req.query.facility_id ? Number(req.query.facility_id) : null, scope }) });
   } catch (err) {
     next(err);
   }
@@ -326,18 +341,178 @@ async function listUnpricedServices(req, res, next) {
   }
 }
 
+// ==================== STAGE P8 HANDLERS ====================
+
+async function listFacilities(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({ success: true, data: await p8.listFacilities({ scope }) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createFacility(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, null);
+    if (!scope.consolidated && scope.allowedFacilityIds !== null) {
+      return res.status(403).json({ success: false, message: 'Organization-wide permission required to create a new facility.' });
+    }
+    const data = await p8.createFacility(req.body, req.user.id);
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateFacility(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.params.id);
+    const data = await p8.updateFacility(Number(req.params.id), req.body, req.user.id, scope);
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listRooms(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({ success: true, data: await p8.listRooms({ wardId: req.query.ward_id || null, facilityId: req.query.facility_id ? Number(req.query.facility_id) : null, scope }) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createRoom(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.body.facility_id || null);
+    const data = await p8.createRoom(req.body, req.user.id, scope);
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateRoom(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.body.facility_id || null);
+    const data = await p8.updateRoom(Number(req.params.id), req.body, req.user.id, scope);
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listEquipment(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({
+      success: true,
+      data: await p8.listEquipment({
+        facilityId: req.query.facility_id ? Number(req.query.facility_id) : null,
+        departmentId: req.query.department_id ? Number(req.query.department_id) : null,
+        locationId: req.query.location_id ? Number(req.query.location_id) : null,
+        operationalStatus: req.query.operational_status || null,
+        scope,
+      }),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createEquipment(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.body.facility_id || null);
+    const data = await p8.createEquipment(req.body, req.user.id, scope);
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateEquipment(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.body.facility_id || null);
+    const data = await p8.updateEquipment(Number(req.params.id), req.body, req.user.id, scope);
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listEquipmentMaintenance(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, null);
+    res.json({ success: true, data: await p8.listEquipmentMaintenance(Number(req.params.id), scope) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function recordEquipmentMaintenance(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, null);
+    const data = await p8.recordEquipmentMaintenance(Number(req.params.id), req.body, req.user.id, scope);
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function listStaffAbsences(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.query.facility_id || null);
+    res.json({ success: true, data: await p8.listStaffAbsences({ facilityId: req.query.facility_id ? Number(req.query.facility_id) : null, userId: req.query.user_id ? Number(req.query.user_id) : null, scope }) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createStaffAbsence(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, req.body.facility_id || null);
+    const data = await p8.createStaffAbsence(req.body, req.user.id, scope);
+    res.status(201).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateStaffAbsence(req, res, next) {
+  try {
+    const scope = p8.resolveConfigFacilityScope(req.user, null);
+    const data = await p8.updateStaffAbsence(Number(req.params.id), req.body, req.user.id, scope);
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getProfile,
   upsertProfile,
+  listFacilities,
+  createFacility,
+  updateFacility,
   listLocations,
   createLocation,
   updateLocation,
   listWards,
   createWard,
   updateWard,
+  listRooms,
+  createRoom,
+  updateRoom,
   listBeds,
   createBed,
   updateBed,
+  listEquipment,
+  createEquipment,
+  updateEquipment,
+  listEquipmentMaintenance,
+  recordEquipmentMaintenance,
   getReadiness,
   listStaffAssignments,
   createStaffAssignment,
@@ -345,6 +520,9 @@ module.exports = {
   listStaffSchedules,
   createStaffSchedule,
   updateStaffSchedule,
+  listStaffAbsences,
+  createStaffAbsence,
+  updateStaffAbsence,
   listDepartmentServices,
   upsertDepartmentService,
   updateDepartmentService,

@@ -20,6 +20,7 @@ import {
   listLabOrders,
 } from '../services/diagnosticsService';
 import StatCard from '../components/common/StatCard';
+import PortalWelcomeHeader from '../components/common/PortalWelcomeHeader';
 import StatusBadge from '../components/common/StatusBadge';
 import PaymentGateBadge from '../components/common/PaymentGateBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
@@ -117,34 +118,36 @@ export default function LaboratoryPage({ defaultModality = 'lab' }) {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            {modality === 'imaging' ? (
-              <ScanLine className="h-5 w-5 text-indigo-600" />
-            ) : (
-              <FlaskConical className="h-5 w-5 text-blue-600" />
-            )}
-            {modality === 'imaging' ? 'Imaging & Radiology Queue' : 'Laboratory & Diagnostics Management'}
-          </h1>
-          <p className="mt-0.5 text-sm text-slate-500">
-            {modality === 'imaging'
-              ? 'Schedule radiology exams, record findings and impressions, and verify/release imaging reports.'
-              : 'Manage ordered laboratory tests, specimen collection & rejection, result entry, verification, and release.'}
-          </p>
-        </div>
+      <PortalWelcomeHeader
+        eyebrow={modality === 'imaging' ? 'Radiology Portal · Imaging Operations' : 'Diagnostics Portal · Laboratory'}
+        title={modality === 'imaging' ? 'Imaging & Radiology Workstation' : 'Laboratory & Diagnostics Workstation'}
+        subtitle={
+          modality === 'imaging'
+            ? 'Schedule radiology exams, attach imaging studies, record findings and impressions, and verify/release imaging reports.'
+            : 'Manage ordered laboratory tests, specimen collection & rejection, result entry, verification, and release.'
+        }
+        user={user}
+        actions={
+          <button
+            type="button"
+            onClick={loadData}
+            disabled={loading}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#1677F2] px-3.5 py-2 text-sm font-semibold text-white hover:bg-[#1262CA] disabled:opacity-60"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        }
+      />
 
-        <button
-          type="button"
-          onClick={loadData}
-          disabled={loading}
-          className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-        >
-          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      </div>
+      {modality === 'imaging' && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <ScanLine className="h-4 w-4 shrink-0 text-[#1677F2] mt-0.5" />
+          <span>
+            <strong className="font-semibold text-[#0B1F3A]">Imaging Storage Mode:</strong> Radiology attachments (PNG/JPEG/PDF/DICOM files) are stored via MEDLINK Patient Documents. External PACS / DICOMweb server streaming is not connected in this environment.
+          </span>
+        </div>
+      )}
 
       {isReadOnlyMode && (
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">

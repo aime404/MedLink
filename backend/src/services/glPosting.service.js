@@ -5,7 +5,7 @@ const { toCents, fromCents, generateCode, formatDateOnly } = require('../utils/m
 function resolvePaymentAccountCode(method) {
   const m = String(method || '').trim().toLowerCase();
   if (m === 'cash') return '1010';
-  if (m === 'momo') return '1030';
+  if (m === 'momo' || m === 'mtn_momo_code') return '1030';
   if (m === 'airtel') return '1035';
   if (m === 'card') return '1040';
   return '1020';

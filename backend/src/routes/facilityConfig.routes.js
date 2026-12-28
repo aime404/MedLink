@@ -7,6 +7,11 @@ const router = express.Router();
 router.get('/profile', authenticateUser, ctrl.getProfile);
 router.put('/profile', authenticateUser, requirePermission('facility.manage'), ctrl.upsertProfile);
 
+// Multi-Facility Profiles
+router.get('/facilities', authenticateUser, ctrl.listFacilities);
+router.post('/facilities', authenticateUser, requirePermission('facility.manage'), ctrl.createFacility);
+router.put('/facilities/:id', authenticateUser, requirePermission('facility.manage'), ctrl.updateFacility);
+
 router.get('/locations', authenticateUser, ctrl.listLocations);
 router.post('/locations', authenticateUser, requirePermission('facility.manage'), ctrl.createLocation);
 router.put('/locations/:id', authenticateUser, requirePermission('facility.manage'), ctrl.updateLocation);
@@ -18,6 +23,23 @@ router.put('/wards/:id', authenticateUser, requireAnyPermission('admissions.mana
 router.get('/beds', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage', 'facility.manage'), ctrl.listBeds);
 router.post('/beds', authenticateUser, requireAnyPermission('admissions.manage', 'facility.manage'), ctrl.createBed);
 router.put('/beds/:id', authenticateUser, requireAnyPermission('admissions.manage', 'facility.manage'), ctrl.updateBed);
+
+// Ward Rooms
+router.get('/rooms', authenticateUser, requireAnyPermission('admissions.view', 'admissions.manage', 'facility.manage'), ctrl.listRooms);
+router.post('/rooms', authenticateUser, requireAnyPermission('admissions.manage', 'facility.manage'), ctrl.createRoom);
+router.put('/rooms/:id', authenticateUser, requireAnyPermission('admissions.manage', 'facility.manage'), ctrl.updateRoom);
+
+// Hospital Equipment & Maintenance History
+router.get('/equipment', authenticateUser, requireAnyPermission('facility.manage', 'lab.view', 'imaging.view', 'admissions.view', 'reports.view'), ctrl.listEquipment);
+router.post('/equipment', authenticateUser, requirePermission('facility.manage'), ctrl.createEquipment);
+router.put('/equipment/:id', authenticateUser, requirePermission('facility.manage'), ctrl.updateEquipment);
+router.get('/equipment/:id/maintenance', authenticateUser, requireAnyPermission('facility.manage', 'lab.view', 'imaging.view', 'reports.view'), ctrl.listEquipmentMaintenance);
+router.post('/equipment/:id/maintenance', authenticateUser, requirePermission('facility.manage'), ctrl.recordEquipmentMaintenance);
+
+// Staff Absences
+router.get('/staff-absences', authenticateUser, requireAnyPermission('facility.manage', 'hr.staff.view', 'users.view'), ctrl.listStaffAbsences);
+router.post('/staff-absences', authenticateUser, requireAnyPermission('facility.manage', 'hr.staff.manage'), ctrl.createStaffAbsence);
+router.put('/staff-absences/:id', authenticateUser, requireAnyPermission('facility.manage', 'hr.staff.manage'), ctrl.updateStaffAbsence);
 
 router.get('/readiness', authenticateUser, requireAnyPermission('facility.manage', 'reports.view', 'admissions.manage'), ctrl.getReadiness);
 

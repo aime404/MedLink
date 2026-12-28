@@ -6,6 +6,44 @@ const { logAuditEvent } = require('./audit.service');
 const { emitBillingEventTx, voidOrReverseBillingEventTx } = require('./billingEngine.service');
 const { assertOrderClearedForServiceTx } = require('./paymentGate.service');
 
+async function assertEquipmentAvailableTx(conn, { facilityId, departmentId = null, equipmentId = null, serviceType = null }) {
+  if (equipmentId) {
+    const [eqRows] = await conn.execute(
+      `SELECT id, facility_id, operational_status, name, equipment_code FROM facility_equipment WHERE id = ? LIMIT 1`,
+      [Number(equipmentId)]
+    );
+    if (eqRows.length === 0) {
+      throw new AppError(404, 'Specified equipment was not found.', 'EQUIPMENT_NOT_FOUND');
+    }
+    const eq = eqRows[0];
+    if (facilityId && Number(eq.facility_id) !== Number(facilityId)) {
+      throw new AppError(403, 'Specified equipment belongs to a different facility.', 'FORBIDDEN_FACILITY');
+    }
+    if (!['available', 'in_use'].includes(eq.operational_status)) {
+      throw new AppError(
+        409,
+        `Equipment ${eq.name} (${eq.equipment_code}) is currently ${eq.operational_status} and unavailable for clinical execution.`,
+        'EQUIPMENT_UNAVAILABLE'
+      );
+    }
+    return;
+  }
+
+  if (facilityId && departmentId) {
+    const [deptEq] = await conn.execute(
+      `SELECT id, operational_status, name FROM facility_equipment WHERE facility_id = ? AND department_id = ?`,
+      [Number(facilityId), Number(departmentId)]
+    );
+    if (deptEq.length > 0 && !deptEq.some((e) => ['available', 'in_use'].includes(e.operational_status))) {
+      throw new AppError(
+        409,
+        `All registered ${serviceType || 'diagnostic'} equipment for this department is currently unavailable.`,
+        'EQUIPMENT_UNAVAILABLE'
+      );
+    }
+  }
+}
+
 async function maybeEmitOrderBillingTx(conn, orderId, stageTrigger, actorId) {
   const [rows] = await conn.execute(
     `SELECT
@@ -689,12 +727,13 @@ async function registerSpecimen({
   containerCode = null,
   notes = null,
   collectedAt = null,
+  equipmentId = null,
   actorId,
   requestMeta = {},
 }) {
   await withTransaction(async (conn) => {
     const [rows] = await conn.execute(
-      `SELECT so.id, so.visit_id, so.status, so.workflow_stage, s.service_type, s.name AS service_name, v.status AS visit_status
+      `SELECT so.id, so.visit_id, so.status, so.workflow_stage, s.service_type, s.name AS service_name, s.department_id AS srv_department_id, v.status AS visit_status, v.facility_id
        FROM service_orders so
        INNER JOIN services s ON s.id = so.service_id
        INNER JOIN visits v ON v.id = so.visit_id
@@ -715,6 +754,13 @@ async function registerSpecimen({
     if (['verified', 'released'].includes(ord.workflow_stage)) {
       throw new AppError(409, 'Cannot collect specimen after results are verified or released.', 'RESULT_LOCKED');
     }
+
+    await assertEquipmentAvailableTx(conn, {
+      facilityId: ord.facility_id,
+      departmentId: ord.srv_department_id,
+      equipmentId,
+      serviceType: 'lab',
+    });
 
     await assertOrderClearedForServiceTx(conn, {
       orderType: 'service_order',
@@ -1164,12 +1210,13 @@ async function scheduleImagingOrder({
   orderId,
   scheduledFor,
   notes = null,
+  equipmentId = null,
   actorId,
   requestMeta = {},
 }) {
   await withTransaction(async (conn) => {
     const [ordRows] = await conn.execute(
-      `SELECT so.id, so.status, so.workflow_stage, s.service_type, v.status AS visit_status
+      `SELECT so.id, so.status, so.workflow_stage, s.service_type, s.department_id AS srv_department_id, v.status AS visit_status, v.facility_id
        FROM service_orders so
        INNER JOIN services s ON s.id = so.service_id
        INNER JOIN visits v ON v.id = so.visit_id
@@ -1187,6 +1234,13 @@ async function scheduleImagingOrder({
     if (ord.status === 'cancelled' || ord.visit_status === 'cancelled' || ['verified', 'released'].includes(ord.workflow_stage)) {
       throw new AppError(409, 'Cannot schedule a cancelled or finalized imaging order.', 'ORDER_LOCKED');
     }
+
+    await assertEquipmentAvailableTx(conn, {
+      facilityId: ord.facility_id,
+      departmentId: ord.srv_department_id,
+      equipmentId,
+      serviceType: 'imaging',
+    });
 
     await assertOrderClearedForServiceTx(conn, {
       orderType: 'service_order',

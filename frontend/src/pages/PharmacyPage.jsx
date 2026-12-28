@@ -26,6 +26,7 @@ import {
   reverseDispensation,
 } from '../services/pharmacyService';
 import StatCard from '../components/common/StatCard';
+import PortalWelcomeHeader from '../components/common/PortalWelcomeHeader';
 import StatusBadge from '../components/common/StatusBadge';
 import PaymentGateBadge from '../components/common/PaymentGateBadge';
 import LoadingSpinner from '../components/common/LoadingSpinner';
@@ -233,32 +234,38 @@ export default function PharmacyPage() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <Pill className="h-5 w-5 text-blue-600" />
-            Pharmacy & Medication Dispensing
-          </h1>
-          <p className="mt-0.5 text-sm text-slate-500">
-            Review prescribed medications, record partial or complete dispensing with live stock checks, and audit dispensation history.
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            if (activeTab === 'queue') loadDashboardAndQueue();
-            else if (activeTab === 'history') loadHistory();
-            else loadDrugs();
-          }}
-          disabled={loading}
-          className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-        >
-          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      </div>
+      <PortalWelcomeHeader
+        eyebrow="Pharmacy Portal · Dispensing & Inventory"
+        title="Pharmacy & Medication Dispensing Workstation"
+        subtitle="Verify prescriptions, review patient allergy warnings and payment clearance, dispense safely, and manage stock replenishment."
+        user={user}
+        actions={
+          <>
+            {canRequestStock && (
+              <Link
+                to="/requests-requisitions"
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Package className="h-4 w-4 text-[#1677F2]" />
+                Stock Requisitions
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (activeTab === 'queue') loadDashboardAndQueue();
+                else if (activeTab === 'history') loadHistory();
+                else loadDrugs();
+              }}
+              disabled={loading}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1677F2] px-3.5 py-2 text-sm font-semibold text-white hover:bg-[#1262CA] disabled:opacity-60"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </>
+        }
+      />
 
       {/* Feedback Banner */}
       {feedback && (

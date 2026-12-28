@@ -169,12 +169,27 @@ function formatTriageRow(row) {
   };
 }
 
-async function getReferenceOptions({ patientId = null } = {}) {
+async function getReferenceOptions({ patientId = null, facilityIds = null, allowedDepartmentIds = null } = {}) {
+  const deptConds = ['is_active = 1'];
+  const deptParams = [];
+  if (Array.isArray(facilityIds)) {
+    if (facilityIds.length === 0) {
+      deptConds.push('1 = 0');
+    } else {
+      deptConds.push(`facility_id IN (${facilityIds.map(() => '?').join(',')})`);
+      deptParams.push(...facilityIds);
+    }
+  }
+  if (Array.isArray(allowedDepartmentIds) && allowedDepartmentIds.length > 0) {
+    deptConds.push(`id IN (${allowedDepartmentIds.map(() => '?').join(',')})`);
+    deptParams.push(...allowedDepartmentIds);
+  }
   const [departments] = await pool.execute(
     `SELECT id, name, type
      FROM departments
-     WHERE is_active = 1
-     ORDER BY CASE WHEN type = 'clinical' THEN 0 ELSE 1 END ASC, name ASC`
+     WHERE ${deptConds.join(' AND ')}
+     ORDER BY CASE WHEN type = 'clinical' THEN 0 ELSE 1 END ASC, name ASC`,
+    deptParams
   );
 
   const [clinicians] = await pool.execute(

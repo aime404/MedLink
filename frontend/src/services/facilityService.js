@@ -159,3 +159,75 @@ export async function updateDepartmentService(id, payload) {
   const res = await apiClient.put(`/facility/department-services/${id}`, payload);
   return res.data?.data;
 }
+
+// ==================== STAGE P8 EXTENSIONS ====================
+
+export async function listFacilities(params = {}) {
+  const res = await apiClient.get('/facility/facilities', { params });
+  return res.data?.data || [];
+}
+
+export async function createFacility(payload) {
+  const res = await apiClient.post('/facility/facilities', payload);
+  return res.data?.data;
+}
+
+export async function updateFacility(id, payload) {
+  const res = await apiClient.put(`/facility/facilities/${id}`, payload);
+  return res.data?.data;
+}
+
+export async function listRooms(params = {}) {
+  const res = await apiClient.get('/facility/rooms', { params });
+  return res.data?.data || [];
+}
+
+export async function createRoom(payload) {
+  const res = await apiClient.post('/facility/rooms', payload);
+  return res.data?.data;
+}
+
+export async function updateRoom(id, payload) {
+  const res = await apiClient.put(`/facility/rooms/${id}`, payload);
+  return res.data?.data;
+}
+
+export async function listEquipment(params = {}) {
+  const res = await apiClient.get('/facility/equipment', { params });
+  return res.data?.data || [];
+}
+
+export async function createEquipment(payload) {
+  const res = await apiClient.post('/facility/equipment', payload);
+  return res.data?.data;
+}
+
+export async function updateEquipment(id, payload) {
+  const res = await apiClient.put(`/facility/equipment/${id}`, payload);
+  return res.data?.data;
+}
+
+export async function listEquipmentMaintenance(id) {
+  const res = await apiClient.get(`/facility/equipment/${id}/maintenance`);
+  return res.data?.data || [];
+}
+
+export async function recordEquipmentMaintenance(id, payload) {
+  const res = await apiClient.post(`/facility/equipment/${id}/maintenance`, payload);
+  return res.data?.data;
+}
+
+export async function listStaffAbsences(params = {}) {
+  const res = await apiClient.get('/facility/staff-absences', { params });
+  return res.data?.data || [];
+}
+
+export async function createStaffAbsence(payload) {
+  const res = await apiClient.post('/facility/staff-absences', payload);
+  return res.data?.data;
+}
+
+export async function updateStaffAbsence(id, payload) {
+  const res = await apiClient.put(`/facility/staff-absences/${id}`, payload);
+  return res.data?.data;
+}

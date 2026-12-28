@@ -180,6 +180,7 @@ async function registerSpecimen(req, res, next) {
       containerCode,
       notes,
       collectedAt: collectedCheck.value,
+      equipmentId: body.equipment_id ? Number(body.equipment_id) : null,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -378,6 +379,7 @@ async function scheduleImagingOrder(req, res, next) {
       orderId,
       scheduledFor: dtCheck.value,
       notes,
+      equipmentId: body.equipment_id ? Number(body.equipment_id) : null,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });

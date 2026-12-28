@@ -478,6 +478,26 @@ router.post(
   billingController.approveDischargeBillingException
 );
 
+// Consolidated visit invoice & configurable authorization policies (Stage P7)
+router.post(
+  '/visits/:visitId/consolidate-invoice',
+  authenticateUser,
+  requireAnyPermission('finance.invoices.create', 'billing.manage', 'finance.payments.collect'),
+  billingController.consolidateVisitInvoice
+);
+router.get(
+  '/authorization-policies',
+  authenticateUser,
+  requireAnyPermission('finance.invoices.view', 'billing.manage', 'finance.approve'),
+  billingController.listAuthorizationPolicies
+);
+router.post(
+  '/authorization-policies',
+  authenticateUser,
+  requireAnyPermission('billing.manage', 'finance.approve', 'finance.payments.approve'),
+  billingController.upsertAuthorizationPolicy
+);
+
 // Financial reconciliation report (extended 6H-D)
 router.get(
   '/reconciliation',

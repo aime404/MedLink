@@ -77,6 +77,8 @@ export default function FacilityConfigPage() {
   const [assignForm, setAssignForm] = useState({ user_id: '', department_id: '', location_id: '', assignment_role: '' });
   const [schedForm, setSchedForm] = useState({ user_id: '', department_id: '', location_id: '', day_of_week: 'MON', shift_name: 'Day Shift', start_time: '08:00', end_time: '17:00', break_start: '12:30', break_end: '13:30' });
   const [dsForm, setDsForm] = useState({ department_id: '', service_id: '', location_id: '', is_active: true });
+  const [equipment, setEquipment] = useState([]);
+  const [eqForm, setEqForm] = useState({ equipment_code: '', name: '', equipment_type: 'clinical', department_id: '', location_id: '', operational_status: 'available' });
 
   const canManageFacility = hasPermission(user, 'facility.manage');
   const canManageWards = hasAnyPermission(user, ['admissions.manage', 'facility.manage']);
@@ -88,7 +90,7 @@ export default function FacilityConfigPage() {
   const loadAll = useCallback(async () => {
     try {
       setError('');
-      const [r, prof, w, b, l, d, sa, ss, ds, pm, st, up, depts, usrs] = await Promise.all([
+      const [r, prof, w, b, l, d, sa, ss, ds, pm, st, up, depts, usrs, eqList] = await Promise.all([
         facilityService.getOperationalReadiness().catch(() => null),
         facilityService.getFacilityProfile(),
         facilityService.listWards().catch(() => []),
@@ -103,6 +105,7 @@ export default function FacilityConfigPage() {
         facilityService.listUnpricedServices().catch(() => ({ total_unpriced: 0, services: [] })),
         facilityService.listDepartments({ is_active: true }).catch(() => []),
         facilityService.listActiveUsers().catch(() => []),
+        facilityService.listEquipment().catch(() => []),
       ]);
       setReadiness(r);
       if (prof?.facility) {
@@ -137,6 +140,7 @@ export default function FacilityConfigPage() {
       setUnpricedInfo(up);
       setDepartmentsList(depts);
       setUsersList(usrs);
+      setEquipment(eqList || []);
     } catch (err) {
       setError(err?.response?.data?.error?.message || 'Failed to load facility configuration.');
     }
@@ -361,6 +365,35 @@ export default function FacilityConfigPage() {
     }
   }
 
+  async function addEquipment(e) {
+    e.preventDefault();
+    try {
+      setError('');
+      await facilityService.createEquipment({
+        ...eqForm,
+        facility_id: readiness?.validation_issues?.facility_id || undefined,
+        department_id: eqForm.department_id ? Number(eqForm.department_id) : null,
+        location_id: eqForm.location_id ? Number(eqForm.location_id) : null,
+      });
+      setEqForm({ equipment_code: '', name: '', equipment_type: 'clinical', department_id: '', location_id: '', operational_status: 'available' });
+      setFeedback('Hospital equipment registered.');
+      await loadAll();
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Failed to register equipment.');
+    }
+  }
+
+  async function setEquipmentStatus(eqId, operational_status) {
+    try {
+      setError('');
+      await facilityService.updateEquipment(eqId, { operational_status });
+      setFeedback(`Equipment status updated to ${operational_status}.`);
+      await loadAll();
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Failed to update equipment status.');
+    }
+  }
+
   async function addDrug(e) {
     e.preventDefault();
     try {
@@ -504,6 +537,36 @@ export default function FacilityConfigPage() {
               </div>
             ))}
           </div>
+
+          {readiness.validation_issues && (
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Configuration Validation Issues (Tariff Level {readiness.validation_issues.tariff_level})
+                </h3>
+                <span className="text-xs text-slate-500">
+                  {(readiness.validation_issues.blocking_errors || []).length} issue group(s) detected from database
+                </span>
+              </div>
+              {(readiness.validation_issues.blocking_errors || []).length === 0 ? (
+                <p className="text-xs text-emerald-700">No configuration blockers detected for this facility.</p>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {readiness.validation_issues.blocking_errors.map((issue) => (
+                    <div key={issue.key} className="py-2 flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-sm font-medium text-slate-800">{issue.label} ({issue.count})</div>
+                        <div className="text-xs text-slate-500">{issue.detail}</div>
+                      </div>
+                      <button type="button" onClick={() => setTab(TAB_FALLBACK[issue.tab] || issue.tab)} className="rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-blue-600 hover:bg-slate-50">
+                        Resolve →
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -732,6 +795,54 @@ export default function FacilityConfigPage() {
                   </tr>
                 ))}
                 {locations.length === 0 && <tr><td colSpan={5} className="px-4 py-4 text-center text-slate-500">No service rooms/locations configured yet.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+            <h3 className="text-sm font-semibold text-slate-800">Hospital Equipment Registry ({equipment.length})</h3>
+            {canManageFacility && (
+              <form onSubmit={addEquipment} className="grid grid-cols-1 md:grid-cols-6 gap-2">
+                <input type="text" required placeholder="Code (e.g. EQ-XR-01)" value={eqForm.equipment_code} onChange={(e) => setEqForm({ ...eqForm, equipment_code: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm" />
+                <input type="text" required placeholder="Equipment Name" value={eqForm.name} onChange={(e) => setEqForm({ ...eqForm, name: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm" />
+                <input type="text" placeholder="Type (lab/imaging)" value={eqForm.equipment_type} onChange={(e) => setEqForm({ ...eqForm, equipment_type: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm" />
+                <select value={eqForm.department_id} onChange={(e) => setEqForm({ ...eqForm, department_id: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+                  <option value="">Department...</option>
+                  {departmentsList.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                </select>
+                <select value={eqForm.location_id} onChange={(e) => setEqForm({ ...eqForm, location_id: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+                  <option value="">Location...</option>
+                  {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+                </select>
+                <button type="submit" className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white">Register Equipment</button>
+              </form>
+            )}
+            <table className="min-w-full divide-y divide-slate-200 text-sm">
+              <thead className="bg-slate-50 text-left text-xs uppercase text-slate-500">
+                <tr><th className="px-3 py-2">Code</th><th className="px-3 py-2">Name</th><th className="px-3 py-2">Dept / Location</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Action</th></tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {equipment.map((eq) => (
+                  <tr key={eq.id}>
+                    <td className="px-3 py-2 font-mono text-xs">{eq.equipment_code}</td>
+                    <td className="px-3 py-2 font-medium">{eq.name}</td>
+                    <td className="px-3 py-2 text-xs text-slate-600">{eq.department_name || '-'} / {eq.location_name || '-'}</td>
+                    <td className="px-3 py-2 text-xs uppercase">{eq.operational_status}</td>
+                    <td className="px-3 py-2">
+                      {canManageFacility && (
+                        <div className="flex items-center gap-1">
+                          {eq.operational_status !== 'available' && (
+                            <button type="button" onClick={() => setEquipmentStatus(eq.id, 'available')} className="rounded border border-slate-300 px-2 py-0.5 text-xs hover:bg-slate-50">Available</button>
+                          )}
+                          {eq.operational_status !== 'unavailable' && (
+                            <button type="button" onClick={() => setEquipmentStatus(eq.id, 'unavailable')} className="rounded border border-slate-300 px-2 py-0.5 text-xs hover:bg-slate-50">Mark Unavailable</button>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+                {equipment.length === 0 && <tr><td colSpan={5} className="px-3 py-3 text-center text-slate-500">No equipment registered yet.</td></tr>}
               </tbody>
             </table>
           </div>

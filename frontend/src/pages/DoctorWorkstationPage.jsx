@@ -12,6 +12,10 @@ import {
 } from 'lucide-react';
 import { getVisitOptions } from '../services/visitsService';
 import { getDoctorDashboard, listDoctorQueue } from '../services/consultationsService';
+import { useAuth } from '../contexts/AuthContext';
+import PortalWelcomeHeader from '../components/common/PortalWelcomeHeader';
+import SectionCard from '../components/common/SectionCard';
+import ClinicalAlertPanel from '../components/common/ClinicalAlertPanel';
 import {
   listDoctorVirtualRooms,
   transitionDoctorVirtualRoom,
@@ -34,6 +38,7 @@ import { formatDateTime, formatNumber } from '../utils/formatters';
 import { getQueueBadgeProps, getVisitBadgeProps } from '../utils/visitsHelpers';
 
 export default function DoctorWorkstationPage() {
+  const { user } = useAuth();
   const [visits, setVisits] = useState([]);
   const [summary, setSummary] = useState({
     awaiting_doctor: 0,
@@ -91,33 +96,38 @@ export default function DoctorWorkstationPage() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Doctor Consultation Queue</h1>
-          <p className="mt-0.5 text-sm text-slate-500">
-            Review triaged visits awaiting clinician assessment, inspect vitals and history, record diagnoses, prescriptions, and lab/imaging orders.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Link
-            to="/visits"
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <ClipboardList className="h-4 w-4 text-slate-500" />
-            Reception Queue
-          </Link>
-          <button
-            type="button"
-            onClick={loadQueue}
-            disabled={loading}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-          >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-        </div>
-      </div>
+      <PortalWelcomeHeader
+        eyebrow="Doctor Portal · Clinical Workstation"
+        title="Doctor Consultation & Clinical Queue"
+        subtitle="Review triaged visits awaiting clinician assessment, inspect vitals and history, record diagnoses, prescriptions, and lab/imaging orders."
+        user={user}
+        actions={
+          <>
+            <Link
+              to="/admissions"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Inpatient Rounds
+            </Link>
+            <Link
+              to="/visits"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ClipboardList className="h-4 w-4 text-slate-500" />
+              Reception Queue
+            </Link>
+            <button
+              type="button"
+              onClick={loadQueue}
+              disabled={loading}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1677F2] px-3.5 py-2 text-sm font-semibold text-white hover:bg-[#1262CA] disabled:opacity-60"
+            >
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </>
+        }
+      />
 
       {/* KPIs */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
@@ -162,14 +172,15 @@ export default function DoctorWorkstationPage() {
       </div>
 
       {/* Doctor Outstanding Investigations & Critical Alerts */}
-      {(doctorDash?.outstanding_orders?.length > 0 || doctorDash?.critical_alerts?.length > 0) && (
+      {(doctorDash?.outstanding_orders?.length > 0 || doctorDash?.critical_alerts?.length > 0 || doctorDash?.todays_appointments?.length > 0) && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {doctorDash?.outstanding_orders?.length > 0 && (
-            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-              <h2 className="mb-2.5 text-sm font-semibold text-slate-900">
-                Outstanding Lab & Imaging Orders ({doctorDash.outstanding_orders.length})
-              </h2>
-              <div className="space-y-2 max-h-48 overflow-y-auto">
+            <SectionCard
+              title="Outstanding Lab & Imaging Orders"
+              badge={doctorDash.outstanding_orders.length}
+              icon={HeartPulse}
+            >
+              <div className="space-y-2 max-h-56 overflow-y-auto">
                 {doctorDash.outstanding_orders.slice(0, 6).map((ord) => (
                   <div
                     key={ord.id}
@@ -185,35 +196,20 @@ export default function DoctorWorkstationPage() {
                     </div>
                     <Link
                       to={`/doctor/visits/${ord.visit_id}`}
-                      className="shrink-0 font-semibold text-blue-600 hover:text-blue-700"
+                      className="shrink-0 font-semibold text-[#1677F2] hover:underline"
                     >
                       Open →
                     </Link>
                   </div>
                 ))}
               </div>
-            </div>
+            </SectionCard>
           )}
-          {doctorDash?.critical_alerts?.length > 0 && (
-            <div className="rounded-xl border border-rose-200 bg-rose-50/40 p-4 shadow-xs">
-              <h2 className="mb-2.5 text-sm font-semibold text-rose-900">
-                Open Clinical & Deterioration Alerts ({doctorDash.critical_alerts.length})
-              </h2>
-              <div className="space-y-2 max-h-48 overflow-y-auto">
-                {doctorDash.critical_alerts.slice(0, 6).map((al) => (
-                  <div
-                    key={al.id}
-                    className="rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs"
-                  >
-                    <p className="font-semibold text-slate-900">
-                      [{String(al.severity || '').toUpperCase()}] {al.title}
-                    </p>
-                    {al.description && <p className="mt-0.5 text-slate-600">{al.description}</p>}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+          <ClinicalAlertPanel
+            title="Open Clinical & Deterioration Alerts"
+            alerts={doctorDash?.critical_alerts || []}
+            emptyText="No open clinical or deterioration alerts."
+          />
         </div>
       )}
 

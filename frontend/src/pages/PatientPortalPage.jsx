@@ -1,10 +1,15 @@
 import React, { useEffect, useState } from 'react';
+import { Calendar, FileText, HeartPulse, Pill, Receipt, UserRound } from 'lucide-react';
 import * as portalSvc from '../services/patientPortalService';
 import * as rpmSvc from '../services/rpmService';
+import { useAuth } from '../contexts/AuthContext';
+import PortalWelcomeHeader from '../components/common/PortalWelcomeHeader';
+import StatCard from '../components/common/StatCard';
 import LiveKitTelehealthRoom from '../components/telehealth/LiveKitTelehealthRoom';
 import RpmTrendChart from '../components/rpm/RpmTrendChart';
 
 export default function PatientPortalPage() {
+  const { user } = useAuth();
   const [data, setData] = useState(null);
   const [selectedPatientId, setSelectedPatientId] = useState('');
   const [ipsData, setIpsData] = useState(null);
@@ -181,36 +186,67 @@ export default function PatientPortalPage() {
   }
 
   return (
-    <div className="space-y-5 p-4 md:p-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">Patient Portal</h1>
-          <p className="text-sm text-slate-500">View your profile, appointments, released results, prescriptions, invoices, and documents.</p>
-        </div>
-        {data?.dependents?.length > 0 && (
-          <select value={selectedPatientId} onChange={(e) => setSelectedPatientId(e.target.value)} className="rounded border px-3 py-1.5 text-xs">
-            <option value="">My Record ({data.profile?.full_name})</option>
-            {data.dependents.map((d) => (
-              <option key={d.patient_id} value={d.patient_id}>{d.full_name} ({d.relationship})</option>
-            ))}
-          </select>
-        )}
-      </div>
+    <div className="space-y-6">
+      <PortalWelcomeHeader
+        eyebrow="Patient Portal · Personal Health Record"
+        title={data?.profile?.full_name ? `${data.profile.full_name} — Patient Portal` : 'Patient Portal'}
+        subtitle="Manage your appointments, view released lab & imaging results, track prescriptions, and access clinical documents."
+        user={user}
+        actions={
+          data?.dependents?.length > 0 ? (
+            <select
+              aria-label="Switch patient record"
+              value={selectedPatientId}
+              onChange={(e) => setSelectedPatientId(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-[#1677F2] focus:outline-none focus:ring-2 focus:ring-[#1677F2]"
+            >
+              <option value="">My Record ({data.profile?.full_name})</option>
+              {data.dependents.map((d) => (
+                <option key={d.patient_id} value={d.patient_id}>{d.full_name} ({d.relationship})</option>
+              ))}
+            </select>
+          ) : null
+        }
+      />
 
-      {error && <div className="rounded border border-red-200 bg-red-50 p-3 text-xs text-red-700">{error}</div>}
-      {feedback && <div className="rounded border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-700">{feedback}</div>}
-      {loading && <div className="p-6 text-center text-sm text-slate-500">Loading patient portal...</div>}
+      {error && <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">{error}</div>}
+      {feedback && <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-700">{feedback}</div>}
+      {loading && <div className="p-8 text-center text-sm text-slate-500">Loading patient portal...</div>}
 
       {!loading && data && (
         <>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div className="rounded-lg border bg-white p-3"><div className="text-xs text-slate-500">Patient</div><div className="font-semibold">{data.profile?.full_name}</div><div className="text-[11px] font-mono text-slate-400">{data.profile?.patient_no}</div></div>
-            <div className="rounded-lg border bg-white p-3"><div className="text-xs text-slate-500">Appointments</div><div className="text-xl font-bold">{data.appointments?.length || 0}</div></div>
-            <div className="rounded-lg border bg-white p-3"><div className="text-xs text-slate-500">Released Results</div><div className="text-xl font-bold">{data.released_results?.length || 0}</div></div>
-            <div className="rounded-lg border bg-white p-3"><div className="text-xs text-slate-500">Invoices</div><div className="text-xl font-bold">{data.invoices?.length || 0}</div></div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <StatCard
+              label="Patient Record"
+              value={data.profile?.full_name || '—'}
+              subtitle={data.profile?.patient_no || 'Verified account'}
+              icon={UserRound}
+              tone="blue"
+            />
+            <StatCard
+              label="Appointments"
+              value={data.appointments?.length || 0}
+              subtitle="Upcoming & recent visits"
+              icon={Calendar}
+              tone="indigo"
+            />
+            <StatCard
+              label="Released Results"
+              value={data.released_results?.length || 0}
+              subtitle="Lab & imaging reports"
+              icon={HeartPulse}
+              tone="emerald"
+            />
+            <StatCard
+              label="Prescriptions & Billing"
+              value={`${data.prescriptions?.length || 0} Rx · ${data.invoices?.length || 0} Inv`}
+              subtitle="Medications & invoices"
+              icon={Receipt}
+              tone="amber"
+            />
           </div>
 
-          <div className="flex flex-wrap gap-2 border-b pb-2">
+          <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
             {[
               { id: 'appointments', label: 'Appointments' },
               { id: 'virtual', label: `Virtual Consultations (${virtualRooms.length})` },
@@ -221,7 +257,18 @@ export default function PatientPortalPage() {
               { id: 'documents', label: 'Documents' },
               { id: 'ips', label: 'Patient Summary (IPS)' },
             ].map((t) => (
-              <button key={t.id} type="button" onClick={() => setTab(t.id)} className={`rounded-md px-3 py-1.5 text-xs font-medium ${tab === t.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'}`}>{t.label}</button>
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                  tab === t.id
+                    ? 'bg-[#1677F2] text-white shadow-xs'
+                    : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {t.label}
+              </button>
             ))}
           </div>
 

@@ -1015,7 +1015,7 @@ async function recordPayment(req, res, next) {
     }
     const method = validateEnum(body.method, billingService.PAYMENT_METHODS);
     if (!method) {
-      throw new AppError(400, 'method must be cash, momo, airtel, card, bank, or insurance.', 'VALIDATION_ERROR');
+      throw new AppError(400, 'method must be cash, momo, mtn_momo_code, airtel, card, bank, or insurance.', 'VALIDATION_ERROR');
     }
     let paymentType = body.payment_type
       ? validateEnum(body.payment_type, billingService.PAYMENT_TYPES)
@@ -1052,7 +1052,11 @@ async function recordPayment(req, res, next) {
       payerName,
       notes,
       clientRequestId,
-      itemAllocations: Array.isArray(body.item_allocations) ? body.item_allocations : null,
+      itemAllocations: Array.isArray(body.item_allocations)
+        ? body.item_allocations
+        : Array.isArray(body.allocations)
+          ? body.allocations
+          : null,
       actorId: req.user.id,
       requestMeta: extractRequestMeta(req),
     });
@@ -1867,6 +1871,62 @@ async function attachArrangementToInvoice(req, res, next) {
   }
 }
 
+async function consolidateVisitInvoice(req, res, next) {
+  try {
+    const visitId = parsePositiveInt(req.params.visitId);
+    if (!visitId) throw new AppError(400, 'Invalid visitId.', 'VALIDATION_ERROR');
+    const body = req.body || {};
+    const expectedPatientId = parseOptionalPatientGuard(body);
+    const items = Array.isArray(body.items) && body.items.length > 0 ? body.items : null;
+    const userPerms = new Set(req.user.permissions || []);
+    const canDiscount = userPerms.has('billing.manage') || userPerms.has('finance.approve');
+    const data = await billingService.consolidateVisitInvoice({
+      visitId,
+      items,
+      expectedPatientId,
+      payerType: body.payer_type || null,
+      patientInsuranceId: body.patient_insurance_id ? parsePositiveInt(body.patient_insurance_id) : null,
+      issueImmediately: body.issue_immediately !== false,
+      notes: body.notes ? sanitizeString(body.notes, { maxLength: 255 }) : null,
+      actorId: req.user.id,
+      canDiscount,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(200).json({ success: true, data });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function listAuthorizationPolicies(req, res, next) {
+  try {
+    const facilityId = req.query?.facility_id ? parsePositiveInt(req.query.facility_id) : null;
+    const policies = await billingService.listAuthorizationPolicies({ facilityId });
+    return res.status(200).json({ success: true, data: { policies } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function upsertAuthorizationPolicy(req, res, next) {
+  try {
+    const body = req.body || {};
+    const policy = await billingService.upsertAuthorizationPolicy({
+      facilityId: body.facility_id ? parsePositiveInt(body.facility_id) : null,
+      serviceType: body.service_type ? sanitizeString(body.service_type, { maxLength: 50 }) : null,
+      serviceId: body.service_id ? parsePositiveInt(body.service_id) : null,
+      payerType: body.payer_type || null,
+      requiredDepositPercent: body.required_deposit_percent ?? 100,
+      allowPartialRelease: Boolean(body.allow_partial_release),
+      actorId: req.user.id,
+      requestMeta: extractRequestMeta(req),
+    });
+    return res.status(201).json({ success: true, data: { policy } });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   listTariffs,
   listServiceCatalog,
@@ -1893,6 +1953,9 @@ module.exports = {
   listInvoices,
   getInvoiceDetail,
   createInvoice,
+  consolidateVisitInvoice,
+  listAuthorizationPolicies,
+  upsertAuthorizationPolicy,
   issueInvoice,
   addDraftItem,
   adjustInvoice,

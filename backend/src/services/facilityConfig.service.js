@@ -2,6 +2,7 @@ const { pool, withTransaction } = require('../config/db');
 const { AppError } = require('../middleware/error.middleware');
 const { logAuditEvent } = require('./audit.service');
 const accountingService = require('./accounting.service');
+const p8 = require('./facilityReadinessP8.service');
 
 const STORE_TYPES = ['main', 'clinical', 'pharmacy', 'lab_reagent'];
 
@@ -12,7 +13,13 @@ const LOCATION_STATUSES = ['active', 'maintenance', 'closed'];
 const BED_TYPES = ['standard', 'icu', 'pediatric', 'maternity', 'isolation', 'emergency'];
 const BED_STATUSES = ['available', 'occupied', 'maintenance', 'reserved', 'cleaning'];
 
-async function getFacilityProfile() {
+async function getFacilityProfile({ facilityId = null, scope = null } = {}) {
+  const targetId = facilityId || scope?.effectiveFacilityId || null;
+  if (targetId) {
+    p8.assertFacilityAuthorized(scope, targetId);
+    const [rows] = await pool.execute(`SELECT * FROM facilities WHERE id = ? LIMIT 1`, [Number(targetId)]);
+    return { configured: rows.length > 0, facility: rows[0] || null };
+  }
   const [rows] = await pool.execute(`SELECT * FROM facilities ORDER BY id ASC LIMIT 1`);
   return {
     configured: rows.length > 0,
@@ -150,9 +157,22 @@ async function upsertFacilityProfile({
   });
 }
 
-async function listLocations({ locationType = null } = {}) {
-  const where = locationType ? 'WHERE fl.location_type = ?' : '';
-  const params = locationType ? [locationType] : [];
+async function listLocations({ locationType = null, facilityId = null, scope = null } = {}) {
+  const clauses = [];
+  const params = [];
+  if (locationType) {
+    clauses.push('fl.location_type = ?');
+    params.push(locationType);
+  }
+  if (facilityId) {
+    p8.assertFacilityAuthorized(scope, facilityId);
+    clauses.push('fl.facility_id = ?');
+    params.push(Number(facilityId));
+  } else if (scope && Array.isArray(scope.effectiveFacilityIds) && scope.effectiveFacilityIds.length > 0) {
+    clauses.push(`fl.facility_id IN (${scope.effectiveFacilityIds.map(() => '?').join(',')})`);
+    params.push(...scope.effectiveFacilityIds);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   const [rows] = await pool.execute(
     `SELECT fl.*, d.name AS department_name
      FROM facility_locations fl
@@ -168,6 +188,7 @@ async function createLocation({
   locationCode,
   name,
   locationType,
+  facilityId = null,
   departmentId = null,
   roomNumber = null,
   operationalStatus = 'active',
@@ -175,6 +196,7 @@ async function createLocation({
   notes = null,
   equipmentRef = null,
   equipmentVerified = false,
+  scope = null,
   actorId,
 }) {
   if (!locationCode || !name || !LOCATION_TYPES.includes(locationType)) {
@@ -188,11 +210,18 @@ async function createLocation({
     if (dup.length > 0) {
       throw new AppError(409, 'A location with this code already exists.', 'DUPLICATE_LOCATION_CODE');
     }
+    let resolvedFacId = facilityId ? Number(facilityId) : (scope?.effectiveFacilityId || null);
+    if (departmentId && !resolvedFacId) {
+      const [dRows] = await conn.execute(`SELECT facility_id FROM departments WHERE id = ?`, [Number(departmentId)]);
+      if (dRows.length > 0 && dRows[0].facility_id) resolvedFacId = Number(dRows[0].facility_id);
+    }
+    if (resolvedFacId) p8.assertFacilityAuthorized(scope, resolvedFacId);
     const [ins] = await conn.execute(
       `INSERT INTO facility_locations
-       (location_code, name, location_type, department_id, room_number, operational_status, capacity, notes, equipment_ref, equipment_verified)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (facility_id, location_code, name, location_type, department_id, room_number, operational_status, capacity, notes, equipment_ref, equipment_verified)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
+        resolvedFacId,
         String(locationCode).trim().toUpperCase(),
         String(name).trim(),
         locationType,
@@ -263,27 +292,47 @@ async function updateLocation(id, payload, actorId) {
   });
 }
 
-async function listWards() {
+async function listWards({ facilityId = null, scope = null } = {}) {
+  const clauses = [];
+  const params = [];
+  if (facilityId) {
+    p8.assertFacilityAuthorized(scope, facilityId);
+    clauses.push('w.facility_id = ?');
+    params.push(Number(facilityId));
+  } else if (scope && Array.isArray(scope.effectiveFacilityIds) && scope.effectiveFacilityIds.length > 0) {
+    clauses.push(`w.facility_id IN (${scope.effectiveFacilityIds.map(() => '?').join(',')})`);
+    params.push(...scope.effectiveFacilityIds);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   const [rows] = await pool.execute(
     `SELECT w.*, d.name AS department_name,
             (SELECT COUNT(*) FROM beds b WHERE b.ward_id = w.id) AS total_beds,
             (SELECT COUNT(*) FROM beds b WHERE b.ward_id = w.id AND b.status = 'available') AS available_beds,
-            (SELECT COUNT(*) FROM beds b WHERE b.ward_id = w.id AND b.status = 'occupied') AS occupied_beds
+            (SELECT COUNT(*) FROM beds b WHERE b.ward_id = w.id AND b.status = 'occupied') AS occupied_beds,
+            (SELECT COUNT(*) FROM ward_rooms wr WHERE wr.ward_id = w.id) AS total_rooms
      FROM wards w
      LEFT JOIN departments d ON d.id = w.department_id
-     ORDER BY w.ward_name ASC`
+     ${where}
+     ORDER BY w.ward_name ASC`,
+    params
   );
   return rows;
 }
 
-async function createWard({ wardName, wardType = 'General', departmentId = null, isActive = true, actorId }) {
+async function createWard({ wardName, wardType = 'General', facilityId = null, departmentId = null, isActive = true, scope = null, actorId }) {
   if (!wardName || !String(wardName).trim()) {
     throw new AppError(400, 'ward_name is required.', 'VALIDATION_ERROR');
   }
   return withTransaction(async (conn) => {
+    let resolvedFacId = facilityId ? Number(facilityId) : (scope?.effectiveFacilityId || null);
+    if (departmentId && !resolvedFacId) {
+      const [dRows] = await conn.execute(`SELECT facility_id FROM departments WHERE id = ?`, [Number(departmentId)]);
+      if (dRows.length > 0 && dRows[0].facility_id) resolvedFacId = Number(dRows[0].facility_id);
+    }
+    if (resolvedFacId) p8.assertFacilityAuthorized(scope, resolvedFacId);
     const [ins] = await conn.execute(
-      `INSERT INTO wards (ward_name, ward_type, department_id, is_active) VALUES (?, ?, ?, ?)`,
-      [String(wardName).trim(), wardType || 'General', departmentId || null, isActive ? 1 : 0]
+      `INSERT INTO wards (facility_id, ward_name, ward_type, department_id, is_active) VALUES (?, ?, ?, ?, ?)`,
+      [resolvedFacId, String(wardName).trim(), wardType || 'General', departmentId || null, isActive ? 1 : 0]
     );
     await logAuditEvent(
       {
@@ -343,14 +392,28 @@ async function updateWard(id, payload, actorId) {
   });
 }
 
-async function listBeds({ wardId = null } = {}) {
-  const where = wardId ? 'WHERE b.ward_id = ?' : '';
-  const params = wardId ? [Number(wardId)] : [];
+async function listBeds({ wardId = null, facilityId = null, scope = null } = {}) {
+  const clauses = [];
+  const params = [];
+  if (wardId) {
+    clauses.push('b.ward_id = ?');
+    params.push(Number(wardId));
+  }
+  if (facilityId) {
+    p8.assertFacilityAuthorized(scope, facilityId);
+    clauses.push('COALESCE(b.facility_id, w.facility_id) = ?');
+    params.push(Number(facilityId));
+  } else if (scope && Array.isArray(scope.effectiveFacilityIds) && scope.effectiveFacilityIds.length > 0) {
+    clauses.push(`COALESCE(b.facility_id, w.facility_id) IN (${scope.effectiveFacilityIds.map(() => '?').join(',')})`);
+    params.push(...scope.effectiveFacilityIds);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   const [rows] = await pool.execute(
-    `SELECT b.*, w.ward_name, w.ward_type,
+    `SELECT b.*, w.ward_name, w.ward_type, wr.room_number, wr.room_name,
             a.id AS active_admission_id, p.full_name AS patient_name, p.patient_no
      FROM beds b
      JOIN wards w ON w.id = b.ward_id
+     LEFT JOIN ward_rooms wr ON wr.id = b.room_id
      LEFT JOIN admissions a ON a.bed_id = b.id AND a.status = 'admitted'
      LEFT JOIN patients p ON p.id = a.patient_id
      ${where}
@@ -360,7 +423,7 @@ async function listBeds({ wardId = null } = {}) {
   return rows;
 }
 
-async function createBed({ wardId, bedNumber, bedType = 'standard', status = 'available', dailyRate = 0, notes = null, actorId }) {
+async function createBed({ wardId, roomId = null, bedNumber, bedType = 'standard', status = 'available', dailyRate = 0, notes = null, scope = null, actorId }) {
   if (!wardId || !bedNumber || !String(bedNumber).trim()) {
     throw new AppError(400, 'ward_id and bed_number are required.', 'VALIDATION_ERROR');
   }
@@ -371,14 +434,32 @@ async function createBed({ wardId, bedNumber, bedType = 'standard', status = 'av
     throw new AppError(400, 'Initial bed status cannot be occupied; use available, maintenance, reserved, or cleaning.', 'VALIDATION_ERROR');
   }
   return withTransaction(async (conn) => {
-    const [wRows] = await conn.execute(`SELECT id FROM wards WHERE id = ?`, [wardId]);
+    const [wRows] = await conn.execute(`SELECT id, facility_id FROM wards WHERE id = ?`, [wardId]);
     if (wRows.length === 0) throw new AppError(404, 'Ward not found.', 'WARD_NOT_FOUND');
+    const facId = wRows[0].facility_id ? Number(wRows[0].facility_id) : null;
+    if (facId) p8.assertFacilityAuthorized(scope, facId);
+
+    if (roomId) {
+      const [rRows] = await conn.execute(`SELECT id, ward_id, bed_capacity, operational_status FROM ward_rooms WHERE id = ? FOR UPDATE`, [Number(roomId)]);
+      if (rRows.length === 0) throw new AppError(404, 'Ward room not found.', 'ROOM_NOT_FOUND');
+      if (Number(rRows[0].ward_id) !== Number(wardId)) {
+        throw new AppError(409, 'Room does not belong to the selected ward.', 'WARD_ROOM_MISMATCH');
+      }
+      if (rRows[0].operational_status !== 'active') {
+        throw new AppError(409, 'Cannot add bed to an inactive or closed room.', 'ROOM_NOT_ACTIVE');
+      }
+      const [[cntRow]] = await conn.execute(`SELECT COUNT(*) AS cnt FROM beds WHERE room_id = ?`, [Number(roomId)]);
+      if (Number(cntRow.cnt || 0) >= Number(rRows[0].bed_capacity)) {
+        throw new AppError(409, `Room capacity (${rRows[0].bed_capacity}) reached.`, 'ROOM_CAPACITY_EXCEEDED');
+      }
+    }
+
     const [dup] = await conn.execute(`SELECT id FROM beds WHERE ward_id = ? AND bed_number = ?`, [wardId, String(bedNumber).trim()]);
     if (dup.length > 0) throw new AppError(409, 'Bed number already exists in this ward.', 'DUPLICATE_BED_NUMBER');
     const [ins] = await conn.execute(
-      `INSERT INTO beds (ward_id, bed_number, bed_type, status, daily_rate, notes)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [wardId, String(bedNumber).trim(), bedType, status, Number(dailyRate || 0), notes || null]
+      `INSERT INTO beds (facility_id, ward_id, room_id, bed_number, bed_type, status, daily_rate, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [facId, wardId, roomId ? Number(roomId) : null, String(bedNumber).trim(), bedType, status, Number(dailyRate || 0), notes || null]
     );
     await logAuditEvent(
       {
@@ -1041,7 +1122,10 @@ async function listUnpricedActiveServices({ limit = 50 } = {}) {
   };
 }
 
-async function getOperationalReadiness() {
+async function getOperationalReadiness({ facilityId = null, scope = null } = {}) {
+  const targetFac = facilityId ? Number(facilityId) : (scope?.effectiveFacilityId || null);
+  if (targetFac) p8.assertFacilityAuthorized(scope, targetFac);
+  const validationIssues = await p8.getValidationIssues({ facilityId: targetFac });
   const [[fac]] = await pool.execute(`SELECT COUNT(*) AS cnt, MAX(default_tariff_level) AS tariff_lvl, MAX(admission_deposit_service_id) AS adm_dep_svc, MAX(bed_transfer_service_id) AS bed_tr_svc FROM facilities WHERE is_active = 1`);
   const [[depts]] = await pool.execute(
     `SELECT COUNT(*) AS cnt,
@@ -1362,6 +1446,7 @@ async function getOperationalReadiness() {
     summary_counts: summaryCounts,
     domains,
     central_readiness: centralReadiness,
+    validation_issues: validationIssues,
   };
 }
 
