@@ -33,6 +33,8 @@ const patientDocumentsRoutes = require('./routes/patientDocuments.routes');
 const rpmRoutes = require('./routes/rpm.routes');
 const requestsRequisitionsRoutes = require('./routes/requestsRequisitions.routes');
 const hmisRoutes = require('./routes/hmis.routes');
+const bloodBankRoutes = require('./routes/bloodBank.routes');
+const feedbackRoutes = require('./routes/feedback.routes');
 
 const app = express();
 
@@ -92,6 +94,8 @@ app.use('/api/virtual-consultations', virtualConsultationsRoutes);
 app.use('/api/rpm', rpmRoutes);
 app.use('/api/requests-requisitions', requestsRequisitionsRoutes);
 app.use('/api/hmis', hmisRoutes);
+app.use('/api/blood-bank', bloodBankRoutes);
+app.use('/api/feedback', feedbackRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

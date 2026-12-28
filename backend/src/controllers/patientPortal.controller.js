@@ -316,6 +316,82 @@ async function downloadRoomDocument(req, res, next) {
   } catch (err) { return next(err); }
 }
 
+async function getBillingOverview(req, res, next) {
+  try {
+    const svc = require('../services/patientBillingPortal.service');
+    const data = await svc.getPortalBillingOverview({ userId: req.user.id, requestedPatientId: req.query.patient_id || null });
+    res.json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+async function getInvoiceDetail(req, res, next) {
+  try {
+    const svc = require('../services/patientBillingPortal.service');
+    const data = await svc.getPortalInvoiceDetail({ userId: req.user.id, invoiceId: req.params.invoiceId, requestedPatientId: req.query.patient_id || null });
+    res.json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+async function getReceipt(req, res, next) {
+  try {
+    const svc = require('../services/patientBillingPortal.service');
+    const data = await svc.getPortalReceipt({ userId: req.user.id, paymentId: req.params.paymentId, requestedPatientId: req.query.patient_id || null });
+    res.json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+async function submitBillingInquiry(req, res, next) {
+  try {
+    const svc = require('../services/patientBillingPortal.service');
+    const data = await svc.submitBillingInquiry({
+      userId: req.user.id,
+      requestedPatientId: req.body?.patient_id || null,
+      invoiceId: req.body?.invoice_id || null,
+      subject: req.body?.subject,
+      message: req.body?.message,
+      clientRequestId: req.body?.client_request_id || null,
+      requestMeta: { ipAddress: req.ip || null, userAgent: req.get('user-agent') || null },
+    });
+    res.status(201).json({ success: true, message: 'Billing inquiry submitted.', data });
+  } catch (err) { next(err); }
+}
+
+async function listMyFeedback(req, res, next) {
+  try {
+    const svc = require('../services/customerFeedback.service');
+    const data = await svc.listMyPortalFeedback({ userId: req.user.id, requestedPatientId: req.query.patient_id || null });
+    res.json({ success: true, data });
+  } catch (err) { next(err); }
+}
+
+async function submitFeedback(req, res, next) {
+  try {
+    const svc = require('../services/customerFeedback.service');
+    const data = await svc.submitPortalFeedback({
+      userId: req.user.id,
+      requestedPatientId: req.body?.patient_id || null,
+      facilityId: req.body?.facility_id || null,
+      departmentId: req.body?.department_id || null,
+      visitId: req.body?.visit_id || null,
+      isAnonymous: Boolean(req.body?.is_anonymous),
+      serviceCategory: req.body?.service_category || 'other',
+      rating: req.body?.rating,
+      problemDescription: req.body?.problem_description || null,
+      comments: req.body?.comments || null,
+      suggestions: req.body?.suggestions || null,
+      evidenceFilename: req.body?.evidence_filename || null,
+      evidenceMimeType: req.body?.evidence_mime_type || null,
+      evidenceBase64: req.body?.evidence_base64 || null,
+      contactConsent: Boolean(req.body?.contact_consent),
+      contactInfo: req.body?.contact_info || null,
+      isConfidential: Boolean(req.body?.is_confidential),
+      clientRequestId: req.body?.client_request_id || null,
+      requestMeta: { ipAddress: req.ip || null, userAgent: req.get('user-agent') || null },
+    });
+    res.status(201).json({ success: true, message: 'Feedback submitted.', data });
+  } catch (err) { next(err); }
+}
+
 module.exports = {
   activateAccount,
   setAccountStatus,
@@ -340,4 +416,10 @@ module.exports = {
   downloadDocument,
   getIps,
   exportIpsPdf,
+  getBillingOverview,
+  getInvoiceDetail,
+  getReceipt,
+  submitBillingInquiry,
+  listMyFeedback,
+  submitFeedback,
 };

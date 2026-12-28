@@ -7,6 +7,10 @@ import PortalWelcomeHeader from '../components/common/PortalWelcomeHeader';
 import StatCard from '../components/common/StatCard';
 import LiveKitTelehealthRoom from '../components/telehealth/LiveKitTelehealthRoom';
 import RpmTrendChart from '../components/rpm/RpmTrendChart';
+import {
+  PatientBillingSelfServiceSection,
+  PatientCustomerFeedbackSection,
+} from '../components/portal/PatientBillingAndFeedbackPanel';
 
 export default function PatientPortalPage() {
   const { user } = useAuth();
@@ -840,6 +844,11 @@ export default function PatientPortalPage() {
           )}
         </>
       )}
+
+      <div className="space-y-4">
+        <PatientBillingSelfServiceSection activePatientId={selectedPatientId || null} />
+        <PatientCustomerFeedbackSection activePatientId={selectedPatientId || null} />
+      </div>
     </div>
   );
 }

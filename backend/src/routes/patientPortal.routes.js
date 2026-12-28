@@ -39,4 +39,12 @@ router.get('/documents/:id/content', authenticateUser, requirePermission('portal
 router.get('/ips', authenticateUser, requirePermission('portal.self.view'), ctrl.getIps);
 router.get('/ips/pdf', authenticateUser, requirePermission('portal.self.view'), ctrl.exportIpsPdf);
 
+// Stage P14 — Patient Billing Self-Service (M18-R02) & Customer Feedback (M19-R01)
+router.get('/billing', authenticateUser, requirePermission('portal.self.view'), ctrl.getBillingOverview);
+router.get('/billing/invoices/:invoiceId', authenticateUser, requirePermission('portal.self.view'), ctrl.getInvoiceDetail);
+router.get('/billing/receipts/:paymentId', authenticateUser, requirePermission('portal.self.view'), ctrl.getReceipt);
+router.post('/billing/inquiries', authenticateUser, requirePermission('portal.self.view'), ctrl.submitBillingInquiry);
+router.get('/feedback', authenticateUser, requirePermission('portal.self.view'), ctrl.listMyFeedback);
+router.post('/feedback', authenticateUser, requirePermission('portal.self.view'), ctrl.submitFeedback);
+
 module.exports = router;

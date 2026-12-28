@@ -30,6 +30,8 @@ const DoctorConsultationPage = lazy(() => import('../pages/DoctorConsultationPag
 const PharmacyPage = lazy(() => import('../pages/PharmacyPage'));
 const PharmacyPrescriptionPage = lazy(() => import('../pages/PharmacyPrescriptionPage'));
 const LaboratoryPage = lazy(() => import('../pages/LaboratoryPage'));
+const BloodBankPage = lazy(() => import('../pages/BloodBankPage'));
+const CustomerFeedbackPage = lazy(() => import('../pages/CustomerFeedbackPage'));
 const DiagnosticOrderPage = lazy(() => import('../pages/DiagnosticOrderPage'));
 const BillingPage = lazy(() => import('../pages/BillingPage'));
 const InvoiceDetailPage = lazy(() => import('../pages/InvoiceDetailPage'));
@@ -564,6 +566,26 @@ export default function AppRoutes() {
             <ProtectedRoute anyPermissions={['procurement.view', 'procurement.create', 'procurement.approve', 'procurement.receive']}>
               <Suspense fallback={<PageFallback />}>
                 <ProcurementPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/blood-bank"
+          element={
+            <ProtectedRoute anyPermissions={['bloodbank.view', 'bloodbank.manage', 'bloodbank.approve', 'bloodbank.request']}>
+              <Suspense fallback={<PageFallback />}>
+                <BloodBankPage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/customer-feedback"
+          element={
+            <ProtectedRoute anyPermissions={['support.feedback.manage']}>
+              <Suspense fallback={<PageFallback />}>
+                <CustomerFeedbackPage />
               </Suspense>
             </ProtectedRoute>
           }

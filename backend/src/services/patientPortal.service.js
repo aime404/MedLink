@@ -885,6 +885,7 @@ async function downloadPortalRoomDocument({ userId, roomId, documentId, requestM
 }
 
 module.exports = {
+  resolveAuthorizedPatientScope,
   activatePortalAccount,
   setPortalAccountStatus,
   getPortalDashboard,
